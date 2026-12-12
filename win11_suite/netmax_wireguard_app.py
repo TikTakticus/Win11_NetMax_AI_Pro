@@ -115,7 +115,7 @@ OPTIMAL_KEEPALIVE_SEC = 25      # Sicher unter 30-60s Router-/CGNAT-UDP-NAT-Time
 PMTUD_MIN_PAYLOAD = 1200
 PMTUD_MAX_PAYLOAD = 1472        # 1472 + 28 = 1500 B Standard-Ethernet-MTU
 
-# Regex zum sicheren Maskieren von Schlüsseln und Base64-WireGuard-Keys in Logs & Vorschauen
+# Regex zum sicheren Maskieren von Schlüsseln, Base64-WireGuard-Keys und Benutzerpfaden in Logs & Vorschauen
 _SECRET_KV_REDACT_RE = re.compile(
     r"(?i)\b(PrivateKey|PresharedKey|PublicKey|Authorization|Bearer|Token|Password)\s*([:=])\s*([^\s,;]+)"
 )
@@ -123,6 +123,8 @@ _WG_CONF_SECRET_LINE_RE = re.compile(
     r"(?im)^(\s*(?:PrivateKey|PresharedKey)\s*=\s*)(.+?)\s*$"
 )
 _WG_BASE64_KEY_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")
+_WIN_USER_PATH_RE = re.compile(r"(?i)([A-Z]:[\\/]+Users[\\/]+)([^\\/\s\"'<>:;]+)")
+_UNIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\s\"'<>:;]+)")
 
 # Filter-Muster für virtuelle und Tunnel-Adapter
 _VIRTUAL_ADAPTER_RE = re.compile(
@@ -373,10 +375,13 @@ class ConfigManager:
 def sanitize_log_text(message: str) -> str:
     """
     Maskiert Schlüssel-Wert-Geheimnisse (PrivateKey, PresharedKey, PublicKey, Token etc.)
-    sowie freistehende 44-Zeichen-Base64-WireGuard-Schlüssel vollständig.
+    mit [REDACTED], freistehende 44-Zeichen-Base64-WireGuard-Schlüssel mit [REDACTED_KEY]
+    und anonymisiert lokale Windows-/Unix-Benutzerpfade (C:\\Users\\[USER]\\).
     """
-    cleaned = _SECRET_KV_REDACT_RE.sub(r"\1\2<REDACTED>", message)
-    cleaned = _WG_BASE64_KEY_RE.sub("<REDACTED_KEY>", cleaned)
+    cleaned = _SECRET_KV_REDACT_RE.sub(r"\1\2[REDACTED]", message)
+    cleaned = _WG_BASE64_KEY_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[USER]", cleaned)
+    cleaned = _UNIX_USER_PATH_RE.sub(r"\1[USER]", cleaned)
     return cleaned
 
 
@@ -3740,7 +3745,6 @@ Register-ScheduledTask `
             gw_ok, _ = self.run_stage4_gateway_test()
             if gw_ok:
                 self.start_or_restart_tunnel(tunnel.name, force_restart=True)
-                self.refresh_external_ip()
             else:
                 self.logger.warn("[Watchdog] Physisches Gateway offline – warte auf nächsten Zyklus.")
         finally:
@@ -5855,7 +5859,10 @@ class NetMaxDashboardApp(ctk.CTk):
 
         self.tel_power.configure(text=st.power_label)
         self.tel_nic.configure(text=f"{st.nic_speed} | GW {st.nic_gateway}")
-        self.tel_ip.configure(text=f"{st.external_ip} ({st.wg_status})")
+        if st.external_ip and st.external_ip != "—":
+            self.tel_ip.configure(text=f"{st.external_ip} ({st.wg_status})")
+        else:
+            self.tel_ip.configure(text="Auf Klick (Telemetrie)")
         self._update_tray_appearance()
 
     # ------------------------------------------------------------------
@@ -6157,9 +6164,8 @@ class NetMaxDashboardApp(ctk.CTk):
             self.engine.refresh_telemetry()
             if self._is_closing or self._stop_event.is_set():
                 return
-            self.engine.refresh_external_ip()
-            if self._is_closing or self._stop_event.is_set():
-                return
+            # Keine automatische externe HTTPS-Abfrage beim App-Start (strikt Zero-Phone-Home;
+            # externe IP wird ausschließlich auf explizite Nutzeraktion abgerufen).
             self._schedule_ui(self._apply_state_to_ui)
 
             if self.autostart_mode:
@@ -6422,10 +6428,11 @@ def _report_fatal_startup_error(exc: BaseException) -> None:
         pass
     if is_windows():
         try:
+            safe_err = sanitize_log_text(str(exc))
             msg = (
                 f"{APP_TITLE} konnte nicht gestartet werden.\n\n"
-                f"Fehler: {exc}\n\n"
-                f"Details wurden gespeichert unter:\n{crash_log}"
+                f"Fehler: {safe_err}\n\n"
+                f"Details wurden bereinigt gespeichert unter:\n{crash_log}"
             )
             ctypes.windll.user32.MessageBoxW(None, msg, f"{APP_TITLE} - Startfehler", 0x10)
         except Exception:

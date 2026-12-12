@@ -98,25 +98,97 @@ foreach ($batRel in $BatFiles) {
     }
 }
 
-Write-Host "`n=== 4. Git-Index- & Secret-Sicherheitspruefung ===" -ForegroundColor Cyan
+Write-Host "`n=== 4. Git-Index-, Staging- & Secret-Sicherheitspruefung (STRIKT) ===" -ForegroundColor Cyan
+$hasSecurityViolation = $false
+
 if (Get-Command git -ErrorAction SilentlyContinue) {
-    $trackedFiles = git -C $RootPath ls-files 2>$null
-    $trackedSensitive = $trackedFiles | Where-Object {
-        ($_ -match '(\.exe$|\.apk$|\.wg$|\.log$|\.env$|\.pyc$|^dist/|/dist/|^build/|/build/|^\.venv_build/|^\.aistudio/|__pycache__/)') -or
-        ($_ -match '\.conf$' -and $_ -notmatch '\.example\.conf$')
-    }
-    if ($trackedSensitive) {
-        Write-Warning "Potenziell sensible Dateien oder Build-Artefakte im Git-Index gefunden:"
-        $trackedSensitive | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
-        Write-Host "Hinweis: Mit 'git rm --cached <datei>' aus dem Index entfernen, ohne sie lokal zu loeschen." -ForegroundColor Yellow
+    $trackedFiles = @(git -C $RootPath ls-files 2>$null)
+    $stagedFiles  = @(git -C $RootPath diff --cached --name-only --diff-filter=ACMR 2>$null)
+    $allGitFiles  = @($trackedFiles + $stagedFiles | Where-Object { $_ -and $_.Trim() -ne "" } | Sort-Object -Unique)
+
+    $forbiddenFiles = @($allGitFiles | Where-Object {
+        ($_ -match '(?i)(\.exe$|\.apk$|\.spec$|\.wg$|\.dpapi$|\.conf\.bak$|\.bak$|\.key$|\.pem$|\.log$|\.pyc$|build_log\.txt$|crash_log\.txt$|crash_startup\.log$|^dist/|/dist/|^build/|/build/|^\.venv_build/|/\.venv_build/|^\.venv/|/\.venv/|^\.aistudio/|__pycache__/)') -or
+        ($_ -match '(?i)\.conf$' -and $_ -notmatch '(?i)\.example\.conf$') -or
+        ($_ -match '(?i)(^|/)\.env(\.|$)' -and $_ -notmatch '(?i)(^|/)\.env\.example$')
+    })
+
+    if ($forbiddenFiles.Count -gt 0) {
+        $hasSecurityViolation = $true
+        Write-Host "[ABBRUCH] Verbotene sensible Dateien oder Build-Artefakte im Git-Index/Staging gefunden:" -ForegroundColor Red
+        $forbiddenFiles | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+        Write-Host "Hinweis: Mit 'git rm --cached <datei>' bzw. 'git reset HEAD <datei>' aus Git entfernen." -ForegroundColor Yellow
     } else {
-        Write-Host "[OK] Keine echten *.conf, *.wg, *.log, .env, *.exe oder Build-Artefakte im Git-Index." -ForegroundColor Green
+        Write-Host "[OK] Keine echten *.conf, *.conf.bak, *.dpapi, *.key, *.pem, *.log, *.exe oder Build-Artefakte im Git-Index/Staging." -ForegroundColor Green
+    }
+
+    # Inhaltspruefung auf echte PrivateKey / PresharedKey Direktiven & 44-Zeichen-Base64-Keys
+    $secretHits = New-Object System.Collections.Generic.List[string]
+    $secretDirectiveRegex = '(?i)\b(PrivateKey|PresharedKey)\s*=\s*([^\s#]+)'
+    $placeholderValueRegex = '(?i)^(<[^>]+>|\[REDACTED\]|\$\{[^}]+\}|xxx+|placeholder|your[_-]?key)$'
+    $base64KeyRegex = '(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])'
+
+    # 4a) Staged Diff (neu hinzugefuegte Zeilen) pruefen
+    $stagedDiff = @(git -C $RootPath diff --cached -U0 -- . ":(exclude)win11_suite/tests/*" ":(exclude)*example.conf" ":(exclude)netmax-pre-push-finalize.ps1" 2>$null)
+    $currentDiffFile = ""
+    foreach ($dLine in $stagedDiff) {
+        if ($dLine -match '^\+\+\+ b/(.+)$') {
+            $currentDiffFile = $Matches[1]
+            continue
+        }
+        if ($dLine.StartsWith("+") -and -not $dLine.StartsWith("+++")) {
+            $added = $dLine.Substring(1)
+            if ($added -match $secretDirectiveRegex) {
+                $val = $Matches[2].Trim()
+                if ($val -notmatch $placeholderValueRegex) {
+                    $secretHits.Add("[STAGED] ${currentDiffFile}: $($Matches[1]) = [GEFUNDEN]")
+                }
+            } elseif ($added -match $base64KeyRegex) {
+                $secretHits.Add("[STAGED] ${currentDiffFile}: Moeglicher 44-Zeichen-Base64-WireGuard-Key gefunden")
+            }
+        }
+    }
+
+    # 4b) Tracked Nicht-Test-/Nicht-Beispiel-Textdateien pruefen
+    foreach ($relFile in $allGitFiles) {
+        if ($relFile -match '(?i)(^win11_suite/tests/|\.example\.conf$|\.example\.wg$|netmax-pre-push-finalize\.ps1$|\.(png|jpg|jpeg|ico|zip|exe|pyc)$)') {
+            continue
+        }
+        $absFile = Join-Path -Path $RootPath -ChildPath $relFile
+        if (-not (Test-Path -LiteralPath $absFile -PathType Leaf)) { continue }
+        $lines = Get-Content -LiteralPath $absFile -ErrorAction SilentlyContinue
+        $ln = 0
+        foreach ($line in $lines) {
+            $ln++
+            if ($line -match $secretDirectiveRegex) {
+                $val = $Matches[2].Trim()
+                if ($val -notmatch $placeholderValueRegex) {
+                    $secretHits.Add("[TRACKED] ${relFile}:${ln}: $($Matches[1]) = [GEFUNDEN]")
+                }
+            } elseif ($line -match $base64KeyRegex) {
+                $secretHits.Add("[TRACKED] ${relFile}:${ln}: Moeglicher 44-Zeichen-Base64-WireGuard-Key gefunden")
+            }
+        }
+    }
+
+    if ($secretHits.Count -gt 0) {
+        $hasSecurityViolation = $true
+        Write-Host "[ABBRUCH] Echte oder verdaechtige WireGuard-Schluessel (PrivateKey/PresharedKey) in Git erkannt!" -ForegroundColor Red
+        $secretHits | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+        Write-Host "Push wird aus Sicherheitsgruenden blockiert. Bitte Secrets entfernen und erneut pruefen." -ForegroundColor Yellow
+    } else {
+        Write-Host "[OK] 0 echte PrivateKey-/PresharedKey-Werte oder Base64-Schluessel im Git-Index/Staging." -ForegroundColor Green
     }
 } else {
     Write-Warning "git ist nicht im PATH verfuegbar - Git-Check uebersprungen."
+}
+
+if ($hasSecurityViolation) {
+    Write-Host "`n[FEHLER] Pre-Push-Sicherheitspruefung FEHLGESCHLAGEN - Vorgang abgebrochen (Exit 1)." -ForegroundColor Red
+    exit 1
 }
 
 Write-Host "`nFertig. Empfohlene letzte Checks vor dem Push:" -ForegroundColor Cyan
 Write-Host "  1) python -m unittest discover -s win11_suite/tests -p `"test_*.py`" -v"
 Write-Host "  2) npm run build"
 Write-Host "  3) git status --ignored"
+

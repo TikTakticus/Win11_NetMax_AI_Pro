@@ -16,6 +16,8 @@ dist/
 *.exe
 *.spec
 build_log.txt
+crash_log.txt
+crash_startup.log
 *.log
 
 # Secrets & Environment Files
@@ -34,8 +36,10 @@ profiles/
 # WireGuard & Cryptographic Material (NEVER commit real configs or keys)
 *.conf
 !*.example.conf
+*.conf.bak
 *.wg
 !*.example.wg
+*.dpapi
 *.conf.dpapi
 *.key
 *.pem

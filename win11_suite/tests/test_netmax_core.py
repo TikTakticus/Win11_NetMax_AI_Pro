@@ -293,9 +293,32 @@ class TestWireGuardParsingAndSanitization(unittest.TestCase):
         self.assertNotIn(synth_priv, sanitized)
         self.assertNotIn(synth_psk, sanitized)
         self.assertNotIn(synth_standalone, sanitized)
-        self.assertIn("PrivateKey=<REDACTED>", sanitized.replace(" ", ""))
-        self.assertIn("PresharedKey=<REDACTED>", sanitized.replace(" ", ""))
-        self.assertIn("<REDACTED_KEY>", sanitized)
+        self.assertIn("PrivateKey=[REDACTED]", sanitized.replace(" ", ""))
+        self.assertIn("PresharedKey=[REDACTED]", sanitized.replace(" ", ""))
+        self.assertIn("[REDACTED_KEY]", sanitized)
+
+    def test_sanitize_log_text_anonymizes_windows_and_unix_user_paths(self) -> None:
+        raw_log = (
+            r"Log gespeichert unter C:\Users\MaxMustermann\AppData\Local\Win11NetMaxPro\netmax_wg.log"
+            + "\n"
+            + "Importpfad: C:/Users/Alice.Smith/Desktop/vpn.conf\n"
+            + "Traceback File '/home/bob_dev/.win11_netmax_pro/crash_startup.log'\n"
+            + r"Bereits anonym: C:\Users\[USER]\AppData\Local\Win11NetMaxPro"
+        )
+        sanitized = app.sanitize_log_text(raw_log)
+
+        self.assertNotIn("MaxMustermann", sanitized)
+        self.assertNotIn("Alice.Smith", sanitized)
+        self.assertNotIn("bob_dev", sanitized)
+        self.assertIn(r"C:\Users\[USER]\AppData\Local\Win11NetMaxPro\netmax_wg.log", sanitized)
+        self.assertIn("C:/Users/[USER]/Desktop/vpn.conf", sanitized)
+        self.assertIn("/home/[USER]/.win11_netmax_pro/crash_startup.log", sanitized)
+        self.assertIn(r"C:\Users\[USER]\AppData\Local\Win11NetMaxPro", sanitized)
+
+    def test_initial_load_does_not_call_external_ip_automatically(self) -> None:
+        import inspect
+        src = inspect.getsource(app.NetMaxDashboardApp._initial_load)
+        self.assertNotIn("refresh_external_ip(", src)
 
 
 class TestConfigManager(unittest.TestCase):
