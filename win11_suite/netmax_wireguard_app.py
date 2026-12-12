@@ -1644,6 +1644,7 @@ class NetMaxEngine:
         self._last_watchdog_restart = 0.0
         self._watchdog_failures = 0
         self._last_synced_active_tunnel: str = ""
+        self._handshake_hint_logged: bool = False
 
     # ------------------------------------------------------------------
     # DYNAMISCHE WIREGUARD- & BACKUP-PFADAUFLÖSUNG
@@ -3454,6 +3455,15 @@ if ($s.Status -ne 'Running') {{
             return f"vor {delta // 60} m {delta % 60} s"
         return f"vor {delta // 3600} h {(delta % 3600) // 60} m"
 
+    def _maybe_log_handshake_hint(self, ping_ok: bool, handshake_age: str) -> None:
+        """Loggt einmalig einen beruhigenden Hinweis, wenn Tunnel & Ping laufen, aber 'Kein Handshake' anliegt."""
+        if ping_ok and handshake_age == "Kein Handshake" and not self._handshake_hint_logged:
+            self._handshake_hint_logged = True
+            self.logger.info(
+                "Hinweis: 'Kein Handshake' ist im eigenen Heimnetz (NAT-Loopback, z. B. direkt an der eigenen FRITZ!Box) "
+                "völlig normal – für einen echten VPN-Test am besten kurz über ein fremdes Netz oder einen Handy-Hotspot testen."
+            )
+
     def verify_tunnel_connectivity(self, tunnel_name: str) -> bool:
         ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
         ok = False
@@ -3474,6 +3484,7 @@ if ($s.Status -ne 'Running') {{
             self.logger.ok(
                 f"WireGuard-Tunnel '{tunnel_name}' verifiziert: Ping {ping_target} = {latency} ms | Handshake: {hs}"
             )
+            self._maybe_log_handshake_hint(True, hs)
             return True
 
         self.state.wg_status = "WARN"
@@ -3753,6 +3764,7 @@ Register-ScheduledTask `
             if ok:
                 self.state.wg_status = "OK"
                 self.state.wg_label = f"Sync aktiv ({tunnel.name} · {latency} ms{mtu_tag})"
+                self._maybe_log_handshake_hint(True, self.state.handshake_age)
             else:
                 self.state.wg_status = "WARN"
                 self.state.wg_label = f"Aktiv / Kein Ping ({tunnel.name})"
@@ -4152,7 +4164,12 @@ TUTORIAL_WORKFLOW_STEPS: List[Tuple[str, str]] = [
         "(z. B. aus deinem Router oder eigenen VPN-Server). Teile niemals echte .conf-Dateien oder Private Keys!\n"
         "• MTU 1360 (DSL/Router): Vermeidet Paketfragmentierung an DSL-Anschlüssen; vor Änderungen wird automatisch eine .bak-Sicherung erstellt.\n"
         "• Dienst auf Manual & Watchdog: Der Tunnel-Dienst startet erst nach bestandenem Gateway-Ping (Stufe 4). "
-        "Der optionale 30-Sekunden-Watchdog stellt die Verbindung bei kurzen Ausfällen automatisch wieder her.",
+        "Der optionale 30-Sekunden-Watchdog stellt die Verbindung bei kurzen Ausfällen automatisch wieder her.\n\n"
+        "Was bedeutet „Handshake“ / „Kein Handshake“?\n"
+        "• Ein WireGuard-Handshake ist der digitale Schlüsseltausch („Handschlag“) zwischen deinem PC und dem VPN-Server.\n"
+        "• Wenn du dich im eigenen Heimnetz befindest (z. B. direkt an der eigenen FRITZ!Box), ist die Anzeige "
+        "„Kein Handshake“ trotz grünem Tunnel-Status völlig normal (NAT-Loopback) und kein Fehler. "
+        "Für einen echten VPN-Verbindungstest verbinde den PC kurz mit einem fremden Netz oder einem Handy-Hotspot.",
     ),
 ]
 
@@ -4198,6 +4215,14 @@ LEXICON_ENTRIES: List[Tuple[str, str, str, str]] = [
         "Verwaltet lokale WireGuard-Tunnel, setzt den Dienst auf Manual (gegen Boot-Race-Conditions) und überwacht die Verbindung.",
         "Adminrechte: Ja | WireGuard: Ja",
         "Steuert lokale WireGuard-Dienste und passt auf Wunsch MTU=1360 an (mit .bak-Backup im Backup-Ordner).",
+    ),
+    (
+        "WireGuard-Handshake (Statusanzeige 'vor X s' / 'Kein Handshake')",
+        "Ein Handshake ist der digitale Schlüsseltausch (Handschlag) mit dem VPN-Server. Im eigenen Heimnetz "
+        "(z. B. direkt an der eigenen FRITZ!Box) ist 'Kein Handshake' wegen NAT-Loopback völlig normal — "
+        "der echte Tunnel lässt sich am besten über ein fremdes Netz oder einen Handy-Hotspot testen.",
+        "Adminrechte: Nein | WireGuard: Ja",
+        "Rein lesende Statusanzeige über wg.exe show <tunnel> latest-handshakes.",
     ),
     (
         "Autostart ohne UAC-Popup (Windows-Aufgabenplanung)",
