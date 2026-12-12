@@ -320,6 +320,70 @@ class TestWireGuardParsingAndSanitization(unittest.TestCase):
         src = inspect.getsource(app.NetMaxDashboardApp._initial_load)
         self.assertNotIn("refresh_external_ip(", src)
 
+    def test_strip_powershell_clixml_progress_filters_progress_but_keeps_real_errors(self) -> None:
+        clixml_progress = (
+            '#< CLIXML\n'
+            '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            '<Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T></TN>'
+            '<MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Module werden fuer erstmalige Verwendung vorbereitet.</AV>'
+            '<AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj></Objs>'
+        )
+        self.assertEqual(app.strip_powershell_clixml_progress(clixml_progress), "")
+
+        clixml_with_err = (
+            '#< CLIXML\n'
+            '<Objs Version="1.1.0.1"><S S="Error">Zugriff verweigert._x000D__x000A_</S></Objs>'
+        )
+        self.assertEqual(app.strip_powershell_clixml_progress(clixml_with_err), "Zugriff verweigert.")
+
+    def test_run_powershell_sets_progress_preference_silently_continue(self) -> None:
+        captured: dict[str, list[str]] = {}
+
+        def fake_run_cmd(args, timeout=30):
+            captured["args"] = list(args)
+            return 0, "ok", "#< CLIXML\n<Objs><Obj S=\"progress\"><PR><T>Completed</T></PR></Obj></Objs>"
+
+        with mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd):
+            rc, out, err = app.run_powershell("Write-Output 'ok'")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "ok")
+        self.assertEqual(err, "")
+        enc_idx = captured["args"].index("-EncodedCommand") + 1
+        import base64
+        decoded = base64.b64decode(captured["args"][enc_idx]).decode("utf-16-le")
+        self.assertTrue(decoded.startswith("$ProgressPreference = 'SilentlyContinue';"))
+
+    def test_get_handshake_age_parses_unix_timestamp_and_returns_kein_handshake_on_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+            logger = app.AppLogger(Path(tmpdir) / "test.log")
+            engine = app.NetMaxEngine(config=cfg, logger=logger)
+            synth_peer = "P" * 43 + "="
+            try:
+                now_ts = 1_750_000_000
+                with mock.patch.object(engine, "find_wg_cli", return_value=Path(r"C:\Program Files\WireGuard\wg.exe")):
+                    # Fall 1: Aktiver Handshake vor 14 Sekunden
+                    with mock.patch.object(app, "run_cmd", return_value=(0, f"{synth_peer}\t{now_ts - 14}\n", "")):
+                        with mock.patch.object(app.time, "time", return_value=float(now_ts)):
+                            self.assertEqual(engine.get_handshake_age("wg0"), "vor 14 s")
+
+                    # Fall 2: Timestamp 0 -> klar 'Kein Handshake' (nicht 'Ausstehend')
+                    with mock.patch.object(app, "run_cmd", return_value=(0, f"{synth_peer}\t0\n", "")):
+                        self.assertEqual(engine.get_handshake_age("wg0"), "Kein Handshake")
+
+                    # Fall 3: Fallback ueber 'wg show all latest-handshakes' bei Case-Differenz
+                    def fake_cmd(args, timeout=8):
+                        if "all" in args:
+                            return 0, f"WG0\t{synth_peer}\t{now_ts - 75}\n", ""
+                        return 1, "", "Unable to access interface"
+
+                    with mock.patch.object(app, "run_cmd", side_effect=fake_cmd):
+                        with mock.patch.object(app.time, "time", return_value=float(now_ts)):
+                            self.assertEqual(engine.get_handshake_age("wg0"), "vor 1 m 15 s")
+            finally:
+                logger.close()
+
 
 class TestConfigManager(unittest.TestCase):
     """Prueft Speichern, Laden, Korruptions-Recovery und Schreibfehler-Resilienz."""

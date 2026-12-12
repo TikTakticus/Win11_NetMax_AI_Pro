@@ -512,21 +512,53 @@ def run_cmd(
         return 1, "", str(exc)
 
 
+def strip_powershell_clixml_progress(stderr: str) -> str:
+    """
+    Entfernt reine PowerShell-CLIXML-Progress-Ausgaben (#< CLIXML ...), die beim
+    Modul-Autoload (z. B. NetAdapter) auf stderr landen, ohne echte Fehlermeldungen zu verschlucken.
+    """
+    if not stderr or "#< CLIXML" not in stderr:
+        return stderr.strip() if stderr else ""
+
+    cleaned_lines: List[str] = []
+    # Echte Error-Eintraege aus CLIXML (<S S="Error">...</S>) bei Bedarf extrahieren
+    error_entries = re.findall(r'<S\s+S="Error">(.*?)</S>', stderr, flags=re.IGNORECASE | re.DOTALL)
+    for entry in error_entries:
+        txt = (
+            entry.replace("_x000D__x000A_", " ")
+            .replace("_x000A_", " ")
+            .replace("_x000D_", " ")
+            .strip()
+        )
+        if txt:
+            cleaned_lines.append(txt)
+
+    # Nicht-CLIXML-Textzeilen vor/nach dem XML-Block erhalten
+    non_xml = re.sub(r"#<\s*CLIXML\s*<Objs\b.*?</Objs>", "", stderr, flags=re.IGNORECASE | re.DOTALL)
+    non_xml = re.sub(r"#<\s*CLIXML\s*", "", non_xml, flags=re.IGNORECASE).strip()
+    if non_xml:
+        cleaned_lines.append(non_xml)
+
+    return "\n".join(line for line in cleaned_lines if line).strip()
+
+
 def run_powershell(script: str, timeout: int = 45) -> Tuple[int, str, str]:
     """
-    Führt PowerShell mit -NoProfile -NonInteractive -ExecutionPolicy Bypass und
+    Führt PowerShell mit -NoProfile -NonInteractive -ExecutionPolicy Bypass,
+    unterdrücktem Progress-Stream ($ProgressPreference = 'SilentlyContinue') und
     expliziter UTF-8-Ausgabekodierung über -EncodedCommand (UTF-16LE Base64) aus.
     """
     ps_exe = find_system_tool("powershell.exe")
     ps_cmd = str(ps_exe) if ps_exe else "powershell.exe"
     wrapped = (
+        "$ProgressPreference = 'SilentlyContinue';\n"
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n"
         "$OutputEncoding = [System.Text.Encoding]::UTF8;\n"
         "$ErrorActionPreference = 'Stop'\n"
         + script
     )
     encoded = base64.b64encode(wrapped.encode("utf-16-le")).decode("ascii")
-    return run_cmd(
+    rc, out, err = run_cmd(
         [
             ps_cmd,
             "-NoProfile",
@@ -538,6 +570,7 @@ def run_powershell(script: str, timeout: int = 45) -> Tuple[int, str, str]:
         ],
         timeout=timeout,
     )
+    return rc, out, strip_powershell_clixml_progress(err)
 
 
 def ps_quote(value: str) -> str:
@@ -1644,7 +1677,25 @@ class NetMaxEngine:
         return None
 
     def find_wg_cli(self) -> Optional[Path]:
-        found_which = shutil.which("wg")
+        # 1. Benutzerdefinierter WireGuard-Pfad (falls gesetzt)
+        custom = str(self.config.get("wireguard_exe_path", "") or "").strip()
+        if custom:
+            sibling = Path(custom).with_name("wg.exe")
+            if sibling.exists():
+                return sibling
+
+        # 2. Expliziter Standardpfad C:\Program Files\WireGuard\wg.exe (und dynamische ProgramFiles)
+        candidates: List[Path] = [Path(r"C:\Program Files\WireGuard\wg.exe")]
+        for base in get_program_files_dirs():
+            cand = base / "WireGuard" / "wg.exe"
+            if cand not in candidates:
+                candidates.append(cand)
+        for cand in candidates:
+            if cand.exists():
+                return cand
+
+        # 3. Fallback: wg.exe im System-PATH oder neben wireguard.exe
+        found_which = shutil.which("wg.exe") or shutil.which("wg")
         if found_which:
             return Path(found_which)
         wg_exe = self.find_wireguard_exe()
@@ -1652,10 +1703,6 @@ class NetMaxEngine:
             sibling = wg_exe.with_name("wg.exe")
             if sibling.exists():
                 return sibling
-        for base in get_program_files_dirs():
-            candidate = base / "WireGuard" / "wg.exe"
-            if candidate.exists():
-                return candidate
         return None
 
     def get_conf_search_dirs(self) -> List[Path]:
@@ -3358,29 +3405,54 @@ if ($s.Status -ne 'Running') {{
 
         return reapplied
 
+    @staticmethod
+    def _parse_latest_handshake_timestamp(stdout: str, tunnel_filter: Optional[str] = None) -> int:
+        """Parst den neuesten Unix-Timestamp aus 'wg.exe show <tunnel|all> latest-handshakes'."""
+        latest_ts = 0
+        for line in (stdout or "").splitlines():
+            parts = line.strip().split()
+            if tunnel_filter is not None:
+                # Format bei 'wg show all latest-handshakes': <interface> <pubkey> <timestamp>
+                if len(parts) < 3 or parts[0].lower() != tunnel_filter.lower():
+                    continue
+                ts_raw = parts[-1]
+            else:
+                # Format bei 'wg show <tunnel> latest-handshakes': <pubkey> <timestamp>
+                if len(parts) < 2:
+                    continue
+                ts_raw = parts[-1]
+            try:
+                ts = int(ts_raw)
+                if ts > latest_ts:
+                    latest_ts = ts
+            except ValueError:
+                pass
+        return latest_ts
+
     def get_handshake_age(self, tunnel_name: str) -> str:
         wg_cli = self.find_wg_cli()
         if not wg_cli:
             return "wg.exe n/v"
-        rc, out, _ = run_cmd([str(wg_cli), "show", tunnel_name, "latest-handshakes"], timeout=8)
-        if rc != 0 or not out:
-            return "Kein Handshake"
+
         latest_ts = 0
-        for line in out.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                try:
-                    ts = int(parts[1])
-                    if ts > latest_ts:
-                        latest_ts = ts
-                except ValueError:
-                    pass
+        rc, out, _ = run_cmd([str(wg_cli), "show", tunnel_name, "latest-handshakes"], timeout=8)
+        if rc == 0 and out:
+            latest_ts = self._parse_latest_handshake_timestamp(out)
+        else:
+            # Fallback bei abweichender Groß-/Kleinschreibung des Tunnel-Interface-Namens
+            rc_all, out_all, _ = run_cmd([str(wg_cli), "show", "all", "latest-handshakes"], timeout=8)
+            if rc_all == 0 and out_all:
+                latest_ts = self._parse_latest_handshake_timestamp(out_all, tunnel_filter=tunnel_name)
+
         if latest_ts <= 0:
-            return "Ausstehend"
+            return "Kein Handshake"
+
         delta = max(0, int(time.time()) - latest_ts)
         if delta < 60:
-            return f"vor {delta}s"
-        return f"vor {delta // 60}m {delta % 60}s"
+            return f"vor {delta} s"
+        if delta < 3600:
+            return f"vor {delta // 60} m {delta % 60} s"
+        return f"vor {delta // 3600} h {(delta % 3600) // 60} m"
 
     def verify_tunnel_connectivity(self, tunnel_name: str) -> bool:
         ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
