@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -4253,7 +4254,29 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         action="store_true",
         help="Internes Flag zur Vermeidung von UAC-Endlosschleifen.",
     )
-    return parser.parse_args(argv)
+    known_args, _unknown = parser.parse_known_args(argv)
+    return known_args
+
+
+def _report_fatal_startup_error(exc: BaseException) -> None:
+    """Schreibt Startfehler nach crash_startup.log und zeigt unter Windows eine klare Meldung."""
+    tb_text = sanitize_log_text(traceback.format_exc())
+    crash_log = USER_DATA_DIR / "crash_startup.log"
+    try:
+        crash_log.parent.mkdir(parents=True, exist_ok=True)
+        crash_log.write_text(tb_text, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    if is_windows():
+        try:
+            msg = (
+                f"{APP_TITLE} konnte nicht gestartet werden.\n\n"
+                f"Fehler: {exc}\n\n"
+                f"Details wurden gespeichert unter:\n{crash_log}"
+            )
+            ctypes.windll.user32.MessageBoxW(None, msg, f"{APP_TITLE} - Startfehler", 0x10)
+        except Exception:
+            pass
 
 
 def main() -> int:
@@ -4290,6 +4313,9 @@ def main() -> int:
         )
         app.mainloop()
         return 0
+    except Exception as exc:
+        _report_fatal_startup_error(exc)
+        return 1
     finally:
         guard.release()
 
