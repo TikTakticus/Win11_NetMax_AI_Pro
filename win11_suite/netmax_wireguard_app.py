@@ -651,10 +651,52 @@ class TunnelInfo:
     service_status: str = "Unknown"
     start_type: str = "Unknown"
     conf_path: Optional[Path] = None
+    official_conf_path: Optional[Path] = None
     is_dpapi: bool = False
+    is_official: bool = False
+    wintun_up: bool = False
+    live_mtu: Optional[int] = None
     mtu: Optional[int] = None
     dns: str = ""
     endpoint: str = ""
+
+
+def is_tunnel_active(tunnel: Optional[TunnelInfo]) -> bool:
+    """Prüft den echten Live-Zustand (laufender WireGuardTunnel$-Dienst oder aktiver Wintun-Adapter)."""
+    if not tunnel:
+        return False
+    return (tunnel.service_exists and tunnel.service_status.lower() == "running") or bool(tunnel.wintun_up)
+
+
+def select_active_or_preferred_tunnel(
+    tunnels: List[TunnelInfo],
+    saved_name: str = "",
+) -> Optional[TunnelInfo]:
+    """
+    Reine, testbare Tunnel-Auswahl mit Vorrang für tatsächlich laufende Dienste:
+    1. Aktiv laufender Tunnel (bei mehreren: zuerst saved_name, dann offizielles Profil).
+    2. Gespeichertes Profil (saved_name), falls vorhanden.
+    3. Offizielles WireGuard-Profil vor lokalen Kopien, sonst erster Eintrag.
+    """
+    if not tunnels:
+        return None
+
+    saved_clean = (saved_name or "").strip()
+    active = [t for t in tunnels if is_tunnel_active(t)]
+    if active:
+        for t in active:
+            if saved_clean and t.name == saved_clean:
+                return t
+        active.sort(key=lambda t: (0 if t.is_official else 1, t.name.casefold()))
+        return active[0]
+
+    if saved_clean:
+        for t in tunnels:
+            if t.name == saved_clean:
+                return t
+
+    ordered = sorted(tunnels, key=lambda t: (0 if t.is_official else 1, t.name.casefold()))
+    return ordered[0]
 
 
 @dataclass
@@ -693,6 +735,7 @@ class NetMaxEngine:
         self.last_scan: Optional[FirstRunScanResult] = None
         self._last_watchdog_restart = 0.0
         self._watchdog_failures = 0
+        self._last_synced_active_tunnel: str = ""
 
     # ------------------------------------------------------------------
     # DYNAMISCHE WIREGUARD- & BACKUP-PFADAUFLÖSUNG
@@ -1687,28 +1730,50 @@ foreach ($r in $routes) {
             pass
         return mtu, dns, endpoint
 
+    def get_official_conf_dirs(self) -> List[Path]:
+        """Liefert die offiziellen Konfigurationsordner von WireGuard für Windows."""
+        return [base / "WireGuard" / "Data" / "Configurations" for base in get_program_files_dirs()]
+
     def discover_tunnels_with_status(self) -> Tuple[List[TunnelInfo], bool]:
         """
-        Erkennt installierte WireGuardTunnel$*-Dienste sowie .conf/.conf.dpapi Profile.
+        Erkennt installierte WireGuardTunnel$*-Dienste, live aktive Wintun-Adapter (inkl. Live-MTU)
+        sowie offizielle (.conf.dpapi/.conf) und lokale Profile.
         Gibt (tunnels, restricted) zurück und stürzt bei fehlenden Adminrechten niemals ab.
         """
         found: Dict[str, TunnelInfo] = {}
         restricted = False
+        official_dirs = {str(d).casefold() for d in self.get_official_conf_dirs()}
 
         if is_windows():
             ps_svc = r"""
 $svcs = Get-CimInstance Win32_Service -Filter "Name LIKE 'WireGuardTunnel$%'" -ErrorAction SilentlyContinue
+$svcList = @()
 if ($svcs) {
-    $svcs | ForEach-Object {
-        [PSCustomObject]@{
-            Name      = $_.Name
-            State     = $_.State
-            StartMode = $_.StartMode
+    foreach ($s in $svcs) {
+        $svcList += [PSCustomObject]@{
+            Name      = [string]$s.Name
+            State     = [string]$s.State
+            StartMode = [string]$s.StartMode
+            PathName  = [string]$s.PathName
         }
-    } | ConvertTo-Json -Compress
-} else {
-    Write-Output '[]'
+    }
 }
+$wintunList = @()
+$nics = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+    $_.InterfaceDescription -match 'WireGuard|Wintun'
+}
+foreach ($n in $nics) {
+    $ipIf = Get-NetIPInterface -InterfaceIndex $n.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    $wintunList += [PSCustomObject]@{
+        Name    = [string]$n.Name
+        IsUp    = ($n.Status -eq 'Up')
+        LiveMtu = if ($ipIf -and $ipIf.NlMtu) { [int]$ipIf.NlMtu } else { $null }
+    }
+}
+[PSCustomObject]@{
+    Services = $svcList
+    Wintun   = $wintunList
+} | ConvertTo-Json -Depth 4 -Compress
 """
             rc, out, err = run_powershell(ps_svc, timeout=15)
             if rc != 0 and re.search(r"Access is denied|Zugriff verweigert|Unauthorized", err or "", re.I):
@@ -1716,25 +1781,53 @@ if ($svcs) {
             elif rc == 0 and out:
                 try:
                     parsed = json.loads(out)
-                    if isinstance(parsed, dict):
-                        parsed = [parsed]
-                    for item in parsed:
+                    # Abwärtskompatibel: falls Mock/ältere Antwort direkt eine Liste liefert
+                    if isinstance(parsed, list):
+                        svc_items = parsed
+                        wintun_items: List[Dict[str, Any]] = []
+                    elif isinstance(parsed, dict):
+                        raw_svcs = parsed.get("Services", [])
+                        svc_items = [raw_svcs] if isinstance(raw_svcs, dict) else (raw_svcs or [])
+                        raw_wt = parsed.get("Wintun", [])
+                        wintun_items = [raw_wt] if isinstance(raw_wt, dict) else (raw_wt or [])
+                    else:
+                        svc_items = []
+                        wintun_items = []
+
+                    for item in svc_items:
                         svc_name = str(item.get("Name", ""))
                         if svc_name.startswith("WireGuardTunnel$"):
                             t_name = svc_name.split("$", 1)[1]
+                            path_name = str(item.get("PathName", "") or "")
+                            is_off = "wireguard\\data\\configurations" in path_name.casefold()
                             found[t_name] = TunnelInfo(
                                 name=t_name,
                                 service_name=svc_name,
                                 service_exists=True,
                                 service_status=str(item.get("State", "Unknown")),
                                 start_type=str(item.get("StartMode", "Unknown")),
+                                is_official=is_off,
                             )
+
+                    for wt in wintun_items:
+                        t_name = str(wt.get("Name", "")).strip()
+                        if not t_name:
+                            continue
+                        info = found.setdefault(
+                            t_name,
+                            TunnelInfo(name=t_name, service_name=f"WireGuardTunnel${t_name}"),
+                        )
+                        info.wintun_up = bool(wt.get("IsUp", False))
+                        raw_mtu = wt.get("LiveMtu")
+                        if isinstance(raw_mtu, int) and 576 <= raw_mtu <= 9000:
+                            info.live_mtu = raw_mtu
                 except Exception:
                     pass
 
         for directory in self.get_conf_search_dirs():
             if not directory.exists():
                 continue
+            dir_is_official = str(directory).casefold() in official_dirs
             try:
                 for entry in directory.iterdir():
                     if not entry.is_file():
@@ -1748,6 +1841,9 @@ if ($svcs) {
                             t_name,
                             TunnelInfo(name=t_name, service_name=f"WireGuardTunnel${t_name}"),
                         )
+                        if dir_is_official:
+                            info.is_official = True
+                            info.official_conf_path = entry
                         if info.conf_path is None:
                             info.conf_path = entry
                             info.is_dpapi = True
@@ -1757,6 +1853,10 @@ if ($svcs) {
                             t_name,
                             TunnelInfo(name=t_name, service_name=f"WireGuardTunnel${t_name}"),
                         )
+                        if dir_is_official:
+                            info.is_official = True
+                            if info.official_conf_path is None:
+                                info.official_conf_path = entry
                         if info.conf_path is None or info.is_dpapi:
                             info.conf_path = entry
                             info.is_dpapi = False
@@ -1782,20 +1882,72 @@ if ($svcs) {
         if not tunnels:
             return None
         saved = str(self.config.get("selected_tunnel", "")).strip()
-        for t in tunnels:
-            if t.name == saved:
-                return t
-        self.config.set("selected_tunnel", tunnels[0].name)
-        return tunnels[0]
+        chosen = select_active_or_preferred_tunnel(tunnels, saved)
+        if chosen and chosen.name != saved:
+            self.config.set("selected_tunnel", chosen.name)
+            if is_tunnel_active(chosen) and saved:
+                self.logger.info(
+                    f"Aktiver WireGuard-Tunnel '{chosen.name}' live erkannt – Steuerung automatisch synchronisiert."
+                )
+        return chosen
+
+    def get_interface_mtu(self, tunnel_name: str) -> Optional[int]:
+        """Liest die aktuelle Live-IPv4-MTU des aktiven WireGuard-/Wintun-Interfaces."""
+        if not is_windows():
+            return None
+        ps = f"""
+$if = Get-NetIPInterface -InterfaceAlias {ps_quote(tunnel_name)} -AddressFamily IPv4 -ErrorAction SilentlyContinue
+if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
+"""
+        rc, out, _ = run_powershell(ps, timeout=10)
+        if rc == 0 and out.strip().isdigit():
+            val = int(out.strip())
+            if 576 <= val <= 9000:
+                return val
+        return None
+
+    def apply_live_interface_mtu(self, tunnel_name: str, target_mtu: int = 1360) -> Tuple[bool, str]:
+        """
+        Setzt MTU live am aktiven Wintun-Interface via netsh (funktioniert sowohl für
+        Klartext-.conf als auch für offizielle DPAPI-verschlüsselte WireGuard-Profile).
+        """
+        if not is_windows():
+            return False, "Live-Interface-MTU nur unter Windows verfügbar."
+        current = self.get_interface_mtu(tunnel_name)
+        if current == target_mtu:
+            return True, f"Live-Interface-MTU für '{tunnel_name}' ist bereits optimal ({target_mtu})."
+
+        netsh_exe = find_system_tool("netsh.exe")
+        cmd = [
+            str(netsh_exe) if netsh_exe else "netsh.exe",
+            "interface",
+            "ipv4",
+            "set",
+            "subinterface",
+            tunnel_name,
+            f"mtu={target_mtu}",
+            "store=active",
+        ]
+        rc, out, err = run_cmd(cmd, timeout=12)
+        if rc == 0:
+            return True, f"Live-Interface-MTU für '{tunnel_name}' auf {target_mtu} gesetzt (vorher: {current or 'Standard'})."
+        return False, f"Live-MTU-Anpassung für '{tunnel_name}' fehlgeschlagen: {err or out}"
 
     def optimize_mtu_1360(self, tunnel: TunnelInfo) -> Tuple[bool, str]:
-        """Prüft und setzt MTU = 1360 für DSL-/Router-Anschlüsse (legt Backup im Backup-Ordner an)."""
-        if not tunnel.conf_path or not tunnel.conf_path.exists():
-            return False, "Keine Klartext-.conf-Datei gefunden."
-        if tunnel.is_dpapi or tunnel.conf_path.name.endswith(".dpapi"):
+        """
+        Prüft und setzt MTU = 1360 für DSL-/Router-Anschlüsse.
+        Bei Klartext-.conf wird die Datei (mit Backup) angepasst; bei offiziellen .conf.dpapi-Profilen
+        wird die MTU live direkt am aktiven Wintun-Interface angewendet.
+        """
+        if not tunnel.conf_path or not tunnel.conf_path.exists() or tunnel.is_dpapi or tunnel.conf_path.name.endswith(".dpapi"):
+            if is_tunnel_active(tunnel):
+                ok_live, msg_live = self.apply_live_interface_mtu(tunnel.name, 1360)
+                if ok_live:
+                    tunnel.live_mtu = 1360
+                return ok_live, msg_live
             return (
                 False,
-                "Profil ist DPAPI-verschlüsselt (.conf.dpapi). Für automatische MTU-Anpassung bitte Klartext-.conf importieren.",
+                "Offizielles DPAPI-Profil (.conf.dpapi): MTU 1360 wird automatisch live angewendet, sobald der Tunnel aktiv ist.",
             )
 
         try:
@@ -1834,6 +1986,9 @@ if ($svcs) {
 
             if not changed:
                 tunnel.mtu = 1360
+                if is_tunnel_active(tunnel):
+                    self.apply_live_interface_mtu(tunnel.name, 1360)
+                    tunnel.live_mtu = 1360
                 return True, "MTU ist bereits optimal auf 1360 gesetzt."
 
             b_ok, bdir = self.ensure_backup_dir()
@@ -1846,6 +2001,9 @@ if ($svcs) {
                 shutil.copy2(tunnel.conf_path, backup_path)
             tunnel.conf_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
             tunnel.mtu = 1360
+            if is_tunnel_active(tunnel):
+                self.apply_live_interface_mtu(tunnel.name, 1360)
+                tunnel.live_mtu = 1360
             return True, f"MTU erfolgreich auf 1360 optimiert (Backup: {backup_path.name})."
         except Exception as exc:
             return False, f"MTU-Optimierung fehlgeschlagen: {exc}"
@@ -1879,6 +2037,7 @@ if ($svcs) {
                     "Profil lokal gespeichert, aber wireguard.exe wurde nicht gefunden. Bitte WireGuard installieren oder Pfad im System-Scan wählen.",
                 )
 
+            self.stop_conflicting_tunnels(keep_tunnel_name=safe_stem)
             run_cmd([str(wg_exe), "/uninstalltunnelservice", safe_stem], timeout=20)
             time.sleep(0.8)
             rc, out, err = run_cmd([str(wg_exe), "/installtunnelservice", str(dest_conf)], timeout=25)
@@ -1901,9 +2060,62 @@ if ($svcs) {
         self.logger.warn(f"Konnte Starttyp für '{svc}' nicht auf Manual setzen: {err}")
         return False
 
+    def stop_conflicting_tunnels(self, keep_tunnel_name: str) -> List[str]:
+        """
+        Beendet konkurrierende laufende WireGuardTunnel$*-Dienste sauber, bevor ein anderer
+        Tunnel gestartet wird – damit der Nutzer in der originalen WireGuard-App nichts manuell deaktivieren muss.
+        """
+        stopped: List[str] = []
+        tunnels = self.discover_tunnels()
+        wg_exe = self.find_wireguard_exe()
+
+        for t in tunnels:
+            if t.name == keep_tunnel_name:
+                continue
+            if not is_tunnel_active(t):
+                continue
+            self.logger.info(
+                f"Konflikt-Schutz: Beende anderen laufenden WireGuard-Tunnel '{t.name}' automatisch..."
+            )
+            ok = False
+            if wg_exe and wg_exe.exists():
+                rc_u, _, _ = run_cmd([str(wg_exe), "/uninstalltunnelservice", t.name], timeout=20)
+                if rc_u == 0:
+                    ok = True
+            if not ok:
+                ps_stop = f"""
+$s = Get-Service -Name {ps_quote(t.service_name)} -ErrorAction SilentlyContinue
+if ($s -and $s.Status -ne 'Stopped') {{
+    Stop-Service -Name {ps_quote(t.service_name)} -Force -ErrorAction SilentlyContinue
+    $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
+}}
+"""
+                run_powershell(ps_stop, timeout=20)
+            stopped.append(t.name)
+
+        if stopped:
+            time.sleep(0.8)
+        return stopped
+
     def stop_tunnel(self, tunnel_name: str) -> bool:
         svc = f"WireGuardTunnel${tunnel_name}"
-        self.logger.info(f"Stoppe WireGuard-Tunnel '{tunnel_name}'...")
+        tunnels = self.discover_tunnels()
+        target = next((t for t in tunnels if t.name == tunnel_name), None)
+        wg_exe = self.find_wireguard_exe()
+
+        self.logger.info(f"Stoppe WireGuard-Tunnel '{tunnel_name}' (Official Service Sync)...")
+
+        # Bei offiziellen WireGuard-Profilen deinstalliert /uninstalltunnelservice den Dienst
+        # exakt wie der 'Deaktivieren'-Button der originalen WireGuard-App (Tray-Symbol wird grau).
+        if target and (target.is_official or target.official_conf_path or target.is_dpapi) and wg_exe and wg_exe.exists():
+            rc_u, _, _ = run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
+            if rc_u == 0:
+                self._last_synced_active_tunnel = ""
+                self.logger.ok(f"Offizieller WireGuard-Tunnel '{tunnel_name}' synchron gestoppt.")
+                self.state.wg_status = "WARN"
+                self.state.wg_label = f"Gestoppt ({tunnel_name})"
+                return True
+
         ps = f"""
 $s = Get-Service -Name {ps_quote(svc)} -ErrorAction SilentlyContinue
 if ($s -and $s.Status -ne 'Stopped') {{
@@ -1913,6 +2125,7 @@ if ($s -and $s.Status -ne 'Stopped') {{
 """
         rc, _, err = run_powershell(ps, timeout=25)
         if rc == 0:
+            self._last_synced_active_tunnel = ""
             self.logger.ok(f"WireGuard-Tunnel '{tunnel_name}' sauber gestoppt.")
             self.state.wg_status = "WARN"
             self.state.wg_label = f"Gestoppt ({tunnel_name})"
@@ -1921,17 +2134,39 @@ if ($s -and $s.Status -ne 'Stopped') {{
         return False
 
     def start_or_restart_tunnel(self, tunnel_name: str, force_restart: bool = False) -> bool:
+        """
+        Startet, übernimmt oder startet einen WireGuard-Tunnel konfliktfrei neu:
+        - Beendet automatisch konkurrierende laufende WireGuard-Dienste.
+        - Übernimmt einen bereits laufenden Ziel-Tunnel nahtlos (wenn force_restart=False).
+        - Nutzt bei offiziellen Profilen stets den originalen Pfad unter
+          Program Files\\WireGuard\\Data\\Configurations\\ per wireguard.exe /installtunnelservice,
+          damit das grüne Tray-Symbol der originalen WireGuard-App synchron bleibt.
+        - Wendet MTU = 1360 anschließend live auf das aktive Wintun-Interface an.
+        """
         svc = f"WireGuardTunnel${tunnel_name}"
+        self.stop_conflicting_tunnels(keep_tunnel_name=tunnel_name)
+
         tunnels = self.discover_tunnels()
         target = next((t for t in tunnels if t.name == tunnel_name), None)
+        wg_exe = self.find_wireguard_exe()
 
-        if target and not target.service_exists and target.conf_path and target.conf_path.exists():
-            wg_exe = self.find_wireguard_exe()
-            if wg_exe and wg_exe.exists():
-                self.logger.info(f"Installiere fehlenden Tunnel-Dienst für '{tunnel_name}'...")
-                run_cmd([str(wg_exe), "/installtunnelservice", str(target.conf_path)], timeout=25)
-                time.sleep(1.0)
+        # 1. Nahtlose Übernahme eines bereits laufenden Tunnels (kein unnötiger Disconnect)
+        if target and is_tunnel_active(target) and not force_restart:
+            self.logger.ok(
+                f"Laufender WireGuard-Tunnel '{tunnel_name}' automatisch übernommen (Official Service Sync)."
+            )
+            if self.config.get("mtu_optimize_1360", True):
+                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel_name, 1360)
+                if ok_mtu:
+                    self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
+                else:
+                    self.logger.warn(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
+            if target.service_exists:
+                self.ensure_tunnel_manual_startup(tunnel_name)
+            self._last_synced_active_tunnel = tunnel_name
+            return self.verify_tunnel_connectivity(tunnel_name)
 
+        # 2. Klartext-.conf vor Start auf MTU=1360 prüfen (bei DPAPI erfolgt Live-Apply nach Start)
         if target and self.config.get("mtu_optimize_1360", True) and not target.is_dpapi and target.conf_path:
             ok_mtu, msg_mtu = self.optimize_mtu_1360(target)
             if ok_mtu:
@@ -1939,9 +2174,46 @@ if ($s -and $s.Status -ne 'Stopped') {{
             else:
                 self.logger.warn(f"MTU-Check ({tunnel_name}): {msg_mtu}")
 
-        self.ensure_tunnel_manual_startup(tunnel_name)
+        # 3. Offiziellen Pfad (Program Files\WireGuard\Data\Configurations\...) bevorzugen,
+        #    damit WireGuardManager das grüne Aktiv-Symbol in der Taskleiste anzeigt.
+        install_conf: Optional[Path] = None
+        if target:
+            if target.official_conf_path and target.official_conf_path.exists():
+                install_conf = target.official_conf_path
+            elif target.conf_path and target.conf_path.exists():
+                install_conf = target.conf_path
 
-        ps_start = f"""
+        started_via_official_cli = False
+        if wg_exe and wg_exe.exists() and install_conf:
+            use_official_reinstall = (
+                (target is not None and (target.is_official or target.official_conf_path is not None))
+                or (target is not None and not target.service_exists)
+            )
+            if use_official_reinstall:
+                if target and (target.service_exists or is_tunnel_active(target)):
+                    self.logger.info(
+                        f"Synchroner Neustart des offiziellen WireGuard-Dienstes '{tunnel_name}'..."
+                    )
+                    run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
+                    time.sleep(0.8)
+                else:
+                    self.logger.info(
+                        f"Aktiviere offiziellen WireGuard-Tunnel '{tunnel_name}' (Tray-Sync)..."
+                    )
+                rc_inst, out_inst, err_inst = run_cmd(
+                    [str(wg_exe), "/installtunnelservice", str(install_conf)],
+                    timeout=25,
+                )
+                if rc_inst == 0:
+                    started_via_official_cli = True
+                    time.sleep(1.2)
+                else:
+                    self.logger.warn(
+                        f"wireguard.exe /installtunnelservice meldete Fehler ({err_inst or out_inst}) – nutze Dienst-Fallback."
+                    )
+
+        if not started_via_official_cli:
+            ps_start = f"""
 $svcName = {ps_quote(svc)}
 $s = Get-Service -Name $svcName -ErrorAction Stop
 if ($s.Status -eq 'Running' -and {'$true' if force_restart else '$false'}) {{
@@ -1955,16 +2227,61 @@ if ($s.Status -ne 'Running') {{
     $s.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
 }}
 """
-        rc, _, err = run_powershell(ps_start, timeout=30)
-        if rc != 0:
-            self.logger.error(f"Start/Neustart von '{svc}' fehlgeschlagen: {err}")
-            self.state.wg_status = "ERR"
-            self.state.wg_label = f"Fehler ({tunnel_name})"
+            rc, _, err = run_powershell(ps_start, timeout=30)
+            if rc != 0:
+                self.logger.error(f"Start/Neustart von '{svc}' fehlgeschlagen: {err}")
+                self.state.wg_status = "ERR"
+                self.state.wg_label = f"Fehler ({tunnel_name})"
+                return False
+
+        self.ensure_tunnel_manual_startup(tunnel_name)
+        self.logger.ok(f"Dienst '{svc}' läuft – synchronisiere Interface-Tweaks & Konnektivität...")
+        time.sleep(1.5)
+
+        if self.config.get("mtu_optimize_1360", True):
+            ok_live, msg_live = self.apply_live_interface_mtu(tunnel_name, 1360)
+            if ok_live:
+                self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
+            else:
+                self.logger.warn(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
+
+        self._last_synced_active_tunnel = tunnel_name
+        return self.verify_tunnel_connectivity(tunnel_name)
+
+    def sync_external_tunnel_tweaks(self, tunnel: TunnelInfo) -> bool:
+        """
+        Erkennt, wenn ein Tunnel extern über die originale WireGuard-App gestartet oder neu gestartet wurde,
+        und wendet gewünschte NetMax-Interface-Optimierungen (z. B. MTU = 1360) automatisch wieder an.
+        """
+        if not is_tunnel_active(tunnel):
             return False
 
-        self.logger.ok(f"Dienst '{svc}' läuft – prüfe Handshake & Tunnel-Konnektivität...")
-        time.sleep(2.0)
-        return self.verify_tunnel_connectivity(tunnel_name)
+        reapplied = False
+        externally_changed = self._last_synced_active_tunnel != tunnel.name
+
+        if self.config.get("mtu_optimize_1360", True) and is_windows() and is_admin():
+            live_mtu = tunnel.live_mtu if tunnel.live_mtu is not None else self.get_interface_mtu(tunnel.name)
+            if live_mtu is not None and live_mtu != 1360:
+                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel.name, 1360)
+                if ok_mtu:
+                    tunnel.live_mtu = 1360
+                    reapplied = True
+                    self.logger.ok(
+                        f"[Auto-Sync] Externer WireGuard-Start erkannt ({tunnel.name}, MTU war {live_mtu}) -> {msg_mtu}"
+                    )
+                else:
+                    self.logger.warn(f"[Auto-Sync] Konnte Live-MTU nicht nachziehen: {msg_mtu}")
+            elif live_mtu == 1360:
+                tunnel.live_mtu = 1360
+
+        if externally_changed:
+            self._last_synced_active_tunnel = tunnel.name
+            self.logger.info(
+                f"[Auto-Sync] NetMax Pro greift aktiv auf laufenden WireGuard-Tunnel '{tunnel.name}' "
+                f"(MTU: {tunnel.live_mtu or tunnel.mtu or 'Standard'})."
+            )
+
+        return reapplied
 
     def get_handshake_age(self, tunnel_name: str) -> str:
         wg_cli = self.find_wg_cli()
@@ -2278,23 +2595,28 @@ Register-ScheduledTask `
         self.is_autostart_enabled()
 
         tunnel = self.get_selected_tunnel()
-        if tunnel and tunnel.service_exists and tunnel.service_status.lower() == "running":
+        if tunnel and is_tunnel_active(tunnel):
+            if not self.op_lock.locked():
+                self.sync_external_tunnel_tweaks(tunnel)
             ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
             ok, latency = icmp_ping(ping_target, timeout_ms=1200)
             self.state.ping_ms = latency
             self.state.handshake_age = self.get_handshake_age(tunnel.name)
+            mtu_tag = f" · MTU {tunnel.live_mtu}" if tunnel.live_mtu else ""
             if ok:
                 self.state.wg_status = "OK"
-                self.state.wg_label = f"Aktiv ({tunnel.name} · {latency} ms)"
+                self.state.wg_label = f"Sync aktiv ({tunnel.name} · {latency} ms{mtu_tag})"
             else:
                 self.state.wg_status = "WARN"
                 self.state.wg_label = f"Aktiv / Kein Ping ({tunnel.name})"
         elif tunnel:
+            self._last_synced_active_tunnel = ""
             self.state.wg_status = "WARN"
             self.state.wg_label = f"Gestoppt ({tunnel.name})"
             self.state.ping_ms = None
             self.state.handshake_age = "—"
         else:
+            self._last_synced_active_tunnel = ""
             self.state.wg_status = "WARN"
             self.state.wg_label = "Kein Tunnel"
             self.state.ping_ms = None
@@ -2303,25 +2625,28 @@ Register-ScheduledTask `
         return self.state
 
     def watchdog_tick(self) -> None:
-        """Prüft alle 30 Sekunden den aktiven Tunnel und führt bei Abbruch einen sicheren Reconnect aus."""
+        """Prüft alle 30 Sekunden den aktiven Tunnel, zieht externe Neustarts nach und führt bei Abbruch einen Reconnect aus."""
         if not self.config.get("watchdog_enabled", True):
             return
         if self.op_lock.locked():
             return
 
         tunnel = self.get_selected_tunnel()
-        if not tunnel or not tunnel.service_exists:
+        if not tunnel or (not tunnel.service_exists and not tunnel.wintun_up and not tunnel.official_conf_path and not tunnel.conf_path):
             return
 
         ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
-        service_running = tunnel.service_status.lower() == "running"
+        service_running = is_tunnel_active(tunnel)
+        if service_running:
+            self.sync_external_tunnel_tweaks(tunnel)
         ping_ok, latency = icmp_ping(ping_target, timeout_ms=1500) if service_running else (False, None)
         self.state.ping_ms = latency
 
         if service_running and ping_ok:
             self._watchdog_failures = 0
+            mtu_tag = f" · MTU {tunnel.live_mtu}" if tunnel.live_mtu else ""
             self.state.wg_status = "OK"
-            self.state.wg_label = f"Aktiv ({tunnel.name} · {latency} ms)"
+            self.state.wg_label = f"Sync aktiv ({tunnel.name} · {latency} ms{mtu_tag})"
             return
 
         self._watchdog_failures += 1
@@ -3889,8 +4214,13 @@ class NetMaxDashboardApp(ctk.CTk):
             self.var_tunnel.set(selected)
             cur = next((t for t in st.tunnels if t.name == selected), None)
             if cur:
-                if cur.is_dpapi:
-                    self.lbl_wg_mtu.configure(text="DPAPI-verschlüsselt (.dpapi)", text_color=C_WARN)
+                if cur.live_mtu == 1360:
+                    suffix = "Live-Sync (.dpapi)" if cur.is_dpapi else "Live-Sync (optimal)"
+                    self.lbl_wg_mtu.configure(text=f"1360 {suffix}", text_color=C_SUCCESS)
+                elif cur.live_mtu:
+                    self.lbl_wg_mtu.configure(text=f"{cur.live_mtu} Live (Ziel: 1360)", text_color=C_WARN)
+                elif cur.is_dpapi:
+                    self.lbl_wg_mtu.configure(text="DPAPI-Profil (Auto-MTU bei Start)", text_color=C_WARN)
                 elif cur.mtu == 1360:
                     self.lbl_wg_mtu.configure(text="1360 (optimal)", text_color=C_SUCCESS)
                 elif cur.mtu:

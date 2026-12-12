@@ -461,5 +461,153 @@ class TestReadonlySystemScan(unittest.TestCase):
                 self.assertNotIn("creationflags", kwargs)
 
 
+class TestWireGuardOfficialServiceSync(unittest.TestCase):
+    """Prueft Official Service Sync, Konflikt-Uebernahme und Auto-Re-Apply der Live-MTU."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "sync_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_select_active_or_preferred_tunnel_prioritizes_running_official(self) -> None:
+        tunnels = [
+            app.TunnelInfo(
+                name="alpha_stopped",
+                service_name="WireGuardTunnel$alpha_stopped",
+                service_exists=True,
+                service_status="Stopped",
+                is_official=False,
+            ),
+            app.TunnelInfo(
+                name="office_wg",
+                service_name="WireGuardTunnel$office_wg",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+            ),
+        ]
+        chosen = app.select_active_or_preferred_tunnel(tunnels, saved_name="alpha_stopped")
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.name, "office_wg")
+
+        # Ohne laufenden Dienst bleibt das gespeicherte Profil erhalten
+        tunnels[1].service_status = "Stopped"
+        chosen_stopped = app.select_active_or_preferred_tunnel(tunnels, saved_name="alpha_stopped")
+        self.assertIsNotNone(chosen_stopped)
+        assert chosen_stopped is not None
+        self.assertEqual(chosen_stopped.name, "alpha_stopped")
+
+    def test_start_or_restart_adopts_running_tunnel_without_disconnect_and_applies_mtu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            running_official = app.TunnelInfo(
+                name="home_wg",
+                service_name="WireGuardTunnel$home_wg",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+                is_dpapi=True,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(engine, "discover_tunnels", return_value=[running_official]),
+                    mock.patch.object(engine, "find_wireguard_exe", return_value=None),
+                    mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "MTU 1360")) as mock_mtu,
+                    mock.patch.object(engine, "ensure_tunnel_manual_startup", return_value=True),
+                    mock.patch.object(engine, "verify_tunnel_connectivity", return_value=True),
+                    mock.patch.object(app, "run_powershell") as mock_ps,
+                ):
+                    ok = engine.start_or_restart_tunnel("home_wg", force_restart=False)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(ok)
+            mock_mtu.assert_called_once_with("home_wg", 1360)
+            mock_ps.assert_not_called()
+
+    def test_start_or_restart_stops_conflicting_tunnel_and_uses_official_dpapi_for_tray_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            wg_exe = Path(tmpdir) / "wireguard.exe"
+            wg_exe.write_text("", encoding="utf-8")
+            official_dpapi = Path(tmpdir) / "home_wg.conf.dpapi"
+            official_dpapi.write_text("encrypted", encoding="utf-8")
+
+            other_running = app.TunnelInfo(
+                name="other_vpn",
+                service_name="WireGuardTunnel$other_vpn",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+            )
+            target_stopped = app.TunnelInfo(
+                name="home_wg",
+                service_name="WireGuardTunnel$home_wg",
+                service_exists=False,
+                service_status="Unknown",
+                conf_path=official_dpapi,
+                official_conf_path=official_dpapi,
+                is_official=True,
+                is_dpapi=True,
+            )
+            recorded_cmds: list = []
+
+            def fake_run_cmd(args, timeout=30):
+                recorded_cmds.append(list(args))
+                return 0, "", ""
+
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app.time, "sleep", return_value=None),
+                    mock.patch.object(engine, "discover_tunnels", return_value=[other_running, target_stopped]),
+                    mock.patch.object(engine, "find_wireguard_exe", return_value=wg_exe),
+                    mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd),
+                    mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "MTU 1360")) as mock_mtu,
+                    mock.patch.object(engine, "verify_tunnel_connectivity", return_value=True),
+                ):
+                    ok = engine.start_or_restart_tunnel("home_wg", force_restart=True)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(ok)
+            self.assertIn([str(wg_exe), "/uninstalltunnelservice", "other_vpn"], recorded_cmds)
+            self.assertIn([str(wg_exe), "/installtunnelservice", str(official_dpapi)], recorded_cmds)
+            mock_mtu.assert_called_once_with("home_wg", 1360)
+
+    def test_sync_external_tunnel_tweaks_reapplies_mtu_after_external_wireguard_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            restarted_externally = app.TunnelInfo(
+                name="home_wg",
+                service_name="WireGuardTunnel$home_wg",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+                is_dpapi=True,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "MTU 1360")) as mock_mtu,
+                ):
+                    reapplied = engine.sync_external_tunnel_tweaks(restarted_externally)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(reapplied)
+            self.assertEqual(restarted_externally.live_mtu, 1360)
+            mock_mtu.assert_called_once_with("home_wg", 1360)
+
+
 if __name__ == "__main__":
     unittest.main()
