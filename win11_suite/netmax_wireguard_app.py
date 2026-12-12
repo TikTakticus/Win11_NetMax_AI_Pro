@@ -30,6 +30,7 @@ import argparse
 import base64
 import ctypes
 import datetime
+import ipaddress
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ import platform
 import queue
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -58,7 +60,7 @@ from PIL import Image, ImageDraw
 # ==============================================================================
 
 APP_TITLE = "WIN11 NETMAX PRO // WIREGUARD UNIFIED EDITION"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 APP_AUTHOR = "Tiktakticus"
 APP_REPO_URL = "https://github.com/Tiktakticus/<REPO>"
 HTTP_USER_AGENT = f"Win11NetMaxPro/{APP_VERSION} (+https://github.com/Tiktakticus)"
@@ -105,9 +107,20 @@ C_WARN = "#D97706"
 C_NEUTRAL_BTN = "#1F2937"
 C_NEUTRAL_BTN_HOVER = "#2B394F"
 
-# Regex zum sicheren Maskieren von Schlüsseln und Base64-WireGuard-Keys in Logs
+# Wissenschaftliche WireGuard-Protokoll-Konstanten (Bytes / Sekunden)
+ICMP_IPV4_HEADER_BYTES = 28     # 20 B IPv4-Header + 8 B ICMP-Echo-Header
+WG_OVERHEAD_IPV4 = 60           # 20 B IPv4 + 8 B UDP + 32 B WireGuard/Poly1305 AEAD
+WG_OVERHEAD_IPV6 = 80           # 40 B IPv6 + 8 B UDP + 32 B WireGuard/Poly1305 AEAD (Dual-Stack-Reserve)
+OPTIMAL_KEEPALIVE_SEC = 25      # Sicher unter 30-60s Router-/CGNAT-UDP-NAT-Timeouts
+PMTUD_MIN_PAYLOAD = 1200
+PMTUD_MAX_PAYLOAD = 1472        # 1472 + 28 = 1500 B Standard-Ethernet-MTU
+
+# Regex zum sicheren Maskieren von Schlüsseln und Base64-WireGuard-Keys in Logs & Vorschauen
 _SECRET_KV_REDACT_RE = re.compile(
     r"(?i)\b(PrivateKey|PresharedKey|PublicKey|Authorization|Bearer|Token|Password)\s*([:=])\s*([^\s,;]+)"
+)
+_WG_CONF_SECRET_LINE_RE = re.compile(
+    r"(?im)^(\s*(?:PrivateKey|PresharedKey)\s*=\s*)(.+?)\s*$"
 )
 _WG_BASE64_KEY_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")
 
@@ -258,6 +271,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "telemetry_reduction": False,
     "firewall_wg_protection": True,
     "mtu_optimize_1360": True,
+    "target_mtu": 1360,
+    "scientific_ipv6_reserve": True,
     "watchdog_enabled": True,
     "watchdog_interval_sec": 30,
     "selected_tunnel": "",
@@ -363,6 +378,17 @@ def sanitize_log_text(message: str) -> str:
     cleaned = _SECRET_KV_REDACT_RE.sub(r"\1\2<REDACTED>", message)
     cleaned = _WG_BASE64_KEY_RE.sub("<REDACTED_KEY>", cleaned)
     return cleaned
+
+
+def redact_wg_conf_text(conf_text: str) -> str:
+    """
+    Maskiert PrivateKey und PresharedKey in WireGuard-.conf-Vorschauen strikt mit [REDACTED],
+    damit geheime Schlüssel niemals im Klartext in der UI, im Log oder in Exporten erscheinen.
+    """
+    if not conf_text:
+        return ""
+    masked = _WG_CONF_SECRET_LINE_RE.sub(r"\1[REDACTED]", conf_text)
+    return masked
 
 
 class AppLogger:
@@ -715,6 +741,850 @@ class SystemState:
     ping_ms: Optional[int] = None
     handshake_age: str = "—"
     tunnels: List[TunnelInfo] = field(default_factory=list)
+
+
+# ==============================================================================
+# WISSENSCHAFTLICHER WIREGUARD-CONFIG-OPTIMIZER (PMTUD, OVERHEAD, AUDIT)
+# ==============================================================================
+
+@dataclass
+class WgConfigModel:
+    path: Optional[Path] = None
+    address: str = ""
+    mtu: Optional[int] = None
+    dns_servers: List[str] = field(default_factory=list)
+    endpoint: str = ""
+    endpoint_host: str = ""
+    endpoint_port: Optional[int] = None
+    allowed_ips: List[str] = field(default_factory=list)
+    persistent_keepalive: Optional[int] = None
+    has_private_key: bool = False
+    has_preshared_key: bool = False
+    has_public_key: bool = False
+    has_ipv6_inside: bool = False
+    endpoint_is_ipv6: bool = False
+
+
+@dataclass
+class PmtudResult:
+    target_host: str
+    used_fallback: bool
+    max_payload: int
+    path_mtu: int
+    link_classification: str
+    overhead_bytes: int
+    overhead_reason: str
+    optimal_tunnel_mtu: int
+    formula_text: str
+    measured_live: bool = True
+    probes_count: int = 0
+
+
+@dataclass
+class LatencyStats:
+    host: str
+    sent: int
+    received: int
+    loss_pct: float
+    min_ms: Optional[float] = None
+    avg_ms: Optional[float] = None
+    max_ms: Optional[float] = None
+    jitter_ms: Optional[float] = None
+
+
+@dataclass
+class DnsCheckItem:
+    server: str
+    is_ipv6: bool
+    reachable: bool
+    latency_ms: Optional[int]
+    note: str
+
+
+@dataclass
+class OptimizationDiffItem:
+    parameter: str
+    before: str
+    after: str
+    status: str          # OPTIMIEREN | OK | HINWEIS | WARNUNG
+    reason: str
+    auto_applicable: bool = False
+
+
+@dataclass
+class ScientificAnalysisReport:
+    source_label: str
+    conf_path: Optional[Path]
+    tunnel_name: str
+    is_dpapi_only: bool
+    config_model: Optional[WgConfigModel]
+    pmtud: PmtudResult
+    endpoint_latency: Optional[LatencyStats]
+    dns_checks: List[DnsCheckItem]
+    dns_leak_warning: str
+    tunnel_mode: str
+    diffs: List[OptimizationDiffItem]
+    quality_score: int
+    fragmentation_status: str
+    recommended_mtu: int
+    recommended_keepalive: int
+    before_preview_redacted: str
+    after_preview_redacted: str
+    raw_optimized_conf: str = ""
+
+
+def split_endpoint_host_port(endpoint: str) -> Tuple[str, Optional[int], bool]:
+    """Trennt Endpoint (IPv4, Hostname oder [IPv6]:Port) sauber in (host, port, is_ipv6)."""
+    ep = (endpoint or "").strip()
+    if not ep:
+        return "", None, False
+    if ep.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", ep)
+        if m:
+            host = m.group(1).strip()
+            port = int(m.group(2)) if m.group(2) else None
+            return host, port, True
+    if ep.count(":") == 1:
+        host, p_str = ep.rsplit(":", 1)
+        port = int(p_str) if p_str.isdigit() else None
+        return host.strip(), port, False
+    is_v6 = False
+    try:
+        ip_obj = ipaddress.ip_address(ep)
+        is_v6 = isinstance(ip_obj, ipaddress.IPv6Address)
+    except ValueError:
+        is_v6 = ":" in ep
+    return ep, None, is_v6
+
+
+def is_ipv6_literal_or_cidr(value: str) -> bool:
+    """Prüft, ob ein Adress- oder CIDR-Eintrag eine IPv6-Adresse darstellt."""
+    raw = (value or "").strip()
+    if not raw or ":" not in raw:
+        return False
+    try:
+        if "/" in raw:
+            net = ipaddress.ip_network(raw, strict=False)
+            return isinstance(net, ipaddress.IPv6Network)
+        addr = ipaddress.ip_address(raw)
+        return isinstance(addr, ipaddress.IPv6Address)
+    except ValueError:
+        return ":" in raw
+
+
+def classify_path_mtu(path_mtu: int) -> str:
+    """Ordnet eine gemessene Pfad-MTU der typischen Anschlussart zu."""
+    if path_mtu >= 1500:
+        return "Ethernet / Glasfaser / Kabel"
+    if path_mtu == 1492:
+        return "PPPoE / DSL"
+    if 1480 <= path_mtu < 1492:
+        return "VLAN / 6in4 / PPPoE-Encapsulation"
+    if 1450 <= path_mtu <= 1468:
+        return "DS-Lite / Mobilfunk / CGNAT"
+    if path_mtu < 1450:
+        return "Reduzierter Uplink / Tunnel-Encapsulation"
+    return "Standard-Pfad"
+
+
+def calculate_optimal_wg_mtu(
+    path_mtu: int,
+    ipv6_outer: bool = False,
+    dual_stack_inside: bool = True,
+) -> Tuple[int, int, str, str]:
+    """
+    Berechnet die mathematisch exakte WireGuard-Tunnel-MTU aus der gemessenen Pfad-MTU:
+    - IPv4-Außenheader (20 B) + UDP (8 B) + WireGuard/Poly1305 (32 B) = 60 B
+    - IPv6-Außenheader (40 B) + UDP (8 B) + WireGuard/Poly1305 (32 B) = 80 B
+      (wird auch bei Dual-Stack im Tunnel sicherheitshalber als 80-B-Reserve angesetzt)
+    """
+    safe_path_mtu = max(1280, min(9000, int(path_mtu)))
+    use_80 = bool(ipv6_outer or dual_stack_inside)
+    overhead = WG_OVERHEAD_IPV6 if use_80 else WG_OVERHEAD_IPV4
+    if ipv6_outer:
+        overhead_reason = "WireGuard IPv6-Overhead (40 B IPv6 + 8 B UDP + 32 B WG/AEAD)"
+        short_oh = "WireGuard/IPv6-Overhead"
+    elif dual_stack_inside:
+        overhead_reason = "WireGuard + Dual-Stack/IPv6-Reserve (40 B IPv6-Reserve + 8 B UDP + 32 B WG/AEAD)"
+        short_oh = "WireGuard/IPv6-Reserve"
+    else:
+        overhead_reason = "WireGuard IPv4-Overhead (20 B IPv4 + 8 B UDP + 32 B WG/AEAD)"
+        short_oh = "WireGuard-IPv4-Overhead"
+
+    optimal_mtu = max(1200, min(1440, safe_path_mtu - overhead))
+    link_type = classify_path_mtu(safe_path_mtu)
+    formula = (
+        f"Gemessene Pfad-MTU: {safe_path_mtu} B ({link_type}) − {overhead} B {short_oh} "
+        f"= Optimale Tunnel-MTU: {optimal_mtu} B (0 % Fragmentierung)"
+    )
+    return optimal_mtu, overhead, overhead_reason, formula
+
+
+def parse_wg_conf_full(conf_text: str, conf_path: Optional[Path] = None) -> WgConfigModel:
+    """
+    Parst eine WireGuard-.conf-Datei strukturiert für das wissenschaftliche Audit.
+    Speichert niemals rohe PrivateKey-/PresharedKey-Werte im Modell, sondern nur Booleans.
+    """
+    model = WgConfigModel(path=conf_path)
+    section = ""
+    for raw_line in (conf_text or "").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line.strip("[]").strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        key, val = [p.strip() for p in line.split("=", 1)]
+        k_low = key.lower()
+
+        if section == "interface" or not section:
+            if k_low == "address":
+                model.address = val
+                if any(is_ipv6_literal_or_cidr(item) for item in val.split(",")):
+                    model.has_ipv6_inside = True
+            elif k_low == "mtu":
+                try:
+                    parsed_mtu = int(val)
+                    if 576 <= parsed_mtu <= 9000:
+                        model.mtu = parsed_mtu
+                except ValueError:
+                    pass
+            elif k_low == "dns":
+                servers = [s.strip() for s in val.split(",") if s.strip()]
+                model.dns_servers = servers
+                if any(is_ipv6_literal_or_cidr(s) for s in servers):
+                    model.has_ipv6_inside = True
+            elif k_low == "privatekey" and val:
+                model.has_private_key = True
+
+        if section == "peer" or not section:
+            if k_low == "publickey" and val:
+                model.has_public_key = True
+            elif k_low == "presharedkey" and val:
+                model.has_preshared_key = True
+            elif k_low == "endpoint":
+                model.endpoint = val
+                host, port, is_v6 = split_endpoint_host_port(val)
+                model.endpoint_host = host
+                model.endpoint_port = port
+                model.endpoint_is_ipv6 = is_v6
+            elif k_low == "allowedips":
+                cidrs = [c.strip() for c in val.split(",") if c.strip()]
+                model.allowed_ips = cidrs
+                if any(is_ipv6_literal_or_cidr(c) for c in cidrs):
+                    model.has_ipv6_inside = True
+            elif k_low == "persistentkeepalive":
+                try:
+                    ka = int(val)
+                    if 0 <= ka <= 65535:
+                        model.persistent_keepalive = ka
+                except ValueError:
+                    pass
+
+    return model
+
+
+def build_optimized_wg_conf(
+    original_text: str,
+    target_mtu: int,
+    target_keepalive: int = OPTIMAL_KEEPALIVE_SEC,
+    drop_dns: Optional[List[str]] = None,
+) -> str:
+    """
+    Erzeugt eine sauber optimierte WireGuard-.conf ohne bestehende Schlüssel,
+    Kommentare oder sonstige Parameter zu beschädigen.
+    """
+    drop_set = {d.strip().lower() for d in (drop_dns or []) if d.strip()}
+    lines = (original_text or "").splitlines()
+    new_lines: List[str] = []
+    section = ""
+    mtu_written = False
+    keepalive_written = False
+
+    def flush_section_defaults(closing_section: str) -> None:
+        nonlocal mtu_written, keepalive_written
+        if closing_section == "interface" and not mtu_written:
+            new_lines.append(f"MTU = {target_mtu}")
+            mtu_written = True
+        elif closing_section == "peer" and not keepalive_written and target_keepalive > 0:
+            new_lines.append(f"PersistentKeepalive = {target_keepalive}")
+            keepalive_written = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            flush_section_defaults(section)
+            section = stripped.strip("[]").strip().lower()
+            new_lines.append(line)
+            continue
+
+        if section == "interface" and re.match(r"^\s*MTU\s*=", line, re.IGNORECASE):
+            new_lines.append(f"MTU = {target_mtu}")
+            mtu_written = True
+            continue
+
+        if section == "interface" and drop_set and re.match(r"^\s*DNS\s*=", line, re.IGNORECASE):
+            _, val = line.split("=", 1)
+            existing_dns = [s.strip() for s in val.split(",") if s.strip()]
+            kept = [s for s in existing_dns if s.lower() not in drop_set]
+            if kept:
+                new_lines.append(f"DNS = {', '.join(kept)}")
+            else:
+                new_lines.append(line)
+            continue
+
+        if section == "peer" and re.match(r"^\s*PersistentKeepalive\s*=", line, re.IGNORECASE):
+            if target_keepalive > 0:
+                new_lines.append(f"PersistentKeepalive = {target_keepalive}")
+                keepalive_written = True
+            else:
+                new_lines.append(line)
+            continue
+
+        new_lines.append(line)
+
+    flush_section_defaults(section)
+    return "\n".join(new_lines).rstrip() + "\n"
+
+
+def icmp_ping_df_probe(host: str, payload_size: int, timeout_ms: int = 1200) -> bool:
+    """
+    Sendet ein einzelnes ICMP-Echo-Paket mit gesetztem Don't-Fragment-Flag (-f -l <payload>).
+    Gibt True zurück, wenn das Paket unfragmentiert beantwortet wurde.
+    """
+    if not host or not re.match(r"^[A-Za-z0-9.\-:]+$", host):
+        return False
+    size = max(64, min(8972, int(payload_size)))
+    if is_windows():
+        ping_exe = find_system_tool("ping.exe")
+        cmd = [
+            str(ping_exe) if ping_exe else "ping.exe",
+            "-n",
+            "1",
+            "-f",
+            "-l",
+            str(size),
+            "-w",
+            str(timeout_ms),
+            host,
+        ]
+    else:
+        cmd = ["ping", "-c", "1", "-M", "do", "-s", str(size), "-W", "1", host]
+
+    rc, out, err = run_cmd(cmd, timeout=max(3, (timeout_ms // 1000) + 3))
+    combined = f"{out}\n{err}"
+    if re.search(
+        r"fragmented|fragmentiert|DF set|DF-Flag|Message too long|emsgsize|100%\s*(loss|Verlust)",
+        combined,
+        re.IGNORECASE,
+    ):
+        return False
+    if rc == 0 and re.search(r"\bTTL\s*=\s*\d+", combined, re.IGNORECASE):
+        return True
+    return False
+
+
+def measure_path_mtu_binary_search(
+    target_host: str,
+    ipv6_outer: bool = False,
+    dual_stack_inside: bool = True,
+    probe_fn: Optional[Callable[[str, int], bool]] = None,
+    fallback_hosts: Tuple[str, ...] = ("1.1.1.1", "9.9.9.9"),
+    low_payload: int = PMTUD_MIN_PAYLOAD,
+    high_payload: int = PMTUD_MAX_PAYLOAD,
+) -> PmtudResult:
+    """
+    Ermittelt per binärer Suche über ICMP Don't-Fragment die exakte maximale unfragmentierte
+    Pfad-MTU zum WireGuard-Endpoint (oder Fallback-Ziel, falls der Endpoint ICMP blockiert).
+    """
+    probe = probe_fn or (lambda h, sz: icmp_ping_df_probe(h, sz, timeout_ms=1200))
+    candidates: List[Tuple[str, bool]] = []
+    clean_target = (target_host or "").strip()
+    if clean_target and not is_ipv6_literal_or_cidr(clean_target):
+        candidates.append((clean_target, False))
+    for fb in fallback_hosts:
+        if fb != clean_target:
+            candidates.append((fb, True))
+
+    chosen_host = clean_target or fallback_hosts[0]
+    used_fallback = False
+    probes_count = 0
+    reachable = False
+
+    for cand, is_fb in candidates:
+        probes_count += 1
+        if probe(cand, low_payload):
+            chosen_host = cand
+            used_fallback = is_fb
+            reachable = True
+            break
+
+    if not reachable:
+        fallback_path_mtu = 1440
+        opt_mtu, oh, oh_reason, _ = calculate_optimal_wg_mtu(
+            fallback_path_mtu,
+            ipv6_outer=ipv6_outer,
+            dual_stack_inside=dual_stack_inside,
+        )
+        formula = (
+            f"ICMP-DF-Sonde blockiert (Firewall/Offline) -> Konservative Sicherheits-MTU: "
+            f"{opt_mtu} B (Basis {fallback_path_mtu} B − {oh} B Overhead)"
+        )
+        return PmtudResult(
+            target_host=chosen_host,
+            used_fallback=True,
+            max_payload=fallback_path_mtu - ICMP_IPV4_HEADER_BYTES,
+            path_mtu=fallback_path_mtu,
+            link_classification="Nicht direkt messbar (konservativer Fallback)",
+            overhead_bytes=oh,
+            overhead_reason=oh_reason,
+            optimal_tunnel_mtu=opt_mtu,
+            formula_text=formula,
+            measured_live=False,
+            probes_count=probes_count,
+        )
+
+    # Schnellpfad: Prüfe zuerst ob volle Ethernet-MTU (1472 Payload = 1500 B) direkt durchgeht
+    probes_count += 1
+    if probe(chosen_host, high_payload):
+        best_payload = high_payload
+    else:
+        lo = low_payload
+        hi = high_payload - 1
+        best_payload = low_payload
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            probes_count += 1
+            if probe(chosen_host, mid):
+                best_payload = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+    path_mtu = best_payload + ICMP_IPV4_HEADER_BYTES
+    opt_mtu, oh, oh_reason, formula = calculate_optimal_wg_mtu(
+        path_mtu,
+        ipv6_outer=ipv6_outer,
+        dual_stack_inside=dual_stack_inside,
+    )
+    return PmtudResult(
+        target_host=chosen_host,
+        used_fallback=used_fallback,
+        max_payload=best_payload,
+        path_mtu=path_mtu,
+        link_classification=classify_path_mtu(path_mtu),
+        overhead_bytes=oh,
+        overhead_reason=oh_reason,
+        optimal_tunnel_mtu=opt_mtu,
+        formula_text=formula,
+        measured_live=True,
+        probes_count=probes_count,
+    )
+
+
+def measure_latency_and_jitter(
+    host: str,
+    count: int = 4,
+    ping_fn: Optional[Callable[[str], Tuple[bool, Optional[int]]]] = None,
+) -> LatencyStats:
+    """Misst Latenz (Min/Avg/Max), Paketverlust und Jitter (mittlere Delta-Abweichung)."""
+    fn = ping_fn or (lambda h: icmp_ping(h, timeout_ms=1200))
+    samples: List[float] = []
+    sent = max(1, int(count))
+    for _ in range(sent):
+        ok, ms = fn(host)
+        if ok and ms is not None:
+            samples.append(float(ms))
+
+    received = len(samples)
+    loss_pct = round(((sent - received) / sent) * 100.0, 1)
+    if not samples:
+        return LatencyStats(host=host, sent=sent, received=0, loss_pct=loss_pct)
+
+    if len(samples) >= 2:
+        deltas = [abs(samples[i] - samples[i - 1]) for i in range(1, len(samples))]
+        jitter = round(statistics.mean(deltas), 1)
+    else:
+        jitter = 0.0
+
+    return LatencyStats(
+        host=host,
+        sent=sent,
+        received=received,
+        loss_pct=loss_pct,
+        min_ms=round(min(samples), 1),
+        avg_ms=round(statistics.mean(samples), 1),
+        max_ms=round(max(samples), 1),
+        jitter_ms=jitter,
+    )
+
+
+def evaluate_dns_and_leaks(
+    dns_servers: List[str],
+    tunnel_mode: str,
+    ping_fn: Optional[Callable[[str], Tuple[bool, Optional[int]]]] = None,
+) -> Tuple[List[DnsCheckItem], str]:
+    """Prüft DNS-Server auf Erreichbarkeit/Latenz, IPv6-Timeout-Risiken und mögliche DNS-Leaks."""
+    fn = ping_fn or (lambda h: icmp_ping(h, timeout_ms=1000))
+    checks: List[DnsCheckItem] = []
+
+    for srv in dns_servers:
+        is_v6 = is_ipv6_literal_or_cidr(srv)
+        ok, ms = fn(srv)
+        if ok:
+            note = f"Erreichbar ({ms} ms)"
+        elif is_v6:
+            note = "IPv6-DNS nicht erreichbar (kann DNS-Timeouts/Verzögerungen verursachen)"
+        else:
+            note = "ICMP-Ping blockiert oder nicht erreichbar"
+        checks.append(
+            DnsCheckItem(
+                server=srv,
+                is_ipv6=is_v6,
+                reachable=ok,
+                latency_ms=ms,
+                note=note,
+            )
+        )
+
+    if not dns_servers:
+        if tunnel_mode == "Full-Tunnel":
+            leak_warn = (
+                "Kein DNS-Server in der .conf definiert: Bei Full-Tunnel besteht akutes DNS-Leak-Risiko "
+                "über den lokalen ISP-/Router-DNS. Empfehlung: DNS-Server im [Interface]-Block setzen."
+            )
+        else:
+            leak_warn = "Kein DNS-Server in der .conf gesetzt (im Split-Tunnel nutzt Windows den lokalen DNS)."
+    else:
+        unreachable_v6 = [c.server for c in checks if c.is_ipv6 and not c.reachable]
+        if unreachable_v6:
+            leak_warn = (
+                f"IPv6-DNS {', '.join(unreachable_v6)} antwortet nicht: Kann Fallback-Timeouts oder "
+                "DNS-Leaks auf den System-DNS auslösen."
+            )
+        else:
+            leak_warn = "DNS sauber im Profil hinterlegt (geringes DNS-Leak-Risiko)."
+
+    return checks, leak_warn
+
+
+def build_scientific_report(
+    source_label: str,
+    conf_text: str,
+    conf_path: Optional[Path],
+    tunnel_name: str,
+    is_dpapi_only: bool,
+    live_mtu: Optional[int],
+    pmtud: PmtudResult,
+    endpoint_latency: Optional[LatencyStats],
+    dns_checks: List[DnsCheckItem],
+    dns_leak_warning: str,
+) -> ScientificAnalysisReport:
+    """Erstellt die vollständige wissenschaftliche Vorher/Nachher-Auswertung inkl. Score & Maskierung."""
+    model = parse_wg_conf_full(conf_text, conf_path) if conf_text and not is_dpapi_only else None
+    recommended_mtu = pmtud.optimal_tunnel_mtu
+    recommended_ka = OPTIMAL_KEEPALIVE_SEC
+    diffs: List[OptimizationDiffItem] = []
+    score = 100
+
+    # 1. Tunnel-Modus (Full-Tunnel vs. Split-Tunnel)
+    tunnel_mode = "Unbekannt"
+    if model and model.allowed_ips:
+        full_v4 = any(c in ("0.0.0.0/0",) for c in model.allowed_ips)
+        full_v6 = any(c in ("::/0",) for c in model.allowed_ips)
+        if full_v4 and full_v6:
+            tunnel_mode = "Full-Tunnel (IPv4 + IPv6)"
+        elif full_v4:
+            tunnel_mode = "Full-Tunnel (IPv4)"
+        else:
+            tunnel_mode = "Split-Tunnel"
+
+    # 2. MTU-Bewertung & Fragmentierungs-Status
+    current_mtu = model.mtu if (model and model.mtu is not None) else live_mtu
+    if current_mtu is None:
+        frag_status = f"Unoptimiert (Standard 1420 B – Empfohlen: {recommended_mtu} B)"
+        score -= 18
+        diffs.append(
+            OptimizationDiffItem(
+                parameter="MTU",
+                before="Nicht gesetzt (Standard ~1420 B)",
+                after=f"{recommended_mtu} B",
+                status="OPTIMIEREN",
+                reason=pmtud.formula_text,
+                auto_applicable=True,
+            )
+        )
+    elif current_mtu > recommended_mtu:
+        excess = current_mtu - recommended_mtu
+        frag_status = f"Fragmentierungsrisiko! (+{excess} B über Maximum {recommended_mtu} B)"
+        score -= 28
+        diffs.append(
+            OptimizationDiffItem(
+                parameter="MTU",
+                before=f"{current_mtu} B",
+                after=f"{recommended_mtu} B",
+                status="WARNUNG",
+                reason=f"Aktuelle MTU überschreitet gemessenes Maximum um {excess} B -> Paketfragmentierung / Drops. {pmtud.formula_text}",
+                auto_applicable=True,
+            )
+        )
+    elif current_mtu < recommended_mtu - 16:
+        wasted = recommended_mtu - current_mtu
+        frag_status = f"0 % Fragmentierung, aber {wasted} B Nutzdaten-Verschenkung pro Paket"
+        score -= 10
+        diffs.append(
+            OptimizationDiffItem(
+                parameter="MTU",
+                before=f"{current_mtu} B",
+                after=f"{recommended_mtu} B",
+                status="OPTIMIEREN",
+                reason=f"Leitung erlaubt {recommended_mtu} B ohne Fragmentierung (+{wasted} B mehr Nutzlast/Effizienz pro Paket). {pmtud.formula_text}",
+                auto_applicable=True,
+            )
+        )
+    else:
+        frag_status = f"Optimal (0 % Fragmentierung bei {current_mtu} B)"
+        diffs.append(
+            OptimizationDiffItem(
+                parameter="MTU",
+                before=f"{current_mtu} B",
+                after=f"{recommended_mtu} B",
+                status="OK" if current_mtu == recommended_mtu else "OPTIMIEREN",
+                reason=pmtud.formula_text,
+                auto_applicable=(current_mtu != recommended_mtu),
+            )
+        )
+
+    # 3. PersistentKeepalive (NAT-Traversal)
+    if model is not None:
+        cur_ka = model.persistent_keepalive
+        if cur_ka is None or cur_ka == 0:
+            score -= 15
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="PersistentKeepalive",
+                    before="Nicht gesetzt (0 s)",
+                    after=f"{recommended_ka} s",
+                    status="OPTIMIEREN",
+                    reason="Hält UDP-NAT-Mappings (Router/CGNAT-Timeout typisch 30–60 s) zuverlässig offen ohne unnötigen Traffic.",
+                    auto_applicable=True,
+                )
+            )
+        elif cur_ka > 25 or cur_ka < 15:
+            score -= 8
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="PersistentKeepalive",
+                    before=f"{cur_ka} s",
+                    after=f"{recommended_ka} s",
+                    status="OPTIMIEREN",
+                    reason=(
+                        "Wert > 25 s riskiert NAT-Abbruch bei CGNAT/Mobilfunk; < 15 s erzeugt unnötigen Keepalive-Overhead."
+                    ),
+                    auto_applicable=True,
+                )
+            )
+        else:
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="PersistentKeepalive",
+                    before=f"{cur_ka} s",
+                    after=f"{cur_ka} s",
+                    status="OK",
+                    reason="Optimaler NAT-Traversal-Bereich (15–25 s, stabil unter Router-/CGNAT-Timeouts).",
+                    auto_applicable=False,
+                )
+            )
+
+        # 4. DNS- & Leak-Check
+        unreachable_v6 = [c.server for c in dns_checks if c.is_ipv6 and not c.reachable]
+        reachable_v4 = [c.server for c in dns_checks if not c.is_ipv6]
+        if not model.dns_servers:
+            score -= 15 if "Full-Tunnel" in tunnel_mode else 5
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="DNS / Leak-Schutz",
+                    before="Nicht gesetzt",
+                    after="Empfehlung: DNS eintragen",
+                    status="WARNUNG" if "Full-Tunnel" in tunnel_mode else "HINWEIS",
+                    reason=dns_leak_warning,
+                    auto_applicable=False,
+                )
+            )
+        elif unreachable_v6 and reachable_v4:
+            score -= 10
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="DNS / IPv6-Timeout",
+                    before=", ".join(model.dns_servers),
+                    after=", ".join(reachable_v4),
+                    status="OPTIMIEREN",
+                    reason=dns_leak_warning,
+                    auto_applicable=True,
+                )
+            )
+        else:
+            avg_dns = [c.latency_ms for c in dns_checks if c.latency_ms is not None]
+            lat_info = f" (Ø {round(statistics.mean(avg_dns))} ms)" if avg_dns else ""
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="DNS / Leak-Schutz",
+                    before=", ".join(model.dns_servers),
+                    after=", ".join(model.dns_servers),
+                    status="OK",
+                    reason=f"DNS-Server geprüft{lat_info}. {dns_leak_warning}",
+                    auto_applicable=False,
+                )
+            )
+
+        # 5. PresharedKey (Post-Quantum-Schutz)
+        if model.has_preshared_key:
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="PresharedKey (PQ-Schutz)",
+                    before="Gesetzt ([REDACTED])",
+                    after="Gesetzt ([REDACTED])",
+                    status="OK",
+                    reason="Zusätzliche symmetrische 256-Bit-Schicht gegen zukünftige Quantencomputer-Angriffe aktiv.",
+                    auto_applicable=False,
+                )
+            )
+        else:
+            score -= 10
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="PresharedKey (PQ-Schutz)",
+                    before="Nicht gesetzt",
+                    after="Auf Server + Client ergänzen",
+                    status="HINWEIS",
+                    reason="Optionales Best-Practice: Ein PresharedKey ergänzt Post-Quantum-Resistenz (muss auf beiden Seiten identisch sein).",
+                    auto_applicable=False,
+                )
+            )
+
+        # 6. AllowedIPs (Full-Tunnel vs. Split-Tunnel)
+        allowed_txt = ", ".join(model.allowed_ips) if model.allowed_ips else "Nicht gesetzt"
+        if not model.allowed_ips:
+            score -= 12
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="AllowedIPs",
+                    before="Fehlt",
+                    after="0.0.0.0/0, ::/0 (oder Zielnetz)",
+                    status="WARNUNG",
+                    reason="Ohne AllowedIPs routet WireGuard keinen Datenverkehr durch den Tunnel.",
+                    auto_applicable=False,
+                )
+            )
+        else:
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="AllowedIPs",
+                    before=f"{allowed_txt} ({tunnel_mode})",
+                    after=f"{allowed_txt} (unverändert)",
+                    status="OK",
+                    reason=(
+                        "Full-Tunnel schützt gesamten Traffic inkl. öffentlichem WLAN."
+                        if "Full-Tunnel" in tunnel_mode
+                        else "Split-Tunnel leitet nur definierte Zielnetze durch VPN (reduziert VPN-Last)."
+                    ),
+                    auto_applicable=False,
+                )
+            )
+    else:
+        diffs.append(
+            OptimizationDiffItem(
+                parameter="Profil-Typ (.conf.dpapi)",
+                before="Windows DPAPI-verschlüsselt",
+                after=f"Live-MTU {recommended_mtu} B",
+                status="HINWEIS",
+                reason=(
+                    "Offizielles verschlüsseltes WireGuard-Profil: Klartext-Felder (Keepalive/PSK) sind geschützt. "
+                    "Die optimal berechnete MTU wird live direkt am aktiven Wintun-Interface angewendet und dauerhaft gemerkt."
+                ),
+                auto_applicable=True,
+            )
+        )
+
+    # 7. Endpoint-Latenz / Jitter / Paketverlust
+    if endpoint_latency is not None:
+        if endpoint_latency.loss_pct >= 25.0:
+            score -= 15
+            ep_status = "WARNUNG"
+        elif endpoint_latency.loss_pct > 0 or (endpoint_latency.jitter_ms or 0) > 25.0:
+            score -= 6
+            ep_status = "HINWEIS"
+        else:
+            ep_status = "OK"
+
+        if endpoint_latency.received > 0:
+            ep_summary = (
+                f"Ø {endpoint_latency.avg_ms} ms | Jitter {endpoint_latency.jitter_ms} ms | "
+                f"Verlust {endpoint_latency.loss_pct} %"
+            )
+        else:
+            ep_summary = "ICMP blockiert / keine Antwort (UDP-WireGuard kann dennoch funktionieren)"
+        diffs.append(
+            OptimizationDiffItem(
+                parameter="Endpoint-Qualität",
+                before=f"{endpoint_latency.host}",
+                after=ep_summary,
+                status=ep_status,
+                reason="Gemessen über 4 ICMP-Sonden zum Ziel-Host (Latenz, Jitter & Paketverlust).",
+                auto_applicable=False,
+            )
+        )
+
+    score = max(0, min(100, score))
+
+    # Redacted Vorher/Nachher-Vorschau (PrivateKey & PresharedKey IMMER [REDACTED])
+    before_redacted = redact_wg_conf_text(conf_text) if conf_text else (
+        f"# Offizielles DPAPI-Profil: {source_label}\n"
+        f"# Aktuelle Live-MTU: {live_mtu or 'Standard'}\n"
+    )
+    if conf_text and not is_dpapi_only:
+        drop_v6_dns = (
+            [c.server for c in dns_checks if c.is_ipv6 and not c.reachable]
+            if any(not c.is_ipv6 for c in dns_checks)
+            else []
+        )
+        raw_opt = build_optimized_wg_conf(
+            conf_text,
+            target_mtu=recommended_mtu,
+            target_keepalive=recommended_ka,
+            drop_dns=drop_v6_dns,
+        )
+        after_redacted = redact_wg_conf_text(raw_opt)
+    else:
+        raw_opt = ""
+        after_redacted = (
+            f"# Offizielles DPAPI-Profil: {source_label}\n"
+            f"# Optimale Live-MTU (via netsh + Auto-Sync): {recommended_mtu} B\n"
+            f"# Formel: {pmtud.formula_text}\n"
+        )
+
+    return ScientificAnalysisReport(
+        source_label=source_label,
+        conf_path=conf_path,
+        tunnel_name=tunnel_name,
+        is_dpapi_only=is_dpapi_only,
+        config_model=model,
+        pmtud=pmtud,
+        endpoint_latency=endpoint_latency,
+        dns_checks=dns_checks,
+        dns_leak_warning=dns_leak_warning,
+        tunnel_mode=tunnel_mode,
+        diffs=diffs,
+        quality_score=score,
+        fragmentation_status=frag_status,
+        recommended_mtu=recommended_mtu,
+        recommended_keepalive=recommended_ka,
+        before_preview_redacted=before_redacted,
+        after_preview_redacted=after_redacted,
+        raw_optimized_conf=raw_opt,
+    )
 
 
 # ==============================================================================
@@ -1906,16 +2776,27 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 return val
         return None
 
-    def apply_live_interface_mtu(self, tunnel_name: str, target_mtu: int = 1360) -> Tuple[bool, str]:
+    def get_target_mtu(self) -> int:
+        """Liefert die konfigurierte Ziel-MTU (Standard 1360 oder wissenschaftlich ermittelter Wert)."""
+        try:
+            val = int(self.config.get("target_mtu", 1360))
+            if 1200 <= val <= 1440:
+                return val
+        except (TypeError, ValueError):
+            pass
+        return 1360
+
+    def apply_live_interface_mtu(self, tunnel_name: str, target_mtu: Optional[int] = None) -> Tuple[bool, str]:
         """
         Setzt MTU live am aktiven Wintun-Interface via netsh (funktioniert sowohl für
         Klartext-.conf als auch für offizielle DPAPI-verschlüsselte WireGuard-Profile).
         """
+        mtu_val = self.get_target_mtu() if target_mtu is None else int(target_mtu)
         if not is_windows():
             return False, "Live-Interface-MTU nur unter Windows verfügbar."
         current = self.get_interface_mtu(tunnel_name)
-        if current == target_mtu:
-            return True, f"Live-Interface-MTU für '{tunnel_name}' ist bereits optimal ({target_mtu})."
+        if current == mtu_val:
+            return True, f"Live-Interface-MTU für '{tunnel_name}' ist bereits optimal ({mtu_val})."
 
         netsh_exe = find_system_tool("netsh.exe")
         cmd = [
@@ -1925,29 +2806,30 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             "set",
             "subinterface",
             tunnel_name,
-            f"mtu={target_mtu}",
+            f"mtu={mtu_val}",
             "store=active",
         ]
         rc, out, err = run_cmd(cmd, timeout=12)
         if rc == 0:
-            return True, f"Live-Interface-MTU für '{tunnel_name}' auf {target_mtu} gesetzt (vorher: {current or 'Standard'})."
+            return True, f"Live-Interface-MTU für '{tunnel_name}' auf {mtu_val} gesetzt (vorher: {current or 'Standard'})."
         return False, f"Live-MTU-Anpassung für '{tunnel_name}' fehlgeschlagen: {err or out}"
 
-    def optimize_mtu_1360(self, tunnel: TunnelInfo) -> Tuple[bool, str]:
+    def optimize_mtu_1360(self, tunnel: TunnelInfo, target_mtu: Optional[int] = None) -> Tuple[bool, str]:
         """
-        Prüft und setzt MTU = 1360 für DSL-/Router-Anschlüsse.
+        Prüft und setzt die Ziel-MTU (Standard 1360 oder wissenschaftlich gemessene MTU).
         Bei Klartext-.conf wird die Datei (mit Backup) angepasst; bei offiziellen .conf.dpapi-Profilen
         wird die MTU live direkt am aktiven Wintun-Interface angewendet.
         """
+        mtu_val = self.get_target_mtu() if target_mtu is None else int(target_mtu)
         if not tunnel.conf_path or not tunnel.conf_path.exists() or tunnel.is_dpapi or tunnel.conf_path.name.endswith(".dpapi"):
             if is_tunnel_active(tunnel):
-                ok_live, msg_live = self.apply_live_interface_mtu(tunnel.name, 1360)
+                ok_live, msg_live = self.apply_live_interface_mtu(tunnel.name, mtu_val)
                 if ok_live:
-                    tunnel.live_mtu = 1360
+                    tunnel.live_mtu = mtu_val
                 return ok_live, msg_live
             return (
                 False,
-                "Offizielles DPAPI-Profil (.conf.dpapi): MTU 1360 wird automatisch live angewendet, sobald der Tunnel aktiv ist.",
+                f"Offizielles DPAPI-Profil (.conf.dpapi): MTU {mtu_val} wird automatisch live angewendet, sobald der Tunnel aktiv ist.",
             )
 
         try:
@@ -1962,7 +2844,7 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 stripped = line.strip()
                 if stripped.startswith("[") and stripped.endswith("]"):
                     if in_interface and not mtu_found:
-                        new_lines.append("MTU = 1360")
+                        new_lines.append(f"MTU = {mtu_val}")
                         mtu_found = True
                         changed = True
                     in_interface = stripped.lower() == "[interface]"
@@ -1972,24 +2854,24 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 if in_interface and re.match(r"^\s*MTU\s*=", line, re.IGNORECASE):
                     mtu_found = True
                     m = re.search(r"=\s*(\d+)", line)
-                    if m and int(m.group(1)) == 1360:
+                    if m and int(m.group(1)) == mtu_val:
                         new_lines.append(line)
                     else:
-                        new_lines.append("MTU = 1360")
+                        new_lines.append(f"MTU = {mtu_val}")
                         changed = True
                 else:
                     new_lines.append(line)
 
             if in_interface and not mtu_found:
-                new_lines.append("MTU = 1360")
+                new_lines.append(f"MTU = {mtu_val}")
                 changed = True
 
             if not changed:
-                tunnel.mtu = 1360
+                tunnel.mtu = mtu_val
                 if is_tunnel_active(tunnel):
-                    self.apply_live_interface_mtu(tunnel.name, 1360)
-                    tunnel.live_mtu = 1360
-                return True, "MTU ist bereits optimal auf 1360 gesetzt."
+                    self.apply_live_interface_mtu(tunnel.name, mtu_val)
+                    tunnel.live_mtu = mtu_val
+                return True, f"MTU ist bereits optimal auf {mtu_val} gesetzt."
 
             b_ok, bdir = self.ensure_backup_dir()
             backup_path = (
@@ -2000,13 +2882,199 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             if not backup_path.exists():
                 shutil.copy2(tunnel.conf_path, backup_path)
             tunnel.conf_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-            tunnel.mtu = 1360
+            tunnel.mtu = mtu_val
             if is_tunnel_active(tunnel):
-                self.apply_live_interface_mtu(tunnel.name, 1360)
-                tunnel.live_mtu = 1360
-            return True, f"MTU erfolgreich auf 1360 optimiert (Backup: {backup_path.name})."
+                self.apply_live_interface_mtu(tunnel.name, mtu_val)
+                tunnel.live_mtu = mtu_val
+            return True, f"MTU erfolgreich auf {mtu_val} optimiert (Backup: {backup_path.name})."
         except Exception as exc:
             return False, f"MTU-Optimierung fehlgeschlagen: {exc}"
+
+    def analyze_wireguard_config(
+        self,
+        conf_path: Optional[Path] = None,
+        tunnel: Optional[TunnelInfo] = None,
+        force_ipv6_reserve: bool = True,
+    ) -> ScientificAnalysisReport:
+        """
+        Führt eine vollständige wissenschaftliche Analyse (PMTUD, Protokoll-Overhead,
+        Endpoint-Latenz/Jitter, DNS-/Leak-Check & Sicherheits-Audit) durch.
+        """
+        selected_tunnel = tunnel or self.get_selected_tunnel()
+        active_conf_path = conf_path
+        is_dpapi_only = False
+        tunnel_name = selected_tunnel.name if selected_tunnel else ""
+        live_mtu = selected_tunnel.live_mtu if selected_tunnel else None
+
+        if active_conf_path is None and selected_tunnel is not None:
+            if selected_tunnel.conf_path and selected_tunnel.conf_path.exists() and not selected_tunnel.is_dpapi:
+                active_conf_path = selected_tunnel.conf_path
+            else:
+                is_dpapi_only = True
+
+        conf_text = ""
+        if active_conf_path and active_conf_path.exists() and not active_conf_path.name.endswith(".dpapi"):
+            try:
+                conf_text = active_conf_path.read_text(encoding="utf-8", errors="replace")
+                if not tunnel_name:
+                    tunnel_name = active_conf_path.stem
+            except Exception as exc:
+                self.logger.warn(f"[Optimizer] Konnte .conf nicht lesen: {exc}")
+                is_dpapi_only = True
+        else:
+            is_dpapi_only = True
+
+        model = parse_wg_conf_full(conf_text, active_conf_path) if conf_text else None
+        source_label = (
+            active_conf_path.name
+            if active_conf_path
+            else (f"{tunnel_name} (offizielles .conf.dpapi)" if tunnel_name else "Aktiver Anschluss (ohne .conf)")
+        )
+
+        self.logger.info(f"=== WISSENSCHAFTLICHE WIREGUARD-ANALYSE: {source_label} ===")
+
+        target_host = ""
+        if model and model.endpoint_host:
+            target_host = model.endpoint_host
+        elif selected_tunnel and selected_tunnel.endpoint:
+            target_host, _, _ = split_endpoint_host_port(selected_tunnel.endpoint)
+        if not target_host:
+            target_host = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
+
+        ipv6_outer = bool(model and model.endpoint_is_ipv6)
+        dual_stack_inside = bool(force_ipv6_reserve or (model and model.has_ipv6_inside))
+
+        self.logger.info(
+            f"[PMTUD] Starte binäre Don't-Fragment-Suche zu '{target_host}' "
+            f"({PMTUD_MIN_PAYLOAD}–{PMTUD_MAX_PAYLOAD} B Payload)..."
+        )
+        pmtud = measure_path_mtu_binary_search(
+            target_host=target_host,
+            ipv6_outer=ipv6_outer,
+            dual_stack_inside=dual_stack_inside,
+        )
+        if pmtud.used_fallback and pmtud.target_host != target_host:
+            self.logger.info(
+                f"[PMTUD] Endpoint '{target_host}' blockiert ICMP-DF – Messung sauber über Fallback '{pmtud.target_host}' durchgeführt."
+            )
+        self.logger.ok(f"[PMTUD] {pmtud.formula_text} ({pmtud.probes_count} Sonden)")
+
+        lat_target = pmtud.target_host or target_host
+        self.logger.info(f"[Latenz] Messe RTT, Jitter & Paketverlust zu '{lat_target}' (4 Sonden)...")
+        ep_latency = measure_latency_and_jitter(lat_target, count=4)
+        if ep_latency.received > 0:
+            self.logger.ok(
+                f"[Latenz] {lat_target}: Min {ep_latency.min_ms} ms | Ø {ep_latency.avg_ms} ms | "
+                f"Max {ep_latency.max_ms} ms | Jitter {ep_latency.jitter_ms} ms | Verlust {ep_latency.loss_pct} %"
+            )
+        else:
+            self.logger.warn(f"[Latenz] Keine ICMP-Antwort von '{lat_target}' (Verlust 100 %).")
+
+        tunnel_mode = "Unbekannt"
+        if model and model.allowed_ips:
+            if "0.0.0.0/0" in model.allowed_ips and "::/0" in model.allowed_ips:
+                tunnel_mode = "Full-Tunnel (IPv4 + IPv6)"
+            elif "0.0.0.0/0" in model.allowed_ips:
+                tunnel_mode = "Full-Tunnel (IPv4)"
+            else:
+                tunnel_mode = "Split-Tunnel"
+
+        dns_servers = model.dns_servers if model else []
+        dns_checks, dns_leak_warning = evaluate_dns_and_leaks(dns_servers, tunnel_mode)
+        if dns_servers:
+            self.logger.info(f"[DNS] Geprüft: {', '.join(dns_servers)} -> {dns_leak_warning}")
+
+        report = build_scientific_report(
+            source_label=source_label,
+            conf_text=conf_text,
+            conf_path=active_conf_path,
+            tunnel_name=tunnel_name,
+            is_dpapi_only=is_dpapi_only,
+            live_mtu=live_mtu,
+            pmtud=pmtud,
+            endpoint_latency=ep_latency,
+            dns_checks=dns_checks,
+            dns_leak_warning=dns_leak_warning,
+        )
+        self.logger.ok(
+            f"[Audit] Qualitäts-Score: {report.quality_score}/100 | "
+            f"Empfohlene MTU: {report.recommended_mtu} B | {report.fragmentation_status}"
+        )
+        return report
+
+    def apply_scientific_optimization(self, report: ScientificAnalysisReport) -> Tuple[bool, str]:
+        """
+        Erstellt automatisch ein Backup (<name>.conf.bak), wendet die wissenschaftlich ermittelte
+        Konfiguration (MTU, PersistentKeepalive, ggf. DNS-Bereinigung) an, speichert die neue
+        Ziel-MTU für den Auto-Sync und synchronisiert den Tunnel kontrolliert neu.
+        """
+        if not self.op_lock.acquire(blocking=False):
+            return False, "Ein anderer Vorgang läuft bereits – bitte kurz warten."
+        try:
+            self.config.set("target_mtu", int(report.recommended_mtu))
+            self.config.set("mtu_optimize_1360", True)
+
+            backup_created_msg = ""
+            if report.conf_path and report.conf_path.exists() and not report.is_dpapi_only and report.raw_optimized_conf:
+                bak_sibling = report.conf_path.with_name(f"{report.conf_path.name}.bak")
+                shutil.copy2(report.conf_path, bak_sibling)
+                b_ok, bdir = self.ensure_backup_dir()
+                if b_ok:
+                    ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    try:
+                        shutil.copy2(report.conf_path, bdir / f"{report.conf_path.stem}_{ts_tag}.conf.bak")
+                    except Exception:
+                        pass
+                tmp_path = report.conf_path.with_suffix(".conf.tmp")
+                tmp_path.write_text(report.raw_optimized_conf, encoding="utf-8")
+                tmp_path.replace(report.conf_path)
+                backup_created_msg = f"Backup: {bak_sibling.name}"
+                self.logger.ok(
+                    f"[Optimizer] Optimierte Konfiguration geschrieben ({report.conf_path.name}, "
+                    f"MTU={report.recommended_mtu}, Keepalive={report.recommended_keepalive}s, {backup_created_msg})."
+                )
+
+            target_tunnel = report.tunnel_name or str(self.config.get("selected_tunnel") or "").strip()
+            tunnels = self.discover_tunnels()
+            matched = next((t for t in tunnels if t.name == target_tunnel), None)
+
+            if matched and is_windows() and is_admin():
+                if report.is_dpapi_only:
+                    if is_tunnel_active(matched):
+                        ok_live, msg_live = self.apply_live_interface_mtu(matched.name, report.recommended_mtu)
+                        if ok_live:
+                            matched.live_mtu = report.recommended_mtu
+                            self.logger.ok(f"[Optimizer] {msg_live}")
+                            return True, f"Wissenschaftliche Live-MTU {report.recommended_mtu} B auf '{matched.name}' angewendet."
+                        return False, msg_live
+                    self.logger.info(
+                        f"[Optimizer] Ziel-MTU {report.recommended_mtu} B gespeichert – wird beim nächsten Tunnel-Start live angewendet."
+                    )
+                    return True, f"Ziel-MTU {report.recommended_mtu} B für '{matched.name}' gespeichert."
+
+                self.logger.info(f"[Optimizer] Synchronisiere WireGuard-Tunnel '{matched.name}' mit neuer Konfiguration...")
+                restarted = self.start_or_restart_tunnel(matched.name, force_restart=True)
+                if restarted:
+                    return (
+                        True,
+                        f"Optimierung angewendet ({backup_created_msg}, MTU {report.recommended_mtu} B) und Tunnel '{matched.name}' neu synchronisiert.",
+                    )
+                return (
+                    True,
+                    f"Konfiguration optimiert ({backup_created_msg}, MTU {report.recommended_mtu} B). Tunnel-Ping bitte im Log prüfen.",
+                )
+
+            if backup_created_msg:
+                return (
+                    True,
+                    f"Datei erfolgreich optimiert ({backup_created_msg}, MTU {report.recommended_mtu} B, Keepalive {report.recommended_keepalive}s).",
+                )
+            return True, f"Ziel-MTU {report.recommended_mtu} B im Auto-Sync gespeichert."
+        except Exception as exc:
+            self.logger.error(f"[Optimizer] Fehler beim Anwenden: {exc}")
+            return False, f"Anwenden fehlgeschlagen: {exc}"
+        finally:
+            self.op_lock.release()
 
     def import_wireguard_profile(self, source_conf: Path) -> Tuple[bool, str]:
         """Importiert eine .conf lokal im Benutzerprofil, optimiert optional MTU=1360 und registriert den Dienst."""
@@ -2151,12 +3219,13 @@ if ($s -and $s.Status -ne 'Stopped') {{
         wg_exe = self.find_wireguard_exe()
 
         # 1. Nahtlose Übernahme eines bereits laufenden Tunnels (kein unnötiger Disconnect)
+        target_mtu = self.get_target_mtu()
         if target and is_tunnel_active(target) and not force_restart:
             self.logger.ok(
                 f"Laufender WireGuard-Tunnel '{tunnel_name}' automatisch übernommen (Official Service Sync)."
             )
             if self.config.get("mtu_optimize_1360", True):
-                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel_name, 1360)
+                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel_name, target_mtu)
                 if ok_mtu:
                     self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
                 else:
@@ -2166,9 +3235,9 @@ if ($s -and $s.Status -ne 'Stopped') {{
             self._last_synced_active_tunnel = tunnel_name
             return self.verify_tunnel_connectivity(tunnel_name)
 
-        # 2. Klartext-.conf vor Start auf MTU=1360 prüfen (bei DPAPI erfolgt Live-Apply nach Start)
+        # 2. Klartext-.conf vor Start auf Ziel-MTU prüfen (bei DPAPI erfolgt Live-Apply nach Start)
         if target and self.config.get("mtu_optimize_1360", True) and not target.is_dpapi and target.conf_path:
-            ok_mtu, msg_mtu = self.optimize_mtu_1360(target)
+            ok_mtu, msg_mtu = self.optimize_mtu_1360(target, target_mtu=target_mtu)
             if ok_mtu:
                 self.logger.info(f"MTU-Check ({tunnel_name}): {msg_mtu}")
             else:
@@ -2239,7 +3308,7 @@ if ($s.Status -ne 'Running') {{
         time.sleep(1.5)
 
         if self.config.get("mtu_optimize_1360", True):
-            ok_live, msg_live = self.apply_live_interface_mtu(tunnel_name, 1360)
+            ok_live, msg_live = self.apply_live_interface_mtu(tunnel_name, target_mtu)
             if ok_live:
                 self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
             else:
@@ -2251,28 +3320,29 @@ if ($s.Status -ne 'Running') {{
     def sync_external_tunnel_tweaks(self, tunnel: TunnelInfo) -> bool:
         """
         Erkennt, wenn ein Tunnel extern über die originale WireGuard-App gestartet oder neu gestartet wurde,
-        und wendet gewünschte NetMax-Interface-Optimierungen (z. B. MTU = 1360) automatisch wieder an.
+        und wendet gewünschte NetMax-Interface-Optimierungen (Ziel-MTU) automatisch wieder an.
         """
         if not is_tunnel_active(tunnel):
             return False
 
         reapplied = False
         externally_changed = self._last_synced_active_tunnel != tunnel.name
+        target_mtu = self.get_target_mtu()
 
         if self.config.get("mtu_optimize_1360", True) and is_windows() and is_admin():
             live_mtu = tunnel.live_mtu if tunnel.live_mtu is not None else self.get_interface_mtu(tunnel.name)
-            if live_mtu is not None and live_mtu != 1360:
-                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel.name, 1360)
+            if live_mtu is not None and live_mtu != target_mtu:
+                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel.name, target_mtu)
                 if ok_mtu:
-                    tunnel.live_mtu = 1360
+                    tunnel.live_mtu = target_mtu
                     reapplied = True
                     self.logger.ok(
                         f"[Auto-Sync] Externer WireGuard-Start erkannt ({tunnel.name}, MTU war {live_mtu}) -> {msg_mtu}"
                     )
                 else:
                     self.logger.warn(f"[Auto-Sync] Konnte Live-MTU nicht nachziehen: {msg_mtu}")
-            elif live_mtu == 1360:
-                tunnel.live_mtu = 1360
+            elif live_mtu == target_mtu:
+                tunnel.live_mtu = target_mtu
 
         if externally_changed:
             self._last_synced_active_tunnel = tunnel.name
@@ -3421,11 +4491,24 @@ class LegalInfoDialog(ctk.CTkToplevel):
 
 
 # ==============================================================================
-# EINHEITLICHES DARK-THEME-DASHBOARD (CUSTOMTKINTER, 4 BEREICHE + FOOTER)
+# EINHEITLICHES DARK-THEME-DASHBOARD (RESPONSIVE TABS + GROSSE LIVE-KONSOLE)
 # ==============================================================================
 
 class NetMaxDashboardApp(ctk.CTk):
-    """Hochkontrastreiches Dark-Theme-Dashboard mit strikter Thread-Safety & Dialog-Deduplizierung."""
+    """
+    Hochkontrastreiches, DPI-sicheres Dark-Theme-Dashboard mit:
+    - Kompakter Top-Statusleiste & Hauptaktionen
+    - Links: 3 aufgeräumte Tabs in CTkScrollableFrame (nichts wird abgeschnitten)
+      1) Dashboard & Steuerung
+      2) Wissenschaftlicher VPN-Optimizer (PMTUD, Protokoll-Audit, Vorher/Nachher, Backup & Apply)
+      3) Windows-Netzwerk & System
+    - Rechts: Großes, farbcodiertes Monospace-Ausgabe-/Log-Fenster (~42 % Breite, volle Höhe)
+    - Strikte Thread-Safety (_schedule_ui / after(0, ...) / winfo_exists()) & Dialog-Deduplizierung
+    """
+
+    TAB_DASHBOARD = "Dashboard & Steuerung"
+    TAB_SCIENTIFIC = "Wissenschaftlicher VPN-Optimizer"
+    TAB_SYSTEM = "Windows-Netzwerk & System"
 
     def __init__(
         self,
@@ -3452,12 +4535,16 @@ class NetMaxDashboardApp(ctk.CTk):
         self._tutorial_dialog: Optional[TutorialDialog] = None
         self._legal_dialog: Optional[LegalInfoDialog] = None
 
+        # Zustand für den Wissenschaftlichen WireGuard-Config-Optimizer
+        self._sci_custom_conf_path: Optional[Path] = None
+        self._sci_last_report: Optional[ScientificAnalysisReport] = None
+        self._sci_running = False
+
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("1240x860")
-        self.minsize(1100, 760)
+        self._setup_window_geometry(1240, 820, 1020, 700)
         self.configure(fg_color=C_BG)
 
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
@@ -3471,6 +4558,9 @@ class NetMaxDashboardApp(ctk.CTk):
         self.var_watchdog = ctk.BooleanVar(value=bool(self.config.get("watchdog_enabled", True)))
         self.var_autostart = ctk.BooleanVar(value=False)
         self.var_tunnel = ctk.StringVar(value=str(self.config.get("selected_tunnel") or "Suche..."))
+        self.var_sci_ipv6_reserve = ctk.BooleanVar(
+            value=bool(self.config.get("scientific_ipv6_reserve", True))
+        )
 
         self._build_ui()
         self._start_tray()
@@ -3482,6 +4572,20 @@ class NetMaxDashboardApp(ctk.CTk):
         if self.start_minimized:
             self.withdraw()
             self.logger.info("Im minimierten System-Tray-Modus gestartet (--minimized).")
+
+    def _setup_window_geometry(self, target_w: int, target_h: int, min_w: int, min_h: int) -> None:
+        """Setzt eine großzügige, DPI-sichere und zentrierte Standardgröße."""
+        try:
+            sw = int(self.winfo_screenwidth() or target_w)
+            sh = int(self.winfo_screenheight() or target_h)
+            w = min(target_w, max(min_w, sw - 60))
+            h = min(target_h, max(min_h, sh - 80))
+            x = max(0, (sw - w) // 2)
+            y = max(0, (sh - h) // 2)
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            self.geometry(f"{target_w}x{target_h}")
+        self.minsize(min_w, min_h)
 
     # ------------------------------------------------------------------
     # THREAD-SICHERER UI-DISPATCHER (MAIN-THREAD + winfo_exists()-SCHUTZ)
@@ -3507,15 +4611,16 @@ class NetMaxDashboardApp(ctk.CTk):
             pass
 
     # ------------------------------------------------------------------
-    # UI-AUFBAU: 4 KLARE BEREICHE + UNAUFDRINGLICHE FOOTER-ZEILE
+    # UI-AUFBAU: KOMPAKTER HEADER + SPLIT WORKSPACE (TABS | GROSSE KONSOLE)
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=0)
         self.grid_rowconfigure(1, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(2, weight=0)
 
-        # BEREICH 1: MASTER-STATUS-HEADER
+        # 1. KOMPAKTE TOP-STATUSLEISTE & HAUPT-BUTTONS
         header = ctk.CTkFrame(
             self,
             fg_color=C_PANEL,
@@ -3523,11 +4628,11 @@ class NetMaxDashboardApp(ctk.CTk):
             border_width=1,
             corner_radius=10,
         )
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
         header.grid_columnconfigure(0, weight=1)
 
         top_bar = ctk.CTkFrame(header, fg_color="transparent")
-        top_bar.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+        top_bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
         top_bar.grid_columnconfigure(0, weight=1)
 
         title_wrap = ctk.CTkFrame(top_bar, fg_color="transparent")
@@ -3536,46 +4641,31 @@ class NetMaxDashboardApp(ctk.CTk):
         ctk.CTkLabel(
             title_wrap,
             text=APP_TITLE,
-            font=ctk.CTkFont(family="Segoe UI", size=19, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=17, weight="bold"),
             text_color=C_TEXT,
         ).pack(anchor="w")
         ctk.CTkLabel(
             title_wrap,
             text=(
-                f"Version {APP_VERSION}  |  Admin-Modus: {'AKTIV' if is_admin() else 'LESEMODUS'}  |  "
-                f"Profil: user_config.json"
+                f"v{APP_VERSION}  |  Modus: {'ADMINISTRATOR' if is_admin() else 'LESEMODUS'}  |  "
+                f"Official WireGuard Service Sync"
             ),
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color=C_MUTED,
-        ).pack(anchor="w", pady=(2, 0))
+        ).pack(anchor="w", pady=(1, 0))
 
         action_wrap = ctk.CTkFrame(top_bar, fg_color="transparent")
         action_wrap.grid(row=0, column=1, sticky="e")
 
-        ctk.CTkButton(
-            action_wrap,
-            text="Anleitung & Tutorial",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_BTN_HOVER,
-            border_color=C_BORDER,
-            border_width=1,
-            text_color=C_TEXT,
-            height=40,
-            width=155,
-            corner_radius=8,
-            command=lambda: self._open_tutorial(0),
-        ).pack(side="left", padx=(0, 8))
-
         self.btn_master_start = ctk.CTkButton(
             action_wrap,
-            text="ALLES JETZT STARTEN (MAX POWER + VPN)",
+            text="Alles starten (Power + VPN)",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             fg_color=C_ACCENT,
             hover_color=C_ACCENT_HOVER,
             text_color="#FFFFFF",
-            height=40,
-            width=285,
+            height=36,
+            width=215,
             corner_radius=8,
             command=self._on_master_start,
         )
@@ -3583,62 +4673,205 @@ class NetMaxDashboardApp(ctk.CTk):
 
         self.btn_rollback = ctk.CTkButton(
             action_wrap,
-            text="SAFE ROLLBACK",
+            text="Safe Rollback",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_DANGER,
             border_color=C_BORDER,
             border_width=1,
             text_color=C_TEXT,
-            height=40,
-            width=140,
+            height=36,
+            width=118,
             corner_radius=8,
             command=self._on_safe_rollback,
         )
-        self.btn_rollback.pack(side="left", padx=(0, 6))
+        self.btn_rollback.pack(side="left", padx=(0, 8))
 
-        self._create_help_btn(action_wrap, 3).pack(side="left")
+        ctk.CTkButton(
+            action_wrap,
+            text="System-Scan",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            height=36,
+            width=110,
+            corner_radius=8,
+            command=lambda: self._on_run_system_scan(open_dialog=True),
+        ).pack(side="left", padx=(0, 8))
 
-        status_row = ctk.CTkFrame(header, fg_color="transparent")
-        status_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 14))
-        for col in range(4):
-            status_row.grid_columnconfigure(col, weight=1, uniform="ampel")
+        ctk.CTkButton(
+            action_wrap,
+            text="Anleitung",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            height=36,
+            width=95,
+            corner_radius=8,
+            command=lambda: self._open_tutorial(0),
+        ).pack(side="left")
 
-        self.ampel_power = self._create_status_cell(status_row, 0, "MAX POWER")
-        self.ampel_nic = self._create_status_cell(status_row, 1, "NETZWERK-ADAPTER")
-        self.ampel_wg = self._create_status_cell(status_row, 2, "WIREGUARD TUNNEL")
-        self.ampel_auto = self._create_status_cell(status_row, 3, "AUTOSTART-TASK")
+        # Kompakte Live-Verbindungs-Statusleiste
+        status_strip = ctk.CTkFrame(header, fg_color=C_SURFACE, corner_radius=8)
+        status_strip.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+        status_strip.grid_columnconfigure(1, weight=1)
 
-        # MITTLERE REIHE: BEREICH 2 (WIREGUARD) + BEREICH 3 (MAX-POWER)
-        mid = ctk.CTkFrame(self, fg_color="transparent")
-        mid.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 10))
-        mid.grid_columnconfigure(0, weight=1, uniform="mid")
-        mid.grid_columnconfigure(1, weight=1, uniform="mid")
-        mid.grid_rowconfigure(0, weight=1)
+        self.lbl_hero_dot = ctk.CTkLabel(
+            status_strip,
+            text="●",
+            font=ctk.CTkFont(family="Segoe UI", size=18, weight="bold"),
+            text_color=C_WARN,
+            width=24,
+        )
+        self.lbl_hero_dot.grid(row=0, column=0, sticky="w", padx=(12, 6), pady=8)
 
-        # BEREICH 2: WIREGUARD-KONTROLLZENTRUM
-        wg_panel = ctk.CTkFrame(
-            mid,
+        self.lbl_hero_status = ctk.CTkLabel(
+            status_strip,
+            text="Initialisiere System- & WireGuard-Status...",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=C_TEXT,
+            anchor="w",
+        )
+        self.lbl_hero_status.grid(row=0, column=1, sticky="ew", pady=8)
+
+        self.lbl_hero_metrics = ctk.CTkLabel(
+            status_strip,
+            text="MTU: —  |  Ping: —  |  Handshake: —",
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color="#93C5FD",
+            anchor="e",
+        )
+        self.lbl_hero_metrics.grid(row=0, column=2, sticky="e", padx=(10, 14), pady=8)
+
+        # 2. HAUPTBEREICH: LINKS TABS (~58 %) | RECHTS GROSSE LIVE-KONSOLE (~42 %)
+        workspace = ctk.CTkFrame(self, fg_color="transparent")
+        workspace.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 8))
+        workspace.grid_columnconfigure(0, weight=58, minsize=540)
+        workspace.grid_columnconfigure(1, weight=42, minsize=390)
+        workspace.grid_rowconfigure(0, weight=1)
+
+        # LINKE SPALTE: TAB-BEREICH (JEDER TAB SCROLLBAR -> NICHTS WIRD ABGESCHNITTEN)
+        self.main_tabs = ctk.CTkTabview(
+            workspace,
             fg_color=C_PANEL,
             border_color=C_BORDER,
             border_width=1,
+            segmented_button_fg_color=C_SURFACE,
+            segmented_button_selected_color=C_ACCENT,
+            segmented_button_selected_hover_color=C_ACCENT_HOVER,
+            segmented_button_unselected_color=C_SURFACE,
+            segmented_button_unselected_hover_color=C_NEUTRAL_BTN_HOVER,
+            text_color=C_TEXT,
             corner_radius=10,
         )
-        wg_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        wg_panel.grid_columnconfigure(0, weight=1)
+        self.main_tabs.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
-        wg_hdr = ctk.CTkFrame(wg_panel, fg_color="transparent")
-        wg_hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
+        tab_dash = self.main_tabs.add(self.TAB_DASHBOARD)
+        tab_sci = self.main_tabs.add(self.TAB_SCIENTIFIC)
+        tab_sys = self.main_tabs.add(self.TAB_SYSTEM)
+
+        self._build_tab_dashboard(tab_dash)
+        self._build_tab_scientific_optimizer(tab_sci)
+        self._build_tab_system_network(tab_sys)
+
+        # RECHTE SPALTE: GROSSES, FARBCODIERTES AUSGABE- / LOG-FENSTER
+        self._build_right_console_panel(workspace)
+
+        # 3. UNAUFDRINGLICHE FOOTER-ZEILE
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 8))
+
+        ctk.CTkLabel(
+            footer,
+            text=f"MIT © 2026 {APP_AUTHOR} · Kein offizielles WireGuard®-Produkt · Nutzung auf eigene Gefahr",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=C_MUTED,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            footer,
+            text="Info / Lizenz",
+            fg_color="transparent",
+            hover_color=C_SURFACE,
+            text_color="#93C5FD",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=24,
+            width=105,
+            command=self._open_legal_dialog,
+        ).pack(side="right", padx=(6, 0))
+
+        ctk.CTkButton(
+            footer,
+            text="Anleitung / Tutorial",
+            fg_color="transparent",
+            hover_color=C_SURFACE,
+            text_color="#93C5FD",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=24,
+            width=125,
+            command=lambda: self._open_tutorial(0),
+        ).pack(side="right")
+
+    # ------------------------------------------------------------------
+    # TAB 1: DASHBOARD & WIREGUARD-STEUERUNG
+    # ------------------------------------------------------------------
+
+    def _build_tab_dashboard(self, tab: ctk.CTkFrame) -> None:
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
+
+        scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        # Karte 1: System-Ampel (sauberes 2x2-Raster statt gequetschter 4er-Reihe)
+        ampel_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        ampel_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 10))
+        ampel_card.grid_columnconfigure(0, weight=1, uniform="dash_ampel")
+        ampel_card.grid_columnconfigure(1, weight=1, uniform="dash_ampel")
+
+        ampel_hdr = ctk.CTkFrame(ampel_card, fg_color="transparent")
+        ampel_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(10, 6))
+        ctk.CTkLabel(
+            ampel_hdr,
+            text="System-Statusübersicht",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=C_TEXT,
+        ).pack(side="left")
+        self._create_help_btn(ampel_hdr, 0).pack(side="right")
+
+        self.ampel_power = self._create_status_cell(ampel_card, 1, 0, "MAX POWER")
+        self.ampel_nic = self._create_status_cell(ampel_card, 1, 1, "NETZWERK-ADAPTER")
+        self.ampel_wg = self._create_status_cell(ampel_card, 2, 0, "WIREGUARD TUNNEL")
+        self.ampel_auto = self._create_status_cell(ampel_card, 2, 1, "AUTOSTART-TASK")
+
+        # Karte 2: WireGuard-Kontrollzentrum
+        wg_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        wg_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 10))
+        wg_card.grid_columnconfigure(0, weight=1)
+
+        wg_hdr = ctk.CTkFrame(wg_card, fg_color="transparent")
+        wg_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
         ctk.CTkLabel(
             wg_hdr,
-            text="WireGuard-Kontrollzentrum",
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            text="WireGuard-Kontrollzentrum (Official Service Sync)",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=C_TEXT,
         ).pack(side="left")
         self._create_help_btn(wg_hdr, 1).pack(side="right")
 
-        sel_row = ctk.CTkFrame(wg_panel, fg_color="transparent")
-        sel_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        sel_row = ctk.CTkFrame(wg_card, fg_color="transparent")
+        sel_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
         sel_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -3652,10 +4885,10 @@ class NetMaxDashboardApp(ctk.CTk):
             sel_row,
             variable=self.var_tunnel,
             values=["Suche..."],
-            fg_color=C_SURFACE,
+            fg_color=C_PANEL,
             button_color=C_ACCENT,
             button_hover_color=C_ACCENT_HOVER,
-            dropdown_fg_color=C_SURFACE,
+            dropdown_fg_color=C_PANEL,
             dropdown_hover_color=C_ACCENT,
             dropdown_text_color=C_TEXT,
             text_color=C_TEXT,
@@ -3670,15 +4903,15 @@ class NetMaxDashboardApp(ctk.CTk):
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_BTN_HOVER,
             text_color=C_TEXT,
-            width=105,
+            width=110,
             height=36,
             command=self._on_refresh_tunnels,
         ).grid(row=0, column=2, sticky="e")
 
-        ctrl_row = ctk.CTkFrame(wg_panel, fg_color="transparent")
-        ctrl_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
+        ctrl_row = ctk.CTkFrame(wg_card, fg_color="transparent")
+        ctrl_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
         for i in range(4):
-            ctrl_row.grid_columnconfigure(i, weight=1)
+            ctrl_row.grid_columnconfigure(i, weight=1, uniform="wg_ctrl")
 
         ctk.CTkButton(
             ctrl_row,
@@ -3726,72 +4959,323 @@ class NetMaxDashboardApp(ctk.CTk):
             command=self._on_import_profile,
         ).grid(row=0, column=3, sticky="ew")
 
-        info_box = ctk.CTkFrame(wg_panel, fg_color=C_SURFACE, corner_radius=8)
-        info_box.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        info_box = ctk.CTkFrame(wg_card, fg_color=C_PANEL, corner_radius=8)
+        info_box.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
         info_box.grid_columnconfigure(1, weight=1)
 
         self.lbl_wg_ping = self._create_kv_row(info_box, 0, "Live-Ping (1.1.1.1):", "—")
-        self.lbl_wg_mtu = self._create_kv_row(info_box, 1, "MTU-Status (1360-Check):", "—")
+        self.lbl_wg_mtu = self._create_kv_row(info_box, 1, "Live-MTU / Ziel-MTU:", "—")
         self.lbl_wg_dns = self._create_kv_row(info_box, 2, "Profil-DNS / Handshake:", "—")
 
-        wg_opts = ctk.CTkFrame(wg_panel, fg_color="transparent")
-        wg_opts.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 14))
+        wg_opts = ctk.CTkFrame(wg_card, fg_color="transparent")
+        wg_opts.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
         wg_opts.grid_columnconfigure(0, weight=1)
 
         ctk.CTkSwitch(
             wg_opts,
-            text="Watchdog aktiv (Auto-Reconnect alle 30 Sekunden)",
+            text="Watchdog aktiv (Auto-Reconnect & Live-Sync alle 30 Sekunden)",
             variable=self.var_watchdog,
             font=ctk.CTkFont(family="Segoe UI", size=13),
             text_color=C_TEXT,
             progress_color=C_SUCCESS,
             button_color="#F8FAFC",
             command=self._save_toggles,
-        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ).grid(row=0, column=0, sticky="w", pady=(0, 10))
 
-        mtu_row = ctk.CTkFrame(wg_opts, fg_color="transparent")
-        mtu_row.grid(row=1, column=0, sticky="ew")
-        mtu_row.grid_columnconfigure(0, weight=1)
-
-        ctk.CTkSwitch(
-            mtu_row,
-            text="MTU = 1360 automatisch prüfen (DSL / Router)",
+        self.sw_mtu_auto = ctk.CTkSwitch(
+            wg_opts,
+            text=f"Automatischer Live-MTU-Sync aktiv (Ziel: {self.engine.get_target_mtu()} B)",
             variable=self.var_mtu,
             font=ctk.CTkFont(family="Segoe UI", size=13),
             text_color=C_TEXT,
             progress_color=C_ACCENT,
             button_color="#F8FAFC",
             command=self._save_toggles,
-        ).grid(row=0, column=0, sticky="w")
+        )
+        self.sw_mtu_auto.grid(row=1, column=0, sticky="w", pady=(0, 10))
+
+        mtu_btn_row = ctk.CTkFrame(wg_opts, fg_color="transparent")
+        mtu_btn_row.grid(row=2, column=0, sticky="ew")
+        mtu_btn_row.grid_columnconfigure(0, weight=1)
+        mtu_btn_row.grid_columnconfigure(1, weight=1)
+
+        self.btn_apply_mtu_now = ctk.CTkButton(
+            mtu_btn_row,
+            text=f"Ziel-MTU ({self.engine.get_target_mtu()} B) jetzt setzen",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            height=34,
+            command=self._on_apply_mtu_now,
+        )
+        self.btn_apply_mtu_now.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
         ctk.CTkButton(
-            mtu_row,
-            text="MTU 1360 jetzt setzen",
+            mtu_btn_row,
+            text="Wissenschaftlich messen (PMTUD) ->",
+            fg_color=C_ACCENT,
+            hover_color=C_ACCENT_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            height=34,
+            command=lambda: self.main_tabs.set(self.TAB_SCIENTIFIC),
+        ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+    # ------------------------------------------------------------------
+    # TAB 2: WISSENSCHAFTLICHER WIREGUARD-CONFIG-OPTIMIZER
+    # ------------------------------------------------------------------
+
+    def _build_tab_scientific_optimizer(self, tab: ctk.CTkFrame) -> None:
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
+
+        scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        # Karte 1: Profil-Auswahl & Mess-Steuerung
+        ctrl_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        ctrl_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 10))
+        ctrl_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            ctrl_card,
+            text="Wissenschaftlicher WireGuard-Config-Optimizer (PMTUD + Audit)",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 2))
+
+        ctk.CTkLabel(
+            ctrl_card,
+            text=(
+                "Ermittelt per binärer Don't-Fragment-Suche (ping -f -l) die exakte Pfad-MTU deines Anschlusses, "
+                "berechnet den realen WireGuard-Overhead (60 B IPv4 / 80 B IPv6-Reserve) und prüft Keepalive, DNS, PSK & Jitter."
+            ),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=C_MUTED,
+            wraplength=560,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 10))
+
+        src_row = ctk.CTkFrame(ctrl_card, fg_color=C_PANEL, corner_radius=8)
+        src_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+        src_row.grid_columnconfigure(0, weight=1)
+
+        self.lbl_sci_source = ctk.CTkLabel(
+            src_row,
+            text="Quelle: Aktuell gewählter WireGuard-Tunnel",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color="#93C5FD",
+            anchor="w",
+        )
+        self.lbl_sci_source.grid(row=0, column=0, sticky="ew", padx=10, pady=8)
+
+        src_btns = ctk.CTkFrame(src_row, fg_color="transparent")
+        src_btns.grid(row=0, column=1, sticky="e", padx=8, pady=6)
+
+        ctk.CTkButton(
+            src_btns,
+            text="Aktiver Tunnel",
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_BTN_HOVER,
             text_color=C_TEXT,
-            height=30,
-            width=155,
-            command=self._on_apply_mtu_now,
-        ).grid(row=0, column=1, sticky="e")
+            width=105,
+            height=28,
+            command=self._on_sci_use_active_tunnel,
+        ).pack(side="left", padx=(0, 6))
 
-        # BEREICH 3: MAX-POWER- & NETZWERK-SCHALTER
-        opt_panel = ctk.CTkFrame(
-            mid,
+        ctk.CTkButton(
+            src_btns,
+            text=".conf wählen...",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            text_color=C_TEXT,
+            width=105,
+            height=28,
+            command=self._on_sci_pick_conf,
+        ).pack(side="left")
+
+        ctk.CTkCheckBox(
+            ctrl_card,
+            text="IPv6- / Dual-Stack-Reserve berücksichtigen (80 B Overhead statt 60 B – empfohlen)",
+            variable=self.var_sci_ipv6_reserve,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=C_TEXT,
+            fg_color=C_ACCENT,
+            hover_color=C_ACCENT_HOVER,
+            command=self._save_toggles,
+        ).grid(row=3, column=0, sticky="w", padx=14, pady=(0, 10))
+
+        self.btn_sci_analyze = ctk.CTkButton(
+            ctrl_card,
+            text="Wissenschaftliche Analyse starten (PMTUD + Audit)",
+            fg_color=C_ACCENT,
+            hover_color=C_ACCENT_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            height=40,
+            corner_radius=8,
+            command=self._on_sci_analyze,
+        )
+        self.btn_sci_analyze.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 8))
+
+        self.sci_progress = ctk.CTkProgressBar(
+            ctrl_card,
+            mode="indeterminate",
+            progress_color=C_ACCENT,
             fg_color=C_PANEL,
+            height=6,
+        )
+        self.sci_progress.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 12))
+        self.sci_progress.set(0)
+
+        # Karte 2: Messergebnis, Formel & Qualitäts-Score
+        res_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        res_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 10))
+        res_card.grid_columnconfigure(0, weight=1)
+
+        score_hdr = ctk.CTkFrame(res_card, fg_color="transparent")
+        score_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        score_hdr.grid_columnconfigure(1, weight=1)
+
+        self.lbl_sci_score = ctk.CTkLabel(
+            score_hdr,
+            text="Score: — / 100",
+            font=ctk.CTkFont(family="Consolas", size=16, weight="bold"),
+            text_color=C_WARN,
+        )
+        self.lbl_sci_score.grid(row=0, column=0, sticky="w")
+
+        self.lbl_sci_frag = ctk.CTkLabel(
+            score_hdr,
+            text="Noch keine Messung durchgeführt",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=C_MUTED,
+            anchor="e",
+        )
+        self.lbl_sci_frag.grid(row=0, column=1, sticky="e")
+
+        formula_box = ctk.CTkFrame(res_card, fg_color="#070C16", border_color=C_BORDER, border_width=1, corner_radius=8)
+        formula_box.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
+        formula_box.grid_columnconfigure(0, weight=1)
+
+        self.lbl_sci_formula = ctk.CTkLabel(
+            formula_box,
+            text="Klicke auf 'Wissenschaftliche Analyse starten', um die exakte Pfad-MTU und optimale Tunnel-MTU zu berechnen.",
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color="#38BDF8",
+            wraplength=540,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_sci_formula.grid(row=0, column=0, sticky="ew", padx=12, pady=10)
+
+        self.lbl_sci_diag_line = ctk.CTkLabel(
+            res_card,
+            text="Endpoint-Latenz / Jitter: —   |   DNS-Check: —",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=C_MUTED,
+            wraplength=560,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_sci_diag_line.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
+
+        # Karte 3: Vorher/Nachher-Audit-Parameter & Sicheres Anwenden
+        diff_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        diff_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 10))
+        diff_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            diff_card,
+            text="Vorher / Nachher-Vergleich & Technische Begründung",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+
+        self.sci_diffs_frame = ctk.CTkFrame(diff_card, fg_color="transparent")
+        self.sci_diffs_frame.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+        self.sci_diffs_frame.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.sci_diffs_frame,
+            text="Nach der Analyse erscheinen hier alle geprüften Parameter (MTU, Keepalive, DNS/Leaks, PSK, AllowedIPs, Endpoint).",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=C_MUTED,
+            wraplength=540,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w", pady=4)
+
+        # Redacted Vorschau (PrivateKey & PresharedKey IMMER [REDACTED])
+        ctk.CTkLabel(
+            diff_card,
+            text="Vorschau optimierte .conf (PrivateKey & PresharedKey strikt [REDACTED]):",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=C_MUTED,
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(4, 4))
+
+        self.txt_sci_preview = ctk.CTkTextbox(
+            diff_card,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            fg_color="#070C16",
+            text_color="#CBD5E1",
             border_color=C_BORDER,
             border_width=1,
-            corner_radius=10,
+            corner_radius=8,
+            height=150,
+            wrap="none",
         )
-        opt_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        opt_panel.grid_columnconfigure(0, weight=1)
+        self.txt_sci_preview.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
+        self.txt_sci_preview.insert("1.0", "# Noch keine Analyse-Vorschau vorhanden.\n")
+        self.txt_sci_preview.configure(state="disabled")
 
-        opt_hdr = ctk.CTkFrame(opt_panel, fg_color="transparent")
-        opt_hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+        self.btn_sci_apply = ctk.CTkButton(
+            diff_card,
+            text="Wissenschaftliche Optimierung anwenden (mit .conf.bak Backup)",
+            fg_color=C_SUCCESS,
+            hover_color=C_SUCCESS_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            height=42,
+            corner_radius=8,
+            state="disabled",
+            command=self._on_sci_apply,
+        )
+        self.btn_sci_apply.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 14))
+
+    # ------------------------------------------------------------------
+    # TAB 3: WINDOWS-NETZWERK & SYSTEM
+    # ------------------------------------------------------------------
+
+    def _build_tab_system_network(self, tab: ctk.CTkFrame) -> None:
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
+
+        scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        # Karte 1: Max-Power & Netzwerk-Schalter
+        opt_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        opt_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 10))
+        opt_card.grid_columnconfigure(0, weight=1)
+
+        opt_hdr = ctk.CTkFrame(opt_card, fg_color="transparent")
+        opt_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
         ctk.CTkLabel(
             opt_hdr,
-            text="Max-Power-, Netzwerk- & Autostart-Schalter",
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            text="Max-Power-, Adapter- & Firewall-Optimierungen (Stufen 1–3)",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=C_TEXT,
         ).pack(side="left")
         self._create_help_btn(opt_hdr, 2).pack(side="right")
@@ -3800,52 +5284,73 @@ class NetMaxDashboardApp(ctk.CTk):
             (
                 self.var_power,
                 "Stufe 1: Ultimative Leistung + USB-Suspend & PCIe-ASPM aus",
-                self._save_toggles,
+                "Verhindert Energiespar-Mikroruckler und USB-/PCIe-Aussetzer bei Desktop-Systemen.",
             ),
             (
                 self.var_nic,
                 "Stufe 2: NIC-Energiesparmodi aus (*EEE, GreenEthernet, GigaLite)",
-                self._save_toggles,
+                "Ändert Werte sprachunabhängig per -NoRestart; startet die Netzwerkkarte nur bei echter Änderung neu.",
             ),
             (
                 self.var_rss,
-                "Stufe 2: Receive-Side Scaling (RSS) aktiv & TCP-Autotuning normal",
-                self._save_toggles,
+                "Stufe 2: Receive-Side Scaling (RSS) & TCP-Autotuning normal",
+                "Verteilt Netzwerklast auf mehrere CPU-Kerne ohne destruktives Abschalten von Windows-Funktionen.",
             ),
             (
                 self.var_firewall,
                 "Stufe 3: WireGuard-Firewall-Allow (UDP Out) & Localhost-Schutz",
-                self._save_toggles,
+                "Erlaubt ausgehenden UDP-Verkehr für wireguard.exe; Localhost (127.0.0.1) bleibt unangetastet.",
             ),
             (
                 self.var_telemetry,
-                "Schonende Telemetrie-Reduktion (Windows Update & Defender bleiben aktiv)",
-                self._save_toggles,
+                "Schonende Telemetrie-Reduktion (optional)",
+                "Setzt AllowTelemetry=1 & DiagTrack=Manual; Windows Update und Microsoft Defender bleiben aktiv.",
             ),
         ]
 
-        for idx, (var, label, cmd) in enumerate(toggles_spec, start=1):
+        for idx, (var, title, subtitle) in enumerate(toggles_spec, start=1):
+            row_box = ctk.CTkFrame(opt_card, fg_color=C_PANEL, corner_radius=8)
+            row_box.grid(row=idx, column=0, sticky="ew", padx=14, pady=4)
+            row_box.grid_columnconfigure(0, weight=1)
+
             ctk.CTkSwitch(
-                opt_panel,
-                text=label,
+                row_box,
+                text=title,
                 variable=var,
-                font=ctk.CTkFont(family="Segoe UI", size=13),
+                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
                 text_color=C_TEXT,
                 progress_color=C_ACCENT,
                 button_color="#F8FAFC",
-                command=cmd,
-            ).grid(row=idx, column=0, sticky="w", padx=16, pady=6)
+                command=self._save_toggles,
+            ).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 2))
 
-        sep = ctk.CTkFrame(opt_panel, fg_color=C_BORDER, height=1)
-        sep.grid(row=6, column=0, sticky="ew", padx=16, pady=(10, 10))
+            ctk.CTkLabel(
+                row_box,
+                text=subtitle,
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=C_MUTED,
+                wraplength=540,
+                justify="left",
+                anchor="w",
+            ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 8))
 
-        auto_box = ctk.CTkFrame(opt_panel, fg_color=C_SURFACE, corner_radius=8)
-        auto_box.grid(row=7, column=0, sticky="ew", padx=16, pady=(0, 14))
-        auto_box.grid_columnconfigure(0, weight=1)
+        # Karte 2: Autostart ohne UAC-Popup
+        auto_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        auto_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 10))
+        auto_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            auto_card,
+            text="Windows-Autostart ohne UAC-Popup",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 6))
 
         self.sw_autostart = ctk.CTkSwitch(
-            auto_box,
-            text="Autostart mit Max Power & WireGuard aktivieren (ohne UAC-Popup)",
+            auto_card,
+            text="Autostart mit Max Power & WireGuard aktivieren (System-Tray)",
             variable=self.var_autostart,
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             text_color=C_TEXT,
@@ -3853,97 +5358,155 @@ class NetMaxDashboardApp(ctk.CTk):
             button_color="#F8FAFC",
             command=self._on_toggle_autostart,
         )
-        self.sw_autostart.grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+        self.sw_autostart.grid(row=1, column=0, sticky="w", padx=14, pady=(2, 4))
 
         ctk.CTkLabel(
-            auto_box,
+            auto_card,
             text=f"Aufgabenplanung '{TASK_NAME}'  |  AtLogOn · RunLevel Highest · --autostart --minimized",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color=C_MUTED,
-        ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 10))
+            wraplength=540,
+            justify="left",
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 12))
 
-        # BEREICH 4: LIVE-TELEMETRIE & ECHTZEIT-LOG
-        bottom = ctk.CTkFrame(
-            self,
+        # Karte 3: Diagnose & Sicherungen
+        diag_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        diag_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 10))
+        diag_card.grid_columnconfigure(0, weight=1)
+        diag_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            diag_card,
+            text="Diagnose, Telemetrie & Lokale Backups",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
+
+        ctk.CTkButton(
+            diag_card,
+            text="System-Scan neu ausführen",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            height=36,
+            command=lambda: self._on_run_system_scan(open_dialog=True),
+        ).grid(row=1, column=0, sticky="ew", padx=(14, 6), pady=(0, 12))
+
+        ctk.CTkButton(
+            diag_card,
+            text="Backup-Ordner öffnen",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            height=36,
+            command=self._on_open_backup_dir,
+        ).grid(row=1, column=1, sticky="ew", padx=(6, 14), pady=(0, 12))
+
+    # ------------------------------------------------------------------
+    # RECHTE SPALTE: GROSSES, FARBCODIERTES AUSGABE- / LOG-FENSTER
+    # ------------------------------------------------------------------
+
+    def _build_right_console_panel(self, parent: ctk.CTkFrame) -> None:
+        console_panel = ctk.CTkFrame(
+            parent,
             fg_color=C_PANEL,
             border_color=C_BORDER,
             border_width=1,
             corner_radius=10,
         )
-        bottom.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 8))
-        bottom.grid_columnconfigure(0, weight=1)
-        bottom.grid_rowconfigure(2, weight=1)
+        console_panel.grid(row=0, column=1, sticky="nsew")
+        console_panel.grid_columnconfigure(0, weight=1)
+        console_panel.grid_rowconfigure(3, weight=1)
 
-        log_header = ctk.CTkFrame(bottom, fg_color="transparent")
-        log_header.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
-        log_header.grid_columnconfigure(0, weight=1)
+        # Header
+        hdr = ctk.CTkFrame(console_panel, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        hdr.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            log_header,
-            text="Live-Telemetrie & Echtzeit-Log (netmax_wg.log)",
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            hdr,
+            text="Live-Ausgabe & Diagnose-Konsole",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=C_TEXT,
         ).grid(row=0, column=0, sticky="w")
 
-        log_btns = ctk.CTkFrame(log_header, fg_color="transparent")
-        log_btns.grid(row=0, column=1, sticky="e")
+        ctk.CTkLabel(
+            hdr,
+            text="netmax_wg.log",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=C_MUTED,
+        ).grid(row=0, column=1, sticky="e")
+
+        # Kompakte Live-Telemetrie-Karten (2x2)
+        tel_box = ctk.CTkFrame(console_panel, fg_color=C_SURFACE, corner_radius=8)
+        tel_box.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
+        tel_box.grid_columnconfigure(0, weight=1, uniform="rtel")
+        tel_box.grid_columnconfigure(1, weight=1, uniform="rtel")
+
+        self.tel_power = self._create_telemetry_cell(tel_box, 0, 0, "Energieplan")
+        self.tel_nic = self._create_telemetry_cell(tel_box, 0, 1, "NIC / Gateway")
+        self.tel_ip = self._create_telemetry_cell(tel_box, 1, 0, "Externe IP / VPN")
+        self.tel_latency = self._create_telemetry_cell(tel_box, 1, 1, "Latenz / Handshake")
+
+        # Toolbar: Kopieren, Telemetrie, Log-Datei, Leeren
+        bar = ctk.CTkFrame(console_panel, fg_color="transparent")
+        bar.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
+        for i in range(4):
+            bar.grid_columnconfigure(i, weight=1, uniform="logbtn")
 
         ctk.CTkButton(
-            log_btns,
-            text="System-Scan neu ausführen",
+            bar,
+            text="Log kopieren",
+            fg_color=C_ACCENT,
+            hover_color=C_ACCENT_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=30,
+            command=self._on_copy_log_view,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+
+        ctk.CTkButton(
+            bar,
+            text="Telemetrie",
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_BTN_HOVER,
             text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             height=30,
-            width=175,
-            command=lambda: self._on_run_system_scan(open_dialog=True),
-        ).pack(side="left", padx=(0, 6))
-
-        ctk.CTkButton(
-            log_btns,
-            text="Telemetrie prüfen",
-            fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_BTN_HOVER,
-            text_color=C_TEXT,
-            height=30,
-            width=125,
             command=self._on_manual_telemetry,
-        ).pack(side="left", padx=(0, 6))
+        ).grid(row=0, column=1, sticky="ew", padx=(0, 5))
 
         ctk.CTkButton(
-            log_btns,
-            text="Log-Datei öffnen",
+            bar,
+            text="Log-Datei",
             fg_color=C_NEUTRAL_BTN,
             hover_color=C_NEUTRAL_BTN_HOVER,
             text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             height=30,
-            width=115,
             command=self._on_open_log_file,
-        ).pack(side="left", padx=(0, 6))
+        ).grid(row=0, column=2, sticky="ew", padx=(0, 5))
 
         ctk.CTkButton(
-            log_btns,
-            text="Ansicht leeren",
+            bar,
+            text="Leeren",
             fg_color=C_NEUTRAL_BTN,
-            hover_color=C_NEUTRAL_BTN_HOVER,
+            hover_color=C_DANGER,
             text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             height=30,
-            width=105,
             command=self._on_clear_log_view,
-        ).pack(side="left")
+        ).grid(row=0, column=3, sticky="ew")
 
-        tel_bar = ctk.CTkFrame(bottom, fg_color=C_SURFACE, corner_radius=8)
-        tel_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
-        for col in range(4):
-            tel_bar.grid_columnconfigure(col, weight=1, uniform="tel")
-
-        self.tel_power = self._create_telemetry_cell(tel_bar, 0, "Aktiver Energieplan")
-        self.tel_nic = self._create_telemetry_cell(tel_bar, 1, "NIC Link-Speed / Gateway")
-        self.tel_ip = self._create_telemetry_cell(tel_bar, 2, "Externe IP / Tunnel")
-        self.tel_latency = self._create_telemetry_cell(tel_bar, 3, "Latenz / Handshake")
-
+        # Großes, skalierbares Monospace-Ausgabefenster mit Farbcodierung
         self.txt_log = ctk.CTkTextbox(
-            bottom,
+            console_panel,
             font=ctk.CTkFont(family="Consolas", size=12),
             fg_color="#070C16",
             text_color="#CBD5E1",
@@ -3952,52 +5515,30 @@ class NetMaxDashboardApp(ctk.CTk):
             corner_radius=8,
             wrap="word",
         )
-        self.txt_log.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 12))
+        self.txt_log.grid(row=3, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        self._configure_log_tags()
         self.txt_log.configure(state="disabled")
 
-        # UNAUFDRINGLICHE FOOTER-ZEILE
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 10))
-
-        ctk.CTkLabel(
-            footer,
-            text=f"MIT © 2026 {APP_AUTHOR} · Kein offizielles WireGuard®-Produkt · Nutzung auf eigene Gefahr",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=C_MUTED,
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            footer,
-            text="Info / Lizenz",
-            fg_color="transparent",
-            hover_color=C_SURFACE,
-            text_color="#93C5FD",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            height=26,
-            width=110,
-            command=self._open_legal_dialog,
-        ).pack(side="right", padx=(6, 0))
-
-        ctk.CTkButton(
-            footer,
-            text="Anleitung / Tutorial",
-            fg_color="transparent",
-            hover_color=C_SURFACE,
-            text_color="#93C5FD",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            height=26,
-            width=130,
-            command=lambda: self._open_tutorial(0),
-        ).pack(side="right")
+    def _configure_log_tags(self) -> None:
+        """Konfiguriert Farbcodierung für INFO, OK, WARN, ERROR und Sektions-Header."""
+        try:
+            tb = self.txt_log._textbox
+            tb.tag_config("log_info", foreground="#CBD5E1")
+            tb.tag_config("log_ok", foreground="#4ADE80")
+            tb.tag_config("log_warn", foreground="#FBBF24")
+            tb.tag_config("log_error", foreground="#F87171")
+            tb.tag_config("log_header", foreground="#38BDF8")
+        except Exception:
+            pass
 
     def _create_help_btn(self, parent: ctk.CTkFrame, tutorial_tab_index: int) -> ctk.CTkButton:
         return ctk.CTkButton(
             parent,
             text="?",
-            width=28,
-            height=28,
-            corner_radius=14,
-            fg_color=C_SURFACE,
+            width=26,
+            height=26,
+            corner_radius=13,
+            fg_color=C_PANEL,
             hover_color=C_ACCENT,
             border_color=C_BORDER,
             border_width=1,
@@ -4007,13 +5548,19 @@ class NetMaxDashboardApp(ctk.CTk):
         )
 
     def _create_status_cell(
-        self, parent: ctk.CTkFrame, col: int, title: str
+        self, parent: ctk.CTkFrame, row: int, col: int, title: str
     ) -> Tuple[ctk.CTkLabel, ctk.CTkLabel]:
-        cell = ctk.CTkFrame(parent, fg_color=C_SURFACE, corner_radius=8)
-        cell.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0))
+        cell = ctk.CTkFrame(parent, fg_color=C_PANEL, corner_radius=8)
+        cell.grid(
+            row=row,
+            column=col,
+            sticky="ew",
+            padx=(12 if col == 0 else 5, 5 if col == 0 else 12),
+            pady=(4, 10 if row == 2 else 4),
+        )
 
         top = ctk.CTkFrame(cell, fg_color="transparent")
-        top.pack(fill="x", padx=12, pady=(10, 2))
+        top.pack(fill="x", padx=12, pady=(8, 2))
 
         ctk.CTkLabel(
             top,
@@ -4037,7 +5584,7 @@ class NetMaxDashboardApp(ctk.CTk):
             text_color=C_TEXT,
             anchor="w",
         )
-        detail.pack(fill="x", padx=12, pady=(0, 10))
+        detail.pack(fill="x", padx=12, pady=(0, 8))
         return badge, detail
 
     def _create_kv_row(
@@ -4060,25 +5607,25 @@ class NetMaxDashboardApp(ctk.CTk):
         return val_lbl
 
     def _create_telemetry_cell(
-        self, parent: ctk.CTkFrame, col: int, label: str
+        self, parent: ctk.CTkFrame, row: int, col: int, label: str
     ) -> ctk.CTkLabel:
         box = ctk.CTkFrame(parent, fg_color="transparent")
-        box.grid(row=0, column=col, sticky="ew", padx=12, pady=8)
+        box.grid(row=row, column=col, sticky="ew", padx=10, pady=6)
         ctk.CTkLabel(
             box,
             text=label,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
             text_color=C_MUTED,
             anchor="w",
         ).pack(fill="x")
         val = ctk.CTkLabel(
             box,
             text="—",
-            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
             text_color=C_TEXT,
             anchor="w",
         )
-        val.pack(fill="x", pady=(2, 0))
+        val.pack(fill="x", pady=(1, 0))
         return val
 
     # ------------------------------------------------------------------
@@ -4145,8 +5692,20 @@ class NetMaxDashboardApp(ctk.CTk):
         threading.Thread(target=worker, daemon=True, name="SystemScanWorker").start()
 
     # ------------------------------------------------------------------
-    # STATUS- & LOG-AKTUALISIERUNG (NUR MAIN-THREAD)
+    # STATUS- & FARBCODIERTE LOG-AKTUALISIERUNG (NUR MAIN-THREAD)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _classify_log_line_tag(line: str) -> str:
+        if "[ERROR]" in line:
+            return "log_error"
+        if "[WARN]" in line:
+            return "log_warn"
+        if "[OK]" in line:
+            return "log_ok"
+        if "===" in line or "[PMTUD]" in line or "[Audit]" in line:
+            return "log_header"
+        return "log_info"
 
     def _poll_log_queue(self) -> None:
         if self._is_closing:
@@ -4157,17 +5716,26 @@ class NetMaxDashboardApp(ctk.CTk):
         except Exception:
             return
         lines: List[str] = []
-        while len(lines) < 50:
+        while len(lines) < 60:
             try:
                 lines.append(self.logger.ui_queue.get_nowait())
             except queue.Empty:
                 break
         if lines:
             self.txt_log.configure(state="normal")
-            self.txt_log.insert("end", "\n".join(lines) + "\n")
+            tb = getattr(self.txt_log, "_textbox", None)
+            for line in lines:
+                tag = self._classify_log_line_tag(line)
+                if tb is not None:
+                    try:
+                        tb.insert("end", line + "\n", tag)
+                    except Exception:
+                        self.txt_log.insert("end", line + "\n")
+                else:
+                    self.txt_log.insert("end", line + "\n")
             self.txt_log.see("end")
             self.txt_log.configure(state="disabled")
-        self.after(200, self._poll_log_queue)
+        self.after(180, self._poll_log_queue)
 
     def _set_ampel(
         self,
@@ -4182,7 +5750,7 @@ class NetMaxDashboardApp(ctk.CTk):
             badge.configure(text="FEHLER", text_color=C_DANGER)
         else:
             badge.configure(text="BEREIT", text_color=C_WARN)
-        short = detail if len(detail) <= 34 else detail[:31] + "..."
+        short = detail if len(detail) <= 38 else detail[:35] + "..."
         detail_lbl.configure(text=short)
 
     def _apply_state_to_ui(self) -> None:
@@ -4195,6 +5763,8 @@ class NetMaxDashboardApp(ctk.CTk):
             return
 
         st = self.engine.state
+        target_mtu = self.engine.get_target_mtu()
+
         self._set_ampel(self.ampel_power, st.power_status, st.power_label)
         self._set_ampel(self.ampel_nic, st.nic_status, f"{st.nic_name} ({st.nic_speed})")
         self._set_ampel(self.ampel_wg, st.wg_status, st.wg_label)
@@ -4205,7 +5775,24 @@ class NetMaxDashboardApp(ctk.CTk):
         )
         self.var_autostart.set(st.autostart_enabled)
 
+        # Top-Verbindungsleiste aktualisieren
+        if st.wg_status == "OK":
+            self.lbl_hero_dot.configure(text_color=C_SUCCESS)
+            self.lbl_hero_status.configure(text=f"WireGuard verbunden · {st.wg_label}")
+        elif st.wg_status == "ERR":
+            self.lbl_hero_dot.configure(text_color=C_DANGER)
+            self.lbl_hero_status.configure(text=f"WireGuard-Fehler · {st.wg_label}")
+        else:
+            self.lbl_hero_dot.configure(text_color=C_WARN)
+            self.lbl_hero_status.configure(text=f"WireGuard bereit · {st.wg_label}")
+
+        self.sw_mtu_auto.configure(
+            text=f"Automatischer Live-MTU-Sync aktiv (Ziel: {target_mtu} B)"
+        )
+        self.btn_apply_mtu_now.configure(text=f"Ziel-MTU ({target_mtu} B) jetzt setzen")
+
         tunnel_names = [t.name for t in st.tunnels]
+        active_mtu_str = f"Ziel {target_mtu} B"
         if tunnel_names:
             self.opt_tunnel.configure(values=tunnel_names)
             selected = str(self.config.get("selected_tunnel") or tunnel_names[0])
@@ -4214,26 +5801,50 @@ class NetMaxDashboardApp(ctk.CTk):
             self.var_tunnel.set(selected)
             cur = next((t for t in st.tunnels if t.name == selected), None)
             if cur:
-                if cur.live_mtu == 1360:
+                if cur.live_mtu == target_mtu:
                     suffix = "Live-Sync (.dpapi)" if cur.is_dpapi else "Live-Sync (optimal)"
-                    self.lbl_wg_mtu.configure(text=f"1360 {suffix}", text_color=C_SUCCESS)
+                    self.lbl_wg_mtu.configure(text=f"{target_mtu} B {suffix}", text_color=C_SUCCESS)
+                    active_mtu_str = f"{cur.live_mtu} B (Sync)"
                 elif cur.live_mtu:
-                    self.lbl_wg_mtu.configure(text=f"{cur.live_mtu} Live (Ziel: 1360)", text_color=C_WARN)
+                    self.lbl_wg_mtu.configure(
+                        text=f"{cur.live_mtu} B Live (Ziel: {target_mtu} B)",
+                        text_color=C_WARN,
+                    )
+                    active_mtu_str = f"{cur.live_mtu} B"
                 elif cur.is_dpapi:
-                    self.lbl_wg_mtu.configure(text="DPAPI-Profil (Auto-MTU bei Start)", text_color=C_WARN)
-                elif cur.mtu == 1360:
-                    self.lbl_wg_mtu.configure(text="1360 (optimal)", text_color=C_SUCCESS)
+                    self.lbl_wg_mtu.configure(
+                        text=f"DPAPI-Profil (Auto-MTU {target_mtu} B bei Start)",
+                        text_color=C_WARN,
+                    )
+                elif cur.mtu == target_mtu:
+                    self.lbl_wg_mtu.configure(text=f"{target_mtu} B (optimal)", text_color=C_SUCCESS)
+                    active_mtu_str = f"{cur.mtu} B"
                 elif cur.mtu:
-                    self.lbl_wg_mtu.configure(text=f"{cur.mtu} (Empfohlen: 1360)", text_color=C_WARN)
+                    self.lbl_wg_mtu.configure(
+                        text=f"{cur.mtu} B (Ziel: {target_mtu} B)",
+                        text_color=C_WARN,
+                    )
+                    active_mtu_str = f"{cur.mtu} B"
                 else:
-                    self.lbl_wg_mtu.configure(text="Standard (Empfohlen: 1360)", text_color=C_WARN)
+                    self.lbl_wg_mtu.configure(
+                        text=f"Standard (Ziel: {target_mtu} B)",
+                        text_color=C_WARN,
+                    )
                 dns_txt = cur.dns if cur.dns else "Auto"
                 self.lbl_wg_dns.configure(text=f"{dns_txt} | {st.handshake_age}")
+                if self._sci_custom_conf_path is None:
+                    kind = ".conf.dpapi" if cur.is_dpapi else ".conf"
+                    self.lbl_sci_source.configure(text=f"Quelle: Tunnel '{cur.name}' ({kind})")
         else:
             self.opt_tunnel.configure(values=["Kein Tunnel gefunden"])
             self.var_tunnel.set("Kein Tunnel gefunden")
             self.lbl_wg_mtu.configure(text="Kein Profil", text_color=C_MUTED)
             self.lbl_wg_dns.configure(text="—")
+
+        ping_txt = f"{st.ping_ms} ms" if st.ping_ms is not None else "—"
+        self.lbl_hero_metrics.configure(
+            text=f"MTU: {active_mtu_str}  |  Ping: {ping_txt}  |  Handshake: {st.handshake_age}"
+        )
 
         if st.ping_ms is not None:
             self.lbl_wg_ping.configure(text=f"{st.ping_ms} ms (OK)", text_color=C_SUCCESS)
@@ -4246,6 +5857,197 @@ class NetMaxDashboardApp(ctk.CTk):
         self.tel_nic.configure(text=f"{st.nic_speed} | GW {st.nic_gateway}")
         self.tel_ip.configure(text=f"{st.external_ip} ({st.wg_status})")
         self._update_tray_appearance()
+
+    # ------------------------------------------------------------------
+    # SCIENTIFIC WIREGUARD CONFIG OPTIMIZER — UI-HANDLER & RENDERING
+    # ------------------------------------------------------------------
+
+    def _on_sci_use_active_tunnel(self) -> None:
+        self._sci_custom_conf_path = None
+        sel = self.var_tunnel.get()
+        self.lbl_sci_source.configure(text=f"Quelle: Aktiver Tunnel ({sel})")
+        self.logger.info(f"[Optimizer] Quelle auf aktiven Tunnel '{sel}' gesetzt.")
+
+    def _on_sci_pick_conf(self) -> None:
+        file_path = filedialog.askopenfilename(
+            title="WireGuard .conf-Datei für wissenschaftliche Analyse wählen",
+            filetypes=[("WireGuard Konfiguration", "*.conf"), ("Alle Dateien", "*.*")],
+        )
+        if not file_path:
+            return
+        self._sci_custom_conf_path = Path(file_path)
+        self.lbl_sci_source.configure(text=f"Quelle: {self._sci_custom_conf_path.name}")
+        self.logger.info(f"[Optimizer] Konfigurationsdatei gewählt: {self._sci_custom_conf_path.name}")
+
+    def _on_sci_analyze(self) -> None:
+        if self._sci_running:
+            self.logger.warn("[Optimizer] Eine Analyse läuft bereits – bitte kurz warten.")
+            return
+        self._sci_running = True
+        custom_path = self._sci_custom_conf_path
+        force_v6 = bool(self.var_sci_ipv6_reserve.get())
+
+        self.btn_sci_analyze.configure(state="disabled", text="Messe Pfad-MTU (PMTUD) & analysiere...")
+        self.btn_sci_apply.configure(state="disabled")
+        try:
+            self.sci_progress.start()
+        except Exception:
+            pass
+
+        def worker() -> None:
+            report: Optional[ScientificAnalysisReport] = None
+            err_msg = ""
+            try:
+                report = self.engine.analyze_wireguard_config(
+                    conf_path=custom_path,
+                    force_ipv6_reserve=force_v6,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                self.logger.error(f"[Optimizer] Analyse fehlgeschlagen: {exc}")
+
+            def finish() -> None:
+                self._sci_running = False
+                try:
+                    self.sci_progress.stop()
+                    self.sci_progress.set(1.0 if report else 0.0)
+                except Exception:
+                    pass
+                self.btn_sci_analyze.configure(
+                    state="normal",
+                    text="Wissenschaftliche Analyse starten (PMTUD + Audit)",
+                )
+                if report is not None:
+                    self._sci_last_report = report
+                    self._render_scientific_report(report)
+                elif err_msg:
+                    self.lbl_sci_frag.configure(text=f"Fehler: {err_msg}", text_color=C_DANGER)
+
+            self._schedule_ui(finish)
+
+        threading.Thread(target=worker, daemon=True, name="ScientificOptimizerWorker").start()
+
+    def _render_scientific_report(self, report: ScientificAnalysisReport) -> None:
+        """Zeigt Formel, Score, Vorher/Nachher-Diffs und strikt [REDACTED] Config-Vorschau an."""
+        score_color = (
+            C_SUCCESS if report.quality_score >= 85 else (C_WARN if report.quality_score >= 60 else C_DANGER)
+        )
+        self.lbl_sci_score.configure(text=f"Score: {report.quality_score} / 100", text_color=score_color)
+        self.lbl_sci_frag.configure(text=report.fragmentation_status, text_color=score_color)
+        self.lbl_sci_formula.configure(text=report.pmtud.formula_text)
+
+        ep_txt = "—"
+        if report.endpoint_latency:
+            el = report.endpoint_latency
+            if el.received > 0:
+                ep_txt = f"{el.host}: Ø {el.avg_ms} ms | Jitter {el.jitter_ms} ms | Verlust {el.loss_pct} %"
+            else:
+                ep_txt = f"{el.host}: keine ICMP-Antwort"
+        self.lbl_sci_diag_line.configure(
+            text=f"Endpoint: {ep_txt}\nDNS / Tunnel-Modus: {report.tunnel_mode} · {report.dns_leak_warning}"
+        )
+
+        # Alte Diff-Karten sauber entfernen
+        for child in list(self.sci_diffs_frame.winfo_children()):
+            try:
+                child.destroy()
+            except Exception:
+                pass
+
+        for idx, item in enumerate(report.diffs):
+            card = ctk.CTkFrame(self.sci_diffs_frame, fg_color=C_PANEL, corner_radius=8)
+            card.grid(row=idx, column=0, sticky="ew", pady=4)
+            card.grid_columnconfigure(0, weight=1)
+
+            top = ctk.CTkFrame(card, fg_color="transparent")
+            top.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+
+            ctk.CTkLabel(
+                top,
+                text=item.parameter,
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                text_color=C_TEXT,
+            ).pack(side="left")
+
+            st_color = (
+                C_SUCCESS
+                if item.status == "OK"
+                else (C_DANGER if item.status == "WARNUNG" else ("#38BDF8" if item.status == "OPTIMIEREN" else C_WARN))
+            )
+            ctk.CTkLabel(
+                top,
+                text=item.status,
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                text_color=st_color,
+            ).pack(side="right")
+
+            ctk.CTkLabel(
+                card,
+                text=f"Vorher: {item.before}   →   Nachher: {item.after}",
+                font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                text_color="#E2E8F0",
+                wraplength=520,
+                justify="left",
+                anchor="w",
+            ).grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 2))
+
+            ctk.CTkLabel(
+                card,
+                text=item.reason,
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=C_MUTED,
+                wraplength=520,
+                justify="left",
+                anchor="w",
+            ).grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
+
+        # Redacted Vorschau (garantiert ohne PrivateKey/PresharedKey im Klartext)
+        self.txt_sci_preview.configure(state="normal")
+        self.txt_sci_preview.delete("1.0", "end")
+        self.txt_sci_preview.insert("1.0", redact_wg_conf_text(report.after_preview_redacted))
+        self.txt_sci_preview.configure(state="disabled")
+
+        self.btn_sci_apply.configure(
+            state="normal",
+            text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
+        )
+
+    def _on_sci_apply(self) -> None:
+        report = self._sci_last_report
+        if report is None:
+            self.logger.warn("[Optimizer] Bitte zuerst eine Analyse ausführen.")
+            return
+        if is_windows() and not is_admin() and (report.is_dpapi_only or bool(report.tunnel_name)):
+            if not self._require_admin_guard("Wissenschaftliche WireGuard-Optimierung anwenden"):
+                return
+
+        confirm = messagebox.askyesno(
+            "Wissenschaftliche Optimierung anwenden",
+            f"Profil: {report.source_label}\n"
+            f"Optimale Tunnel-MTU: {report.recommended_mtu} B\n"
+            f"PersistentKeepalive: {report.recommended_keepalive} s\n\n"
+            "Es wird automatisch ein Backup (<name>.conf.bak) angelegt und der aktive Tunnel "
+            "danach kontrolliert neu synchronisiert. Fortfahren?",
+        )
+        if not confirm:
+            return
+
+        self.btn_sci_apply.configure(state="disabled", text="Wende Optimierung an...")
+
+        def job() -> None:
+            ok, msg = self.engine.apply_scientific_optimization(report)
+            if ok:
+                self.logger.ok(f"[Optimizer] {msg}")
+            else:
+                self.logger.error(f"[Optimizer] {msg}")
+            self._schedule_ui(
+                lambda: self.btn_sci_apply.configure(
+                    state="normal",
+                    text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
+                )
+            )
+
+        self._run_async(job)
 
     # ------------------------------------------------------------------
     # SYSTEM-TRAY (PYSTRAY)
@@ -4437,6 +6239,7 @@ class NetMaxDashboardApp(ctk.CTk):
                 "firewall_wg_protection": bool(self.var_firewall.get()),
                 "mtu_optimize_1360": bool(self.var_mtu.get()),
                 "watchdog_enabled": bool(self.var_watchdog.get()),
+                "scientific_ipv6_reserve": bool(self.var_sci_ipv6_reserve.get()),
             }
         )
         self.logger.info("Einstellungen lokal in user_config.json gespeichert.")
@@ -4550,12 +6353,32 @@ class NetMaxDashboardApp(ctk.CTk):
         self.logger.info("Aktualisiere Live-Telemetrie & externe IP...")
         self._run_async(lambda: self.engine.refresh_external_ip())
 
+    def _on_open_backup_dir(self) -> None:
+        ok, bdir = self.engine.ensure_backup_dir()
+        if ok and is_windows():
+            try:
+                os.startfile(str(bdir))  # type: ignore[attr-defined]
+            except Exception as exc:
+                self.logger.error(f"Konnte Backup-Ordner nicht öffnen: {exc}")
+        else:
+            self.logger.info(f"Backup-Ordner: {bdir}")
+
     def _on_open_log_file(self) -> None:
         if LOG_PATH.exists() and is_windows():
             try:
                 os.startfile(str(LOG_PATH))  # type: ignore[attr-defined]
             except Exception as exc:
                 self.logger.error(f"Konnte Log-Datei nicht öffnen: {exc}")
+
+    def _on_copy_log_view(self) -> None:
+        try:
+            content = self.txt_log.get("1.0", "end").strip()
+            safe_content = sanitize_log_text(content)
+            self.clipboard_clear()
+            self.clipboard_append(safe_content)
+            self.logger.ok("Bereinigtes Live-Log in die Zwischenablage kopiert.")
+        except Exception as exc:
+            self.logger.warn(f"Kopieren in die Zwischenablage fehlgeschlagen: {exc}")
 
     def _on_clear_log_view(self) -> None:
         self.txt_log.configure(state="normal")

@@ -609,5 +609,206 @@ class TestWireGuardOfficialServiceSync(unittest.TestCase):
             mock_mtu.assert_called_once_with("home_wg", 1360)
 
 
+class TestScientificWireGuardOptimizer(unittest.TestCase):
+    """Prueft PMTUD-Binaersuche, MTU/Overhead-Mathematik, Audit, Key-Maskierung und Backup-Apply."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "sci_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_calculate_optimal_wg_mtu_ipv4_and_ipv6_reserve(self) -> None:
+        # 1500 B Ethernet: pure IPv4 = 60 B Overhead -> 1440 B; Dual-Stack/IPv6-Reserve = 80 B -> 1420 B
+        mtu_v4, oh_v4, _, formula_v4 = app.calculate_optimal_wg_mtu(1500, ipv6_outer=False, dual_stack_inside=False)
+        self.assertEqual((mtu_v4, oh_v4), (1440, 60))
+        self.assertIn("1500 B", formula_v4)
+        self.assertIn("1440 B", formula_v4)
+
+        mtu_pppoe, oh_pppoe, _, formula_pppoe = app.calculate_optimal_wg_mtu(
+            1492, ipv6_outer=False, dual_stack_inside=True
+        )
+        self.assertEqual((mtu_pppoe, oh_pppoe), (1412, 80))
+        self.assertIn("PPPoE", formula_pppoe)
+        self.assertIn("1412 B", formula_pppoe)
+
+        mtu_dslite, oh_dslite, _, formula_dslite = app.calculate_optimal_wg_mtu(
+            1452, ipv6_outer=True, dual_stack_inside=True
+        )
+        self.assertEqual((mtu_dslite, oh_dslite), (1372, 80))
+        self.assertIn("DS-Lite", formula_dslite)
+        self.assertIn("1372 B", formula_dslite)
+
+    def test_pmtud_binary_search_exact_convergence_and_fallback(self) -> None:
+        # Simuliert PPPoE (1492 B Pfad-MTU -> max ICMP Payload = 1464 B) mit blockiertem Endpoint-ICMP
+        def fake_probe(host: str, payload: int) -> bool:
+            if host == "vpn.example.com":
+                return False  # Endpoint blockiert ICMP -> Fallback auf 1.1.1.1
+            return payload <= 1464
+
+        res = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            ipv6_outer=False,
+            dual_stack_inside=True,
+            probe_fn=fake_probe,
+        )
+        self.assertTrue(res.measured_live)
+        self.assertTrue(res.used_fallback)
+        self.assertEqual(res.target_host, "1.1.1.1")
+        self.assertEqual(res.max_payload, 1464)
+        self.assertEqual(res.path_mtu, 1492)
+        self.assertEqual(res.optimal_tunnel_mtu, 1412)
+        self.assertLessEqual(res.probes_count, 15)
+
+        # Alle ICMP-Sonden blockiert -> sicherer konservativer Fallback ohne Absturz
+        res_blocked = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            probe_fn=lambda _h, _sz: False,
+        )
+        self.assertFalse(res_blocked.measured_live)
+        self.assertEqual(res_blocked.optimal_tunnel_mtu, 1360)
+
+    def test_scientific_report_redacts_private_and_preshared_keys_strictly(self) -> None:
+        synth_priv = "P" * 10 + "r" * 10 + "i" * 10 + "v" * 13 + "="
+        synth_psk = "Q" * 10 + "s" * 10 + "k" * 10 + "9" * 13 + "="
+        raw_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {synth_priv}\n"
+            "Address = 198.51.100.2/32\n"
+            "DNS = 1.1.1.1, 2001:db8::53\n"
+            "MTU = 1420\n\n"
+            "[Peer]\n"
+            "PublicKey = " + ("K" * 43 + "=") + "\n"
+            f"PresharedKey = {synth_psk}\n"
+            "Endpoint = vpn.example.com:51820\n"
+            "AllowedIPs = 0.0.0.0/0, ::/0\n"
+        )
+        pmtud = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            dual_stack_inside=True,
+            probe_fn=lambda _h, sz: sz <= 1464,
+        )
+        ep_lat = app.measure_latency_and_jitter(
+            "vpn.example.com",
+            count=4,
+            ping_fn=lambda _h: (True, 18),
+        )
+        dns_checks, dns_warn = app.evaluate_dns_and_leaks(
+            ["1.1.1.1", "2001:db8::53"],
+            "Full-Tunnel (IPv4 + IPv6)",
+            ping_fn=lambda srv: (srv == "1.1.1.1", 12 if srv == "1.1.1.1" else None),
+        )
+        report = app.build_scientific_report(
+            source_label="test_wg.conf",
+            conf_text=raw_conf,
+            conf_path=None,
+            tunnel_name="test_wg",
+            is_dpapi_only=False,
+            live_mtu=1420,
+            pmtud=pmtud,
+            endpoint_latency=ep_lat,
+            dns_checks=dns_checks,
+            dns_leak_warning=dns_warn,
+        )
+
+        # Geheime Schluessel duerfen NIEMALS in Vorschau oder Diffs auftauchen
+        self.assertNotIn(synth_priv, report.before_preview_redacted)
+        self.assertNotIn(synth_psk, report.before_preview_redacted)
+        self.assertNotIn(synth_priv, report.after_preview_redacted)
+        self.assertNotIn(synth_psk, report.after_preview_redacted)
+        self.assertIn("PrivateKey = [REDACTED]", report.after_preview_redacted)
+        self.assertIn("PresharedKey = [REDACTED]", report.after_preview_redacted)
+        for d in report.diffs:
+            self.assertNotIn(synth_priv, d.before + d.after + d.reason)
+            self.assertNotIn(synth_psk, d.before + d.after + d.reason)
+
+        # Optimierte Roh-Config muss echte Keys erhalten, aber MTU=1412, Keepalive=25 & bereinigten DNS setzen
+        self.assertIn(f"PrivateKey = {synth_priv}", report.raw_optimized_conf)
+        self.assertIn(f"PresharedKey = {synth_psk}", report.raw_optimized_conf)
+        self.assertIn("MTU = 1412", report.raw_optimized_conf)
+        self.assertIn("PersistentKeepalive = 25", report.raw_optimized_conf)
+        self.assertIn("DNS = 1.1.1.1", report.raw_optimized_conf)
+        self.assertNotIn("2001:db8::53", report.raw_optimized_conf)
+
+    def test_apply_scientific_optimization_creates_bak_and_updates_target_mtu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            conf_path = Path(tmpdir) / "home_wg.conf"
+            synth_priv = "Z" * 43 + "="
+            original_text = (
+                "[Interface]\n"
+                f"PrivateKey = {synth_priv}\n"
+                "Address = 198.51.100.2/32\n"
+                "DNS = 1.1.1.1\n\n"
+                "[Peer]\n"
+                "PublicKey = " + ("M" * 43 + "=") + "\n"
+                "Endpoint = vpn.example.com:51820\n"
+                "AllowedIPs = 0.0.0.0/0\n"
+            )
+            conf_path.write_text(original_text, encoding="utf-8")
+
+            pmtud = app.measure_path_mtu_binary_search(
+                target_host="vpn.example.com",
+                dual_stack_inside=True,
+                probe_fn=lambda _h, sz: sz <= 1464,
+            )
+            report = app.build_scientific_report(
+                source_label="home_wg.conf",
+                conf_text=original_text,
+                conf_path=conf_path,
+                tunnel_name="home_wg",
+                is_dpapi_only=False,
+                live_mtu=1420,
+                pmtud=pmtud,
+                endpoint_latency=app.LatencyStats(host="vpn.example.com", sent=4, received=4, loss_pct=0.0, avg_ms=15.0, jitter_ms=1.2),
+                dns_checks=[app.DnsCheckItem(server="1.1.1.1", is_ipv6=False, reachable=True, latency_ms=10, note="OK")],
+                dns_leak_warning="OK",
+            )
+
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(
+                        engine,
+                        "discover_tunnels",
+                        return_value=[
+                            app.TunnelInfo(
+                                name="home_wg",
+                                service_name="WireGuardTunnel$home_wg",
+                                service_exists=True,
+                                service_status="Running",
+                                conf_path=conf_path,
+                            )
+                        ],
+                    ),
+                    mock.patch.object(engine, "start_or_restart_tunnel", return_value=True) as mock_restart,
+                ):
+                    ok, msg = engine.apply_scientific_optimization(report)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(ok)
+            self.assertIn("1412", msg)
+            bak_path = conf_path.with_name("home_wg.conf.bak")
+            self.assertTrue(bak_path.exists())
+            self.assertEqual(bak_path.read_text(encoding="utf-8"), original_text)
+
+            updated_text = conf_path.read_text(encoding="utf-8")
+            self.assertIn("MTU = 1412", updated_text)
+            self.assertIn("PersistentKeepalive = 25", updated_text)
+            self.assertIn(f"PrivateKey = {synth_priv}", updated_text)
+            self.assertEqual(engine.get_target_mtu(), 1412)
+            mock_restart.assert_called_once_with("home_wg", force_restart=True)
+
+    def test_log_line_color_classification(self) -> None:
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [OK] Verbunden"), "log_ok")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [WARN] Hinweis"), "log_warn")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [ERROR] Abbruch"), "log_error")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [INFO] [PMTUD] 1492 B"), "log_header")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [INFO] Normal"), "log_info")
+
+
 if __name__ == "__main__":
     unittest.main()
