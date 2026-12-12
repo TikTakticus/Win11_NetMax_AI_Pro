@@ -1,0 +1,50 @@
+# Node / Web Companion
+node_modules/
+coverage/
+
+# Python & Virtual Environments
+.venv_build/
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+
+# PyInstaller & Build Artifacts
+build/
+dist/
+*.exe
+*.spec
+build_log.txt
+*.log
+
+# Secrets & Environment Files
+.env
+.env.local
+.env*
+!.env.example
+
+# Local Runtime Configs & Backups
+user_config.json
+*.local.json
+config.json
+backups/
+profiles/
+
+# WireGuard & Cryptographic Material (NEVER commit real configs or keys)
+*.conf
+!*.example.conf
+*.wg
+!*.example.wg
+*.conf.dpapi
+*.key
+*.pem
+*.bak
+
+# OS, IDE & Agent Files
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+.aistudio/

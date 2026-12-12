@@ -1,0 +1,6 @@
+{
+  "name": "Win11 NetMax Pro — WireGuard Unified Edition",
+  "description": "Standalone Windows 11 Max-Power, NIC-Tuning, Firewall-Schutz und FRITZ!Box-optimierte WireGuard-VPN Suite inklusive 1-Klick-EXE-Builder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
