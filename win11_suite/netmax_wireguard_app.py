@@ -4140,17 +4140,18 @@ TUTORIAL_WORKFLOW_STEPS: List[Tuple[str, str]] = [
         "Telemetrie-Richtlinie und die App-Firewall-Regel jederzeit zurück.",
     ),
     (
-        "Schritt 3 von 5: Netzwerk analysieren (Diagnose & Telemetrie)",
-        "Im unteren Bereich 'Live-Telemetrie & Echtzeit-Log' siehst du jederzeit den Ist-Zustand:\n\n"
-        "• Aktiver Energieplan: Zeigt, ob 'Ausbalanciert', 'Höchstleistung' oder 'Ultimative Leistung' aktiv ist.\n"
-        "• NIC Link-Speed / Gateway: Prüft, ob deine LAN-Karte mit voller Geschwindigkeit läuft "
-        "und welches Standard-Gateway antwortet.\n"
+        "Schritt 3 von 5: Live-Konsole & Telemetrie (Zero-Phone-Home)",
+        "Rechts neben den 3 Haupt-Tabs siehst du dauerhaft die farbcodierte Live-Diagnose-Konsole:\n\n"
+        "• Zero-Phone-Home: Beim App-Start und im Leerlauf sendet NetMax Pro keinerlei Daten nach außen. "
+        "Die öffentliche IP-Prüfung erfolgt ausschließlich nach deinem Klick auf 'Telemetrie' oder beim Tunnel-Start.\n"
+        "• Automatische Anonymisierung: Über 'Log kopieren' werden alle WireGuard-Keys als [REDACTED] und lokale "
+        "Benutzerpfade als C:\\Users\\[USER]\\ maskiert, bevor sie in die Zwischenablage gehen.\n"
         "• Latenz & Handshake: Ein stabiler Ping zu 1.1.1.1 und ein aktueller WireGuard-Handshake (< 3 Minuten) "
         "zeigen an, dass der Tunnel sauber arbeitet.",
     ),
     (
-        "Schritt 4 von 5: Optimierungen gezielt anwenden",
-        "Statt blind alles anzuklicken, aktiviere im rechten Panel genau die Schalter, die du wirklich brauchst:\n\n"
+        "Schritt 4 von 5: Windows-Netzwerk & System gezielt anpassen",
+        "Im Tab 'Windows-Netzwerk & System' aktivierst du genau die Module, die du wirklich brauchst:\n\n"
         "• Stufe 1 (Max Power): Hilfreich gegen USB-/PCIe-Stromspar-Aussetzer bei Desktop-PCs. Auf Laptops im Akkubetrieb optional deaktivieren.\n"
         "• Stufe 2 (NIC & RSS/TCP): Deaktiviert nur aktive Energiespar-Keys (*EEE, GreenEthernet, GigaLite) und startet die Karte "
         "ausschließlich dann einmalig neu, wenn sich ein Wert geändert hat.\n"
@@ -4158,11 +4159,12 @@ TUTORIAL_WORKFLOW_STEPS: List[Tuple[str, str]] = [
         "• Telemetrie-Reduktion: Optional und schonend — Windows Update und Microsoft Defender bleiben unberührt.",
     ),
     (
-        "Schritt 5 von 5: WireGuard einrichten, verwalten & testen",
-        "So nutzt du das WireGuard-Kontrollzentrum sauber und sicher:\n\n"
-        "• Profil importieren: Klicke auf '.conf Import' und wähle deine eigene WireGuard-Konfigurationsdatei "
-        "(z. B. aus deinem Router oder eigenen VPN-Server). Teile niemals echte .conf-Dateien oder Private Keys!\n"
-        "• MTU 1360 (DSL/Router): Vermeidet Paketfragmentierung an DSL-Anschlüssen; vor Änderungen wird automatisch eine .bak-Sicherung erstellt.\n"
+        "Schritt 5 von 5: Official WireGuard Sync, Optimizer & Handshake",
+        "So nutzt du die Tabs 'Dashboard & Steuerung' und 'Wissenschaftlicher VPN-Optimizer' sauber und sicher:\n\n"
+        "• Official Service Sync & Live-MTU-Sync: NetMax Pro synchronisiert sich direkt mit dem offiziellen WireGuard-Dienst "
+        "(grünes Taskleisten-Symbol bleibt aktiv) und zieht deine Ziel-MTU (z. B. 1360 B) auch bei .conf.dpapi-Profilen automatisch live nach.\n"
+        "• Wissenschaftlicher VPN-Optimizer: Misst per PMTUD (ping -f -l) deine exakte Pfad-MTU, berechnet den Protokoll-Overhead "
+        "(60 B IPv4 / 80 B Dual-Stack), prüft Keepalive/DNS/PSK, zeigt Keys nur als [REDACTED] und legt vor Änderungen ein .conf.bak-Backup an.\n"
         "• Dienst auf Manual & Watchdog: Der Tunnel-Dienst startet erst nach bestandenem Gateway-Ping (Stufe 4). "
         "Der optionale 30-Sekunden-Watchdog stellt die Verbindung bei kurzen Ausfällen automatisch wieder her.\n\n"
         "Was bedeutet „Handshake“ / „Kein Handshake“?\n"
@@ -4211,10 +4213,18 @@ LEXICON_ENTRIES: List[Tuple[str, str, str, str]] = [
         "Ändert Policy/Dienst-Starttyp; Windows Update & Microsoft Defender bleiben aktiv (per Rollback rückgängig machbar).",
     ),
     (
-        "WireGuard-Kontrollzentrum (Start/Stop/Neustart, MTU 1360, Watchdog)",
-        "Verwaltet lokale WireGuard-Tunnel, setzt den Dienst auf Manual (gegen Boot-Race-Conditions) und überwacht die Verbindung.",
+        "Official WireGuard Service Sync & Automatischer Live-MTU-Sync",
+        "Synchronisiert sich nahtlos mit der offiziellen WireGuard-App (grünes Taskleisten-Symbol) und zieht die "
+        "Ziel-MTU am aktiven Wintun-Interface auch bei .conf.dpapi-Profilen nach externen Neustarts live nach.",
         "Adminrechte: Ja | WireGuard: Ja",
-        "Steuert lokale WireGuard-Dienste und passt auf Wunsch MTU=1360 an (mit .bak-Backup im Backup-Ordner).",
+        "Steuert offizielle WireGuard-Dienste und setzt die Wintun-Interface-MTU; Profile bleiben unbeschädigt.",
+    ),
+    (
+        "Wissenschaftlicher WireGuard-Config-Optimizer (PMTUD & Audit)",
+        "Misst per binärer Suche (ping -f -l) die fragmentierungsfreie Pfad-MTU, berechnet den Overhead (60 B / 80 B), "
+        "prüft Keepalive, DNS, PSK & AllowedIPs und maskiert alle Schlüssel in der Vorschau strikt mit [REDACTED].",
+        "Adminrechte: Nein für Analyse | Ja für Anwenden auf .conf / Live-MTU",
+        "Analyse ist rein lesend; vor Änderungen wird automatisch eine .conf.bak-Sicherung angelegt.",
     ),
     (
         "WireGuard-Handshake (Statusanzeige 'vor X s' / 'Kein Handshake')",

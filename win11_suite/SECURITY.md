@@ -14,9 +14,10 @@
 ---
 
 ## Schutz von Schlüsseln & Logs (`sanitize_log_text`)
-- WireGuard-Schlüssel (`PrivateKey`, `PresharedKey`, `PublicKey`) werden niemals an Dritte übertragen und durch `sanitize_log_text` im Logger automatisch maskiert (sowohl Schlüssel-Wert-Direktiven als auch freistehende 44-Zeichen-Base64-Keys).
+- WireGuard-Schlüssel (`PrivateKey`, `PresharedKey`, `PublicKey`) sowie Tokens/Passwörter werden niemals an Dritte übertragen und durch `sanitize_log_text` in Logs, Crash-Reports und beim Kopieren in die Zwischenablage automatisch durch `[REDACTED]` (bzw. `[REDACTED_KEY]` bei freistehenden 44-Zeichen-Base64-Keys) ersetzt. Zusätzlich werden lokale Benutzerpfade automatisch auf `C:\Users\[USER]\` anonymisiert.
+- Beim App-Start und im Leerlauf erfolgen keinerlei automatische externe HTTPS-Abfragen (Zero-Phone-Home); die optionale öffentliche IP-Prüfung erfolgt ausschließlich auf explizite Nutzeraktion.
 - **Wichtige Warnung für Issues & Pull Requests:** Poste **niemals** echte `*.conf`- oder `*.wg`-Dateien, unbereinigte `netmax_wg.log`-Logs, `user_config.json`-Dateien, reale öffentliche IP-Adressen, DynDNS-Hostnamen oder private Zugangsdaten in öffentlichen Issues, Kommentaren oder Pull Requests!
-- Die `.gitignore` schließt `*.conf` (Ausnahme `!*.example.conf`), `*.wg` (Ausnahme `!*.example.wg`), `*.conf.dpapi`, `*.key`, `*.pem`, `user_config.json`, `backups/`, `.env` und `*.log` standardmäßig aus. Prüfe vor jedem `git push` trotzdem deinen Arbeitsbaum mit `git status`.
+- Die `.gitignore` schließt `*.conf` (Ausnahme `!*.example.conf`), `*.conf.bak`, `*.wg` (Ausnahme `!*.example.wg`), `*.dpapi`, `*.conf.dpapi`, `*.key`, `*.pem`, `user_config.json`, `backups/`, `.env`, `build_log.txt`, `crash_log.txt`, `crash_startup.log` und `*.log` standardmäßig aus. Das Skript `netmax-pre-push-finalize.ps1` prüft zusätzlich Git-Index und Staging-Bereich und bricht bei Funden mit Exit-Code `1` ab.
 
 ---
 

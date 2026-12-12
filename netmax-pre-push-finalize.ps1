@@ -18,6 +18,7 @@ $ErrorActionPreference = "Stop"
 $TargetFiles = @(
     "package.json",
     "README.md",
+    "RELEASE_NOTES_v2.2.0.md",
     "win11_suite/README.md",
     "SECURITY.md",
     "win11_suite/SECURITY.md",
