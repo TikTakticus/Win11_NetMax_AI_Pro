@@ -75,7 +75,7 @@ Starte `1_KLICK_BUILD_EXE.bat` per Doppelklick. Das Skript erstellt `.venv_build
 - **100 % lokal:** System-Scan, `psutil`-Abfragen, PowerShell/`netsh`/`powercfg`-Aufrufe, `user_config.json`, lokale Backups und Log-Datei. Es findet keinerlei Telemetrie-Übertragung an den Autor statt.
 - **Aktive externe Netzwerk-Checks (nur bei Status-/Tunnelprüfung):**
   - ICMP-Ping an das konfigurierbare Ziel (Standard: `1.1.1.1`) zur Latenz- und Tunnelprüfung.
-  - Abfrage der eigenen öffentlichen IP-Adresse via HTTPS (`https://api.ipify.org`, Fallback `https://icanhazip.com`) mit neutralem User-Agent (`Win11NetMaxPro/2.1.0 (+https://github.com/Tiktakticus)`) und festem 4-Sekunden-Timeout.
+  - Abfrage der eigenen öffentlichen IP-Adresse via HTTPS (`https://api.ipify.org`, Fallback `https://icanhazip.com`) ausschließlich auf explizite Nutzeraktion mit neutralem User-Agent (`Win11NetMaxPro/2.2.0 (+https://github.com/Tiktakticus)`) und festem 4-Sekunden-Timeout.
 - **Geheimnisschutz:** WireGuard-Schlüssel (`PrivateKey`, `PresharedKey`, `PublicKey`) werden niemals im Klartext angezeigt, übertragen oder geloggt (zusätzlicher Regex-Filter im Logger).
 
 ---

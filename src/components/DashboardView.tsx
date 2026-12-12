@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   NetMaxConfig,
+  SUITE_APP_VERSION,
   SuiteFile,
   downloadTextFile,
 } from '../data/suiteFiles';
@@ -210,7 +211,7 @@ export function DashboardView({
       id: 1,
       time: nowTime(),
       level: 'INFO',
-      message: 'WIN11 NETMAX PRO // WIREGUARD UNIFIED EDITION v2.1.0 initialisiert (Interaktive Vorschau · MIT © 2026 Tiktakticus).',
+      message: `WIN11 NETMAX PRO // WIREGUARD UNIFIED EDITION v${SUITE_APP_VERSION} initialisiert (Interaktive Vorschau · MIT © 2026 Tiktakticus).`,
     },
     {
       id: 2,

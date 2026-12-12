@@ -3,7 +3,7 @@
 
 import { useMemo, useState } from 'react';
 import { Check, Copy, Download, Search } from 'lucide-react';
-import { SuiteFile, downloadTextFile } from '../data/suiteFiles';
+import { SUITE_APP_VERSION, SuiteFile, downloadTextFile } from '../data/suiteFiles';
 
 interface SourceCodeViewProps {
   files: SuiteFile[];
@@ -55,9 +55,9 @@ export function SourceCodeView({
             Produktionsreife Quelldateien
           </h1>
           <p className="mt-1 text-xs text-slate-400">
-            Vollständig, fehlerbehandelt und ohne Platzhalter
+            Live aus win11_suite/ geladen (v{SUITE_APP_VERSION})
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
-            Direkt lauffähig auf Windows 11
+            Vollständig, fehlerbehandelt und direkt lauffähig auf Windows 11
           </p>
         </div>
 

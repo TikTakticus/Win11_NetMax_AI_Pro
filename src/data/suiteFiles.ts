@@ -12,6 +12,9 @@ import thirdPartyRaw from '../../win11_suite/THIRD_PARTY_NOTICES.md?raw';
 import gitignoreRaw from '../../win11_suite/.gitignore?raw';
 import wgExampleRaw from '../../win11_suite/wireguard.example.conf?raw';
 
+export const SUITE_APP_VERSION: string =
+  appPyRaw.match(/APP_VERSION\s*=\s*"([^"]+)"/)?.[1] ?? '2.2.0';
+
 export interface NetMaxConfig {
   power_ultimate: boolean;
   usb_pcie_max_power: boolean;
@@ -70,7 +73,7 @@ export function buildSuiteFiles(config: NetMaxConfig): SuiteFile[] {
       filename: 'netmax_wireguard_app.py',
       language: 'python',
       summary:
-        'Vollständige Windows-11-Hauptanwendung inkl. Erststart-Scan, interaktivem Tutorial, Info-/Rechtsdialog, 5-Stufen-Boot-Orchestrator, WireGuard-Manager und Safe Rollback.',
+        `Windows-11-Hauptanwendung v${SUITE_APP_VERSION}: 3-Tab-UI, große Live-Konsole rechts, Wissenschaftlicher VPN-Optimizer (PMTUD), Official-Service-Sync, 5-Stufen-Boot-Orchestrator & Safe Rollback.`,
       content: appPyRaw.trimEnd() + '\n',
     },
     {

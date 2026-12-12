@@ -30,6 +30,22 @@ export default defineConfig(() => {
           }
         },
       },
+      // Always serve the latest win11_suite/*?raw files from disk even when HMR/watch is disabled.
+      {
+        name: 'fresh-win11-suite-dev',
+        configureServer(server) {
+          server.middlewares.use((req, _res, next) => {
+            if (req.url && req.url.includes('/win11_suite/')) {
+              for (const mod of server.moduleGraph.idToModuleMap.values()) {
+                if (mod.id && mod.id.includes('/win11_suite/')) {
+                  server.moduleGraph.invalidateModule(mod);
+                }
+              }
+            }
+            next();
+          });
+        },
+      },
     ],
     resolve: {
       alias: {
