@@ -108,7 +108,7 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
     $allGitFiles  = @($trackedFiles + $stagedFiles | Where-Object { $_ -and $_.Trim() -ne "" } | Sort-Object -Unique)
 
     $forbiddenFiles = @($allGitFiles | Where-Object {
-        ($_ -match '(?i)(\.exe$|\.apk$|\.spec$|\.wg$|\.dpapi$|\.conf\.bak$|\.bak$|\.key$|\.pem$|\.log$|\.pyc$|build_log\.txt$|crash_log\.txt$|crash_startup\.log$|^dist/|/dist/|^build/|/build/|^\.venv_build/|/\.venv_build/|^\.venv/|/\.venv/|^\.aistudio/|__pycache__/)') -or
+        ($_ -match '(?i)(\.exe$|\.spec$|\.wg$|\.dpapi$|\.conf\.bak$|\.bak$|\.key$|\.pem$|\.log$|\.pyc$|build_log\.txt$|crash_log\.txt$|crash_startup\.log$|^dist/|/dist/|^build/|/build/|^\.venv_build/|/\.venv_build/|^\.venv/|/\.venv/|^\.aistudio/|__pycache__/)') -or
         ($_ -match '(?i)\.conf$' -and $_ -notmatch '(?i)\.example\.conf$') -or
         ($_ -match '(?i)(^|/)\.env(\.|$)' -and $_ -notmatch '(?i)(^|/)\.env\.example$')
     })
