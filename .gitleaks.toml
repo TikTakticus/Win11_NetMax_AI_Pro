@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+# Gitleaks configuration for Win11 NetMax Pro // WireGuard Unified Edition
+# Tip: Also enable "Secret Scanning" & "Push Protection" in GitHub Repo Settings -> Code security.
+
+title = "Win11 NetMax Pro Secret & Privacy Guard"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "wireguard-private-key"
+description = "WireGuard PrivateKey or PresharedKey assignment"
+regex = '''(?i)\b(PrivateKey|PresharedKey)\s*=\s*[A-Za-z0-9+/]{43}='''
+tags = ["key", "wireguard", "secret"]
+
+[[rules]]
+id = "windows-personal-user-path"
+description = "Absolute Windows personal user profile path (use %USERPROFILE% or C:\\Users\\[USER]\\)"
+regex = '''(?i)[A-Z]:\\Users\\(?!\[USER\]|<USER>|<Name>|<EchterName>|Public\\|Default\\)[A-Za-z0-9._-]{2,}\\'''
+tags = ["privacy", "pii", "path"]
+
+[allowlist]
+description = "Allow documented example configs, unit test fixtures and sanitizer rule definitions"
+paths = [
+    '''\.example\.conf$''',
+    '''\.example\.json$''',
+    '''^win11_suite/tests/''',
+    '''^tools/github-clean/clean_for_github\.ps1$''',
+    '''^netmax-pre-push-finalize\.ps1$''',
+    '''^\.gitleaks\.toml$'''
+]
+regexes = [
+    '''\[REDACTED\]''',
+    '''\[REDACTED_KEY\]''',
+    '''<DEIN_PRIVATE_KEY>''',
+    '''<DEIN_PRESHARED_KEY>''',
+    '''YOUR_API_KEY_HERE'''
+]

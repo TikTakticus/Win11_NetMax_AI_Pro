@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT | Copyright (c) 2026 Tiktakticus -->
+<!-- MSIX Packaging Template for Win11 NetMax Pro // WireGuard Unified Edition (v2.2.0) -->
+<!-- Replace Publisher CN with your Microsoft Partner Center / Trusted Signing Publisher ID before MSIX signing. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="Tiktakticus.Win11NetMaxPro"
+    Publisher="CN=Tiktakticus"
+    Version="2.2.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Win11 NetMax Pro - WireGuard Unified &amp; Event Horizon AI DNS</DisplayName>
+    <PublisherDisplayName>Tiktakticus (Open Source)</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>100% local, zero-telemetry Windows 11 network stability suite with Official WireGuard Service Sync, scientific PMTUD WireGuard MTU optimizer, Event Horizon local offline AI DNS-Blackhole (Zero-MITM, DoH, CNAME-cloaking defense, crash-safe DNS backup), and 1-click Safe Rollback.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="de-DE" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="Win11NetMaxPro"
+      Executable="Win11_NetMax_WireGuard_Pro.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Win11 NetMax Pro"
+        Description="Windows 11 Network Stability, Scientific WireGuard PMTUD Optimizer &amp; Event Horizon Local AI DNS-Blackhole"
+        BackgroundColor="#0B1120"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

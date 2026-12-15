@@ -14,7 +14,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Die 9 gemeldeten Dateien plus src/data/suiteFiles.ts (falls dort eingebetteter Quelltext <REPO> enthaelt)
+# Alle Projekt-, Rechts- und Release-Dateien mit <REPO>- bzw. &lt;REPO&gt;-Platzhalter
 $TargetFiles = @(
     "package.json",
     "README.md",
@@ -26,7 +26,27 @@ $TargetFiles = @(
     "win11_suite/THIRD_PARTY_NOTICES.md",
     "src/components/LegalModal.tsx",
     "src/data/suiteFiles.ts",
-    "win11_suite/netmax_wireguard_app.py"
+    "win11_suite/netmax_wireguard_app.py",
+    "win11_suite/setup.iss",
+    "build-exe/setup.iss",
+    "win11_suite/generate_release_artifacts.py",
+    "CONTRIBUTING.md",
+    "docs/MANUAL_DE.md",
+    "docs/MANUAL_EN.md",
+    "legal/IMPRINT_TEMPLATE_DE.md",
+    "legal/SECURITY.md",
+    "legal/THIRD_PARTY_NOTICES.md",
+    "release/GITHUB_REPO_META.md",
+    "release/winget/Tiktakticus.Win11NetMaxPro.installer.yaml",
+    "release/winget/Tiktakticus.Win11NetMaxPro.locale.en-US.yaml",
+    "release/winget/Tiktakticus.Win11NetMaxPro.locale.de-DE.yaml",
+    "release/scoop/win11-netmax-pro.json",
+    "release/chocolatey/win11-netmax-pro.nuspec",
+    "release/chocolatey/tools/chocolateyinstall.ps1",
+    "release/chocolatey/tools/VERIFICATION.txt",
+    "release/msstore/msstore_win32_submission.json",
+    "release/msstore/STORE_LISTING_DE_EN.md",
+    "release/portals/pad_file.xml"
 )
 
 $Utf8WithBom = New-Object System.Text.UTF8Encoding($true)
@@ -50,13 +70,15 @@ foreach ($relPath in $TargetFiles) {
         $content = $Utf8NoBom.GetString($rawBytes)
     }
 
-    $matchesCount = ([regex]::Matches($content, [regex]::Escape("<REPO>"))).Count
+    $matchesPlain = ([regex]::Matches($content, [regex]::Escape("<REPO>"))).Count
+    $matchesXml   = ([regex]::Matches($content, [regex]::Escape("&lt;REPO&gt;"))).Count
+    $matchesCount = $matchesPlain + $matchesXml
     if ($matchesCount -eq 0) {
         Write-Host "[OK] Kein <REPO> gefunden in: $relPath" -ForegroundColor DarkGray
         continue
     }
 
-    $updatedContent = $content.Replace("<REPO>", $RepoName)
+    $updatedContent = $content.Replace("<REPO>", $RepoName).Replace("&lt;REPO&gt;", $RepoName)
     $targetEncoding = if ($hasBom) { $Utf8WithBom } else { $Utf8NoBom }
 
     if ($PSCmdlet.ShouldProcess($relPath, "Ersetze $matchesCount Vorkommen von <REPO>")) {
@@ -85,7 +107,9 @@ if ($remaining) {
 Write-Host "`n=== 3. Batch-Encoding-Check (NON_ASCII=0) ===" -ForegroundColor Cyan
 $BatFiles = @(
     "win11_suite/Start_Direct_Admin.bat",
-    "win11_suite/1_KLICK_BUILD_EXE.bat"
+    "win11_suite/1_KLICK_BUILD_EXE.bat",
+    "build-exe/BUILD_EXE.bat",
+    "tools/github-clean/CLEAN_FOR_GITHUB.bat"
 )
 foreach ($batRel in $BatFiles) {
     $batFull = Join-Path -Path $RootPath -ChildPath $batRel

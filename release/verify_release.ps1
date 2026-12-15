@@ -25,16 +25,59 @@ function Assert-PathExists([string]$PathToCheck, [string]$Label) {
 
 Write-Host "=== Win11 NetMax Pro // Release Safety Verification ===" -ForegroundColor Cyan
 
-# 1. Legal & Compliance Files
+# 0. Run GitHub Privacy Sanitizer & Secret Scanner (Dry-Run with FailOnFindings)
+if (Test-Path "tools\github-clean\clean_for_github.ps1") {
+    Write-Host "`n--- Running GitHub Secret & Privacy Sanitizer ---" -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\github-clean\clean_for_github.ps1" -FailOnFindings
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] GitHub Secret-Sanitizer meldete kritische Funde!" -ForegroundColor Red
+        $failures++
+    } else {
+        Write-Host "[OK]   GitHub Secret-Sanitizer ohne Funde bestanden." -ForegroundColor Green
+    }
+}
+
+# 1. Documentation, GitHub-Clean, Build-EXE, Legal & Compliance Files
+Assert-PathExists "README.md" "Main README"
+Assert-PathExists "docs\MANUAL_DE.md" "Offline Manual (DE)"
+Assert-PathExists "docs\MANUAL_EN.md" "Offline Manual (EN)"
+Assert-PathExists "CHANGELOG.md" "Changelog"
+Assert-PathExists "CONTRIBUTING.md" "Contributing Guide"
 Assert-PathExists "LICENSE" "MIT License"
-Assert-PathExists "SECURITY.md" "Security Policy"
-Assert-PathExists "THIRD_PARTY_NOTICES.md" "Third-Party Notices"
+Assert-PathExists "SECURITY.md" "Root Security Policy"
+Assert-PathExists "THIRD_PARTY_NOTICES.md" "Root Third-Party Notices"
+Assert-PathExists ".gitleaks.toml" "Gitleaks Secret Config"
+Assert-PathExists "tools\github-clean\clean_for_github.ps1" "GitHub Sanitizer Script"
+Assert-PathExists "tools\github-clean\CLEAN_FOR_GITHUB.bat" "GitHub Sanitizer 1-Click Wrapper"
+Assert-PathExists "build-exe\BUILD_EXE.bat" "Universal 1-Click EXE Batch"
+Assert-PathExists "build-exe\build_exe.ps1" "Universal 1-Click EXE PowerShell"
+Assert-PathExists "build-exe\app.manifest" "PerMonitorV2 App Manifest"
+Assert-PathExists "build-exe\setup.iss" "Universal Inno Setup 6 Script"
 Assert-PathExists "legal\PRIVACY.md" "GDPR/TDDDG Privacy Policy"
 Assert-PathExists "legal\EULA_AND_DISCLAIMER_DE_EN.md" "EULA & Disclaimer (DE/EN)"
+Assert-PathExists "legal\SECURITY.md" "EU-CRA Security Policy"
+Assert-PathExists "legal\THIRD_PARTY_NOTICES.md" "Legal Third-Party Notices"
 Assert-PathExists "legal\IMPRINT_TEMPLATE_DE.md" "Imprint Template (DDG)"
 Assert-PathExists "win11_suite\version_info.txt" "PE Version Resource"
-Assert-PathExists "win11_suite\setup.iss" "Inno Setup Script"
+Assert-PathExists "win11_suite\setup.iss" "Suite Inno Setup Script"
+Assert-PathExists "release\PLATFORM_DESCRIPTIONS_DE_EN.md" "Central Platform Descriptions"
+Assert-PathExists "release\GITHUB_REPO_META.md" "GitHub Metadata & Release Notes"
+Assert-PathExists "release\msstore\STORE_LISTING_DE_EN.md" "Microsoft Store Listing"
+Assert-PathExists "release\msstore\AppxManifest.xml" "MSIX Store Manifest Template"
 Assert-PathExists "release\portals\pad_file.xml" "PAD-XML 4.0 File"
+
+# 1b. Check for forbidden generic placeholders in README.md and pad_file.xml
+foreach ($docCheck in @("README.md", "docs\MANUAL_DE.md", "docs\MANUAL_EN.md", "release\PLATFORM_DESCRIPTIONS_DE_EN.md", "release\portals\pad_file.xml")) {
+    if (Test-Path $docCheck) {
+        $docTxt = Get-Content -LiteralPath $docCheck -Raw -ErrorAction SilentlyContinue
+        if ($docTxt -match '\[Beschreibung|\[Feature 1\]|\bTODO\b') {
+            Write-Host "[FAIL] Generischer Platzhalter/TODO gefunden in $docCheck" -ForegroundColor Red
+            $script:failures++
+        } else {
+            Write-Host "[OK]   Keine TODO-/Generik-Platzhalter in $docCheck" -ForegroundColor Green
+        }
+    }
+}
 
 # 2. Check Built EXEs (PE Metadata + Strict No-UPX Check)
 if (Test-Path $DistDir) {
