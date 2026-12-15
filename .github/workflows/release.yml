@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+name: Release Windows EXE & Supply-Chain Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install runtime & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r win11_suite/requirements.txt pyinstaller
+
+      - name: Run full unit test suite (Core + Event Horizon DNS-Blackhole)
+        run: |
+          python -m py_compile win11_suite/event_horizon_dns.py win11_suite/netmax_wireguard_app.py win11_suite/generate_release_artifacts.py
+          python -W default -m unittest discover -s win11_suite/tests -p "test_*.py" -v
+
+      - name: Build Standalone Portable EXE (No UPX, Full PE Metadata)
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole --noupx --uac-admin `
+            --name "Win11_NetMax_WireGuard_Pro" `
+            --version-file "win11_suite/version_info.txt" `
+            --paths "win11_suite" `
+            --distpath "release_dist" `
+            --workpath "build_tmp" `
+            --collect-all "customtkinter" `
+            --collect-all "darkdetect" `
+            --collect-submodules "pystray" `
+            --hidden-import "event_horizon_dns" `
+            --hidden-import "pystray._win32" `
+            --hidden-import "PIL._tkinter_finder" `
+            --hidden-import "psutil" `
+            --hidden-import "ctypes.wintypes" `
+            "win11_suite/netmax_wireguard_app.py"
+
+      - name: Build Inno Setup 6 Installer (if ISCC available)
+        shell: pwsh
+        run: |
+          Copy-Item "release_dist/Win11_NetMax_WireGuard_Pro.exe" "win11_suite/Win11_NetMax_WireGuard_Pro.exe" -Force
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($iscc) {
+            & $iscc.Source "win11_suite/setup.iss"
+            if (Test-Path "win11_suite/dist/*.exe") {
+              Copy-Item "win11_suite/dist/*.exe" "release_dist/" -Force
+            }
+          }
+
+      - name: Generate SHA256SUMS + CycloneDX 1.5 & SPDX 2.3 SBOM
+        shell: pwsh
+        run: |
+          $exes = Get-ChildItem "release_dist/*.exe" | ForEach-Object { $_.FullName }
+          python win11_suite/generate_release_artifacts.py --suite-dir win11_suite --out-dir release_dist $exes
+
+      - name: Run automated release safety verification
+        shell: pwsh
+        run: |
+          ./release/verify_release.ps1 -DistDir "release_dist"
+
+      - name: Generate GitHub Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release_dist/*.exe'
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_dist/*.exe
+            release_dist/SHA256SUMS.txt
+            release_dist/sbom.cdx.json
+            release_dist/sbom.spdx.json

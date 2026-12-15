@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: Tiktakticus.Win11NetMaxPro
+PackageVersion: 2.2.0
+InstallerType: inno
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+InstallerSwitches:
+  Silent: /VERYSILENT /NORESTART
+  SilentWithProgress: /SILENT /NORESTART
+UpgradeBehavior: install
+ElevationRequirement: elevationRequired
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Tiktakticus/<REPO>/releases/download/v2.2.0/Win11_NetMax_WireGuard_Pro_v2.2.0_Setup_x64.exe
+    InstallerSha256: REPLACE_WITH_REAL_SHA256_FROM_SHA256SUMS_TXT
+ManifestType: installer
+ManifestVersion: 1.6.0

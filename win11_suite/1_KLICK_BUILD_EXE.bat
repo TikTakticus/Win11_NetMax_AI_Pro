@@ -122,7 +122,11 @@ REM ----------------------------------------------------------------------------
 REM 6. Standalone-EXE per PyInstaller kompilieren (CustomTkinter komplett gebuendelt)
 REM ----------------------------------------------------------------------------
 echo [6/6] Kompiliere Win11_NetMax_WireGuard_Pro.exe (ca. 20-60 Sekunden)...
-"%VENV_PY%" -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --name "Win11_NetMax_WireGuard_Pro" --distpath "%DIST_DIR%" --workpath "%BUILD_DIR%" --specpath "%BASE_DIR%." --collect-all "customtkinter" --collect-all "darkdetect" --collect-submodules "pystray" --hidden-import "pystray._win32" --hidden-import "PIL._tkinter_finder" --hidden-import "psutil" --hidden-import "ctypes.wintypes" "%APP_SCRIPT%" >> "%BUILD_LOG%" 2>&1
+if exist "%BASE_DIR%version_info.txt" (
+    "%VENV_PY%" -m PyInstaller --noconfirm --clean --onefile --noconsole --noupx --uac-admin --name "Win11_NetMax_WireGuard_Pro" --version-file "%BASE_DIR%version_info.txt" --distpath "%DIST_DIR%" --workpath "%BUILD_DIR%" --specpath "%BASE_DIR%." --paths "%BASE_DIR%." --collect-all "customtkinter" --collect-all "darkdetect" --collect-submodules "pystray" --hidden-import "event_horizon_dns" --hidden-import "pystray._win32" --hidden-import "PIL._tkinter_finder" --hidden-import "psutil" --hidden-import "ctypes.wintypes" "%APP_SCRIPT%" >> "%BUILD_LOG%" 2>&1
+) else (
+    "%VENV_PY%" -m PyInstaller --noconfirm --clean --onefile --noconsole --noupx --uac-admin --name "Win11_NetMax_WireGuard_Pro" --distpath "%DIST_DIR%" --workpath "%BUILD_DIR%" --specpath "%BASE_DIR%." --paths "%BASE_DIR%." --collect-all "customtkinter" --collect-all "darkdetect" --collect-submodules "pystray" --hidden-import "event_horizon_dns" --hidden-import "pystray._win32" --hidden-import "PIL._tkinter_finder" --hidden-import "psutil" --hidden-import "ctypes.wintypes" "%APP_SCRIPT%" >> "%BUILD_LOG%" 2>&1
+)
 if errorlevel 1 goto :ERR_PYINSTALLER_BUILD
 
 if not exist "%DIST_EXE%" goto :ERR_DEFENDER
@@ -131,6 +135,11 @@ if exist "%FINAL_EXE%" del /f /q "%FINAL_EXE%" >nul 2>&1
 move /Y "%DIST_EXE%" "%FINAL_EXE%" >nul 2>&1
 if errorlevel 1 copy /Y "%DIST_EXE%" "%FINAL_EXE%" >nul 2>&1
 if not exist "%FINAL_EXE%" goto :ERR_MOVE_EXE
+
+if exist "%BASE_DIR%generate_release_artifacts.py" (
+    echo       Erzeuge SHA256SUMS.txt sowie CycloneDX- und SPDX-SBOM...
+    "%VENV_PY%" "%BASE_DIR%generate_release_artifacts.py" --suite-dir "%BASE_DIR%." --out-dir "%BASE_DIR%." "%FINAL_EXE%" "%BASE_DIR%netmax_wireguard_app.py" "%BASE_DIR%event_horizon_dns.py" >> "%BUILD_LOG%" 2>&1
+)
 
 echo.
 echo ============================================================================

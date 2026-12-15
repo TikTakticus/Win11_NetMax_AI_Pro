@@ -3,6 +3,10 @@
 
 import requirementsRaw from '../../win11_suite/requirements.txt?raw';
 import appPyRaw from '../../win11_suite/netmax_wireguard_app.py?raw';
+import eventHorizonPyRaw from '../../win11_suite/event_horizon_dns.py?raw';
+import versionInfoRaw from '../../win11_suite/version_info.txt?raw';
+import releaseArtifactsPyRaw from '../../win11_suite/generate_release_artifacts.py?raw';
+import setupIssRaw from '../../win11_suite/setup.iss?raw';
 import buildBatRaw from '../../win11_suite/1_KLICK_BUILD_EXE.bat?raw';
 import startDirectBatRaw from '../../win11_suite/Start_Direct_Admin.bat?raw';
 import readmeRaw from '../../win11_suite/README.md?raw';
@@ -51,6 +55,10 @@ export interface SuiteFile {
   id:
     | 'requirements'
     | 'app'
+    | 'event_horizon'
+    | 'version_info'
+    | 'release_artifacts'
+    | 'setup_iss'
     | 'build'
     | 'direct'
     | 'readme'
@@ -73,16 +81,48 @@ export function buildSuiteFiles(config: NetMaxConfig): SuiteFile[] {
       filename: 'netmax_wireguard_app.py',
       language: 'python',
       summary:
-        `Windows-11-Hauptanwendung v${SUITE_APP_VERSION}: 3-Tab-UI, große Live-Konsole rechts, Wissenschaftlicher VPN-Optimizer (PMTUD), Official-Service-Sync, 5-Stufen-Boot-Orchestrator & Safe Rollback.`,
+        `Windows-11-Hauptanwendung v${SUITE_APP_VERSION}: 4-Tab-UI (inkl. Event Horizon AI DNS-Blackhole), große Live-Konsole rechts, Wissenschaftlicher VPN-Optimizer (PMTUD), Official-Service-Sync, 5-Stufen-Boot-Orchestrator & Safe Rollback.`,
       content: appPyRaw.trimEnd() + '\n',
+    },
+    {
+      id: 'event_horizon',
+      filename: 'event_horizon_dns.py',
+      language: 'python',
+      summary:
+        'Event Horizon AI DNS-Blackhole Modul (100 % lokal, stdlib-only, Zero-MITM): High-Speed Domain-Trie, CNAME-Cloaking-Erkennung, Offline-KI (DGA/Entropie/Beaconing/Typo-Squatting), DoH-Upstream & Crash-Safe Windows DNS-Backup.',
+      content: eventHorizonPyRaw.trimEnd() + '\n',
     },
     {
       id: 'build',
       filename: '1_KLICK_BUILD_EXE.bat',
       language: 'batch',
       summary:
-        'Erstellt .venv_build, installiert Laufzeitpakete & PyInstaller explizit mit Vorab-Check und kompiliert Win11_NetMax_WireGuard_Pro.exe.',
+        'Erstellt .venv_build, installiert Laufzeitpakete & PyInstaller explizit mit Vorab-Check und kompiliert Win11_NetMax_WireGuard_Pro.exe (--noupx + PE-Metadaten + SBOM/SHA256).',
       content: buildBatRaw.trimEnd() + '\n',
+    },
+    {
+      id: 'version_info',
+      filename: 'version_info.txt',
+      language: 'text',
+      summary:
+        'Windows PE-Versionsmetadaten fuer PyInstaller (--version-file) zur Vermeidung von Antiviren-Fehlalarmen.',
+      content: versionInfoRaw.trimEnd() + '\n',
+    },
+    {
+      id: 'release_artifacts',
+      filename: 'generate_release_artifacts.py',
+      language: 'python',
+      summary:
+        'Stdlib-only Generator fuer SHA256SUMS.txt, CycloneDX-1.5-SBOM und SPDX-2.3-SBOM direkt nach dem EXE-Build.',
+      content: releaseArtifactsPyRaw.trimEnd() + '\n',
+    },
+    {
+      id: 'setup_iss',
+      filename: 'setup.iss',
+      language: 'ini',
+      summary:
+        'Inno-Setup-6-Installerskript (DE/EN, Silent-Flags & automatische Windows-DNS-Wiederherstellung bei Deinstallation).',
+      content: setupIssRaw.trimEnd() + '\n',
     },
     {
       id: 'direct',

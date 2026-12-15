@@ -55,6 +55,19 @@ import psutil
 import pystray
 from PIL import Image, ImageDraw
 
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from event_horizon_dns import (  # noqa: E402
+    BlackholeMode,
+    DnsEventRecord,
+    EventHorizonDnsService,
+    MODE_LABELS as EH_MODE_LABELS,
+    UPSTREAM_LABELS as EH_UPSTREAM_LABELS,
+    UpstreamProvider,
+)
+
 # ==============================================================================
 # KONSTANTEN & FESTE FARBWERTE (HIGH-CONTRAST DARK THEME)
 # ==============================================================================
@@ -1645,6 +1658,12 @@ class NetMaxEngine:
         self._watchdog_failures = 0
         self._last_synced_active_tunnel: str = ""
         self._handshake_hint_logged: bool = False
+        self.event_horizon = EventHorizonDnsService(
+            state_dir=self.config.path.parent,
+            logger=self.logger,
+            run_ps_fn=run_powershell,
+            ps_quote_fn=ps_quote,
+        )
 
     # ------------------------------------------------------------------
     # DYNAMISCHE WIREGUARD- & BACKUP-PFADAUFLÖSUNG
@@ -3232,6 +3251,7 @@ if ($s -and $s.Status -ne 'Stopped') {{
             rc_u, _, _ = run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
             if rc_u == 0:
                 self._last_synced_active_tunnel = ""
+                self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name=tunnel_name)
                 self.logger.ok(f"Offizieller WireGuard-Tunnel '{tunnel_name}' synchron gestoppt.")
                 self.state.wg_status = "WARN"
                 self.state.wg_label = f"Gestoppt ({tunnel_name})"
@@ -3247,6 +3267,7 @@ if ($s -and $s.Status -ne 'Stopped') {{
         rc, _, err = run_powershell(ps, timeout=25)
         if rc == 0:
             self._last_synced_active_tunnel = ""
+            self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name=tunnel_name)
             self.logger.ok(f"WireGuard-Tunnel '{tunnel_name}' sauber gestoppt.")
             self.state.wg_status = "WARN"
             self.state.wg_label = f"Gestoppt ({tunnel_name})"
@@ -3620,6 +3641,14 @@ if ($s) {
             run_powershell(ps_restore_tel, timeout=15)
             self.logger.ok("Telemetrie-Richtlinie auf Windows-Standard zurückgesetzt.")
 
+            try:
+                self.event_horizon.stop(restore_dns=True)
+                if self.event_horizon.recovery.has_active_backup():
+                    _, dns_msg = self.event_horizon.recovery.restore_dns_from_backup()
+                    self.logger.ok(f"Event Horizon DNS-Rollback: {dns_msg}")
+            except Exception as eh_exc:
+                self.logger.warn(f"Event Horizon Rollback-Hinweis: {eh_exc}")
+
             self.logger.ok("Safe Rollback erfolgreich abgeschlossen. WireGuard-Profile blieben vollständig erhalten.")
             return True
         finally:
@@ -3768,18 +3797,29 @@ Register-ScheduledTask `
             else:
                 self.state.wg_status = "WARN"
                 self.state.wg_label = f"Aktiv / Kein Ping ({tunnel.name})"
+            self.event_horizon.sync_wireguard_state(
+                tunnel_active=True,
+                tunnel_name=tunnel.name,
+                tunnel_dns=tunnel.dns or "",
+            )
         elif tunnel:
             self._last_synced_active_tunnel = ""
             self.state.wg_status = "WARN"
             self.state.wg_label = f"Gestoppt ({tunnel.name})"
             self.state.ping_ms = None
             self.state.handshake_age = "—"
+            self.event_horizon.sync_wireguard_state(
+                tunnel_active=False,
+                tunnel_name=tunnel.name,
+                tunnel_dns=tunnel.dns or "",
+            )
         else:
             self._last_synced_active_tunnel = ""
             self.state.wg_status = "WARN"
             self.state.wg_label = "Kein Tunnel"
             self.state.ping_ms = None
             self.state.handshake_age = "—"
+            self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name="", tunnel_dns="")
 
         return self.state
 
@@ -3806,8 +3846,18 @@ Register-ScheduledTask `
             mtu_tag = f" · MTU {tunnel.live_mtu}" if tunnel.live_mtu else ""
             self.state.wg_status = "OK"
             self.state.wg_label = f"Sync aktiv ({tunnel.name} · {latency} ms{mtu_tag})"
+            self.event_horizon.sync_wireguard_state(
+                tunnel_active=True,
+                tunnel_name=tunnel.name,
+                tunnel_dns=tunnel.dns or "",
+            )
             return
 
+        self.event_horizon.sync_wireguard_state(
+            tunnel_active=False,
+            tunnel_name=tunnel.name,
+            tunnel_dns=tunnel.dns or "",
+        )
         self._watchdog_failures += 1
         self.logger.warn(
             f"[Watchdog] Verbindungsprüfung fehlgeschlagen ({self._watchdog_failures}/2) für '{tunnel.name}'."
@@ -4617,9 +4667,10 @@ class NetMaxDashboardApp(ctk.CTk):
     - Strikte Thread-Safety (_schedule_ui / after(0, ...) / winfo_exists()) & Dialog-Deduplizierung
     """
 
-    TAB_DASHBOARD = "Dashboard & Steuerung"
-    TAB_SCIENTIFIC = "Wissenschaftlicher VPN-Optimizer"
-    TAB_SYSTEM = "Windows-Netzwerk & System"
+    TAB_DASHBOARD = "Dashboard"
+    TAB_SCIENTIFIC = "VPN-Optimizer"
+    TAB_EVENT_HORIZON = "Event Horizon DNS"
+    TAB_SYSTEM = "System & LAN"
 
     def __init__(
         self,
@@ -4650,6 +4701,7 @@ class NetMaxDashboardApp(ctk.CTk):
         self._sci_custom_conf_path: Optional[Path] = None
         self._sci_last_report: Optional[ScientificAnalysisReport] = None
         self._sci_running = False
+        self._eh_ui_refresh_pending = False
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -4672,8 +4724,22 @@ class NetMaxDashboardApp(ctk.CTk):
         self.var_sci_ipv6_reserve = ctk.BooleanVar(
             value=bool(self.config.get("scientific_ipv6_reserve", True))
         )
+        self.var_eh_mode = ctk.StringVar(
+            value=EH_MODE_LABELS.get(self.engine.event_horizon.mode, EH_MODE_LABELS[BlackholeMode.SCIENTIFIC])
+        )
+        self.var_eh_upstream = ctk.StringVar(
+            value=EH_UPSTREAM_LABELS.get(
+                self.engine.event_horizon.upstream.provider,
+                EH_UPSTREAM_LABELS[UpstreamProvider.QUAD9_DOH],
+            )
+        )
+        self.var_eh_auto_ks = ctk.BooleanVar(
+            value=bool(self.engine.event_horizon.auto_kill_switch_on_vpn_drop)
+        )
+        self.var_eh_domain_input = ctk.StringVar(value="")
 
         self._build_ui()
+        self._bind_event_horizon_callbacks()
         self._start_tray()
         self._start_background_workers()
 
@@ -4885,10 +4951,12 @@ class NetMaxDashboardApp(ctk.CTk):
 
         tab_dash = self.main_tabs.add(self.TAB_DASHBOARD)
         tab_sci = self.main_tabs.add(self.TAB_SCIENTIFIC)
+        tab_eh = self.main_tabs.add(self.TAB_EVENT_HORIZON)
         tab_sys = self.main_tabs.add(self.TAB_SYSTEM)
 
         self._build_tab_dashboard(tab_dash)
         self._build_tab_scientific_optimizer(tab_sci)
+        self._build_tab_event_horizon(tab_eh)
         self._build_tab_system_network(tab_sys)
 
         # RECHTE SPALTE: GROSSES, FARBCODIERTES AUSGABE- / LOG-FENSTER
@@ -5970,6 +6038,7 @@ class NetMaxDashboardApp(ctk.CTk):
             self.tel_ip.configure(text=f"{st.external_ip} ({st.wg_status})")
         else:
             self.tel_ip.configure(text="Auf Klick (Telemetrie)")
+        self._update_event_horizon_ui()
         self._update_tray_appearance()
 
     # ------------------------------------------------------------------
@@ -6164,6 +6233,497 @@ class NetMaxDashboardApp(ctk.CTk):
         self._run_async(job)
 
     # ------------------------------------------------------------------
+    # TAB 3: EVENT HORIZON AI DNS-BLACKHOLE (100 % LOKAL & ZERO-MITM)
+    # ------------------------------------------------------------------
+
+    def _build_tab_event_horizon(self, tab_parent: ctk.CTkFrame) -> None:
+        scroll = ctk.CTkScrollableFrame(tab_parent, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, padx=4, pady=4)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        # 1. STATUS- & STEUERKARTE
+        ctrl_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        ctrl_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ctrl_card.grid_columnconfigure(0, weight=1)
+
+        hdr = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        ctk.CTkLabel(
+            hdr,
+            text="EVENT HORIZON AI DNS-BLACKHOLE",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color="#A855F7",
+        ).pack(side="left")
+
+        self.lbl_eh_status_badge = ctk.CTkLabel(
+            hdr,
+            text="BEREIT (AUS)",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color=C_MUTED,
+        )
+        self.lbl_eh_status_badge.pack(side="right")
+
+        ctk.CTkLabel(
+            ctrl_card,
+            text=(
+                "100 % lokaler DNS-Schutz (127.0.0.1:53 · Zero-MITM · Zero-Phone-Home): "
+                "Blockiert Werbung, Tracker, CNAME-Cloaking & DGA-Malware lokal per Offline-KI "
+                "mit Zero-Breakage-Whitelist und automatischem Windows-DNS-Crash-Backup."
+            ),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=C_MUTED,
+            wraplength=540,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+
+        # Haupt-Buttons (2x2 Grid -> nichts abgeschnitten)
+        btn_grid = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        btn_grid.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
+        btn_grid.grid_columnconfigure((0, 1), weight=1)
+
+        self.btn_eh_start = ctk.CTkButton(
+            btn_grid,
+            text="Event Horizon starten (Port 53)",
+            fg_color=C_SUCCESS,
+            hover_color=C_SUCCESS_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            height=34,
+            command=self._on_eh_start,
+        )
+        self.btn_eh_start.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 6))
+
+        self.btn_eh_stop = ctk.CTkButton(
+            btn_grid,
+            text="Stoppen & DNS wiederherstellen",
+            fg_color=C_DANGER,
+            hover_color=C_DANGER_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            height=34,
+            command=self._on_eh_stop,
+        )
+        self.btn_eh_stop.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=(0, 6))
+
+        self.btn_eh_pause = ctk.CTkButton(
+            btn_grid,
+            text="5 Min. pausieren",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=30,
+            command=self._on_eh_pause,
+        )
+        self.btn_eh_pause.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+
+        self.btn_eh_load_list = ctk.CTkButton(
+            btn_grid,
+            text="Blocklist (.txt/.hosts) laden",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=30,
+            command=self._on_eh_load_blocklist,
+        )
+        self.btn_eh_load_list.grid(row=1, column=1, sticky="ew", padx=(4, 0))
+
+        # Modus & Verschlüsselter Upstream
+        opt_frame = ctk.CTkFrame(ctrl_card, fg_color=C_PANEL, corner_radius=8)
+        opt_frame.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 10))
+        opt_frame.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            opt_frame,
+            text="Schutzmodus:",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky="w", padx=(10, 8), pady=(8, 4))
+
+        self.opt_eh_mode = ctk.CTkOptionMenu(
+            opt_frame,
+            variable=self.var_eh_mode,
+            values=[
+                EH_MODE_LABELS[BlackholeMode.SCIENTIFIC],
+                EH_MODE_LABELS[BlackholeMode.STRICT],
+                EH_MODE_LABELS[BlackholeMode.KILL_SWITCH],
+            ],
+            fg_color=C_SURFACE,
+            button_color=C_ACCENT,
+            button_hover_color=C_ACCENT_HOVER,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            command=self._on_eh_mode_changed,
+        )
+        self.opt_eh_mode.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(8, 4))
+
+        ctk.CTkLabel(
+            opt_frame,
+            text="Upstream (DoH):",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=1, column=0, sticky="w", padx=(10, 8), pady=4)
+
+        self.opt_eh_upstream = ctk.CTkOptionMenu(
+            opt_frame,
+            variable=self.var_eh_upstream,
+            values=[
+                EH_UPSTREAM_LABELS[UpstreamProvider.QUAD9_DOH],
+                EH_UPSTREAM_LABELS[UpstreamProvider.MULLVAD_DOH],
+                EH_UPSTREAM_LABELS[UpstreamProvider.CLOUDFLARE_DOH],
+                EH_UPSTREAM_LABELS[UpstreamProvider.WIREGUARD_DNS],
+            ],
+            fg_color=C_SURFACE,
+            button_color=C_ACCENT,
+            button_hover_color=C_ACCENT_HOVER,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            command=self._on_eh_upstream_changed,
+        )
+        self.opt_eh_upstream.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=4)
+
+        self.sw_eh_auto_ks = ctk.CTkSwitch(
+            opt_frame,
+            text="Auto-Kill-Switch bei WireGuard-Abbruch (* -> 0.0.0.0, LAN bleibt erreichbar)",
+            variable=self.var_eh_auto_ks,
+            command=self._on_eh_toggle_auto_ks,
+            progress_color=C_DANGER,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=C_TEXT,
+        )
+        self.sw_eh_auto_ks.grid(row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 8))
+
+        # 2. 4-CELL TELEMETRIE-STREIFEN (KPI)
+        kpi_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        kpi_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        kpi_card.grid_columnconfigure((0, 1), weight=1)
+
+        self.lbl_eh_kpi_swallowed = self._create_eh_kpi_cell(kpi_card, 0, 0, "VERSCHLUCKT (BLACKHOLE)", "0")
+        self.lbl_eh_kpi_ai = self._create_eh_kpi_cell(kpi_card, 0, 1, "KI- & CNAME-TREFFER", "0")
+        self.lbl_eh_kpi_latency = self._create_eh_kpi_cell(kpi_card, 1, 0, "Ø DNS-LATENZ", "0.0 ms")
+        self.lbl_eh_kpi_saved = self._create_eh_kpi_cell(kpi_card, 1, 1, "GESCH. ERSPARNIS / REGELN", "0 KB")
+
+        # 3. LOKALER OFFLINE KI-ANALYSATOR & ERKLÄR-ASSISTENT (1-KLICK RETTEN / BLOCKIEREN)
+        ai_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        ai_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ai_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            ai_card,
+            text="LOKALE OFFLINE-KI & 1-KLICK WHITELIST-RETTUNG",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 6))
+
+        row_in = ctk.CTkFrame(ai_card, fg_color="transparent")
+        row_in.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 6))
+        row_in.grid_columnconfigure(0, weight=1)
+
+        self.ent_eh_domain = ctk.CTkEntry(
+            row_in,
+            textvariable=self.var_eh_domain_input,
+            placeholder_text="Domain prüfen, retten oder blockieren (z. B. x9q4m8k2p7z1.xyz oder tracker.example.com)",
+            fg_color=C_PANEL,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            height=32,
+        )
+        self.ent_eh_domain.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        ctk.CTkButton(
+            row_in,
+            text="KI prüfen & erklären",
+            fg_color=C_ACCENT,
+            hover_color=C_ACCENT_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=32,
+            width=135,
+            command=self._on_eh_check_domain,
+        ).grid(row=0, column=1)
+
+        row_act = ctk.CTkFrame(ai_card, fg_color="transparent")
+        row_act.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 6))
+        row_act.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(
+            row_act,
+            text="Aus dem Schwarzen Loch retten (Whitelist)",
+            fg_color=C_SUCCESS,
+            hover_color=C_SUCCESS_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=30,
+            command=self._on_eh_rescue_domain,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        ctk.CTkButton(
+            row_act,
+            text="Domain dauerhaft blockieren",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_DANGER,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            height=30,
+            command=self._on_eh_block_domain,
+        ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        self.lbl_eh_explanation = ctk.CTkLabel(
+            ai_card,
+            text="Gib oben eine beliebige Domain ein, um Entropie, DGA-/Phishing-Score und eine verständliche deutsche Erklärung zu erhalten (funktioniert auch offline ohne aktiven Port 53).",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=C_MUTED,
+            wraplength=540,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_eh_explanation.grid(row=3, column=0, sticky="ew", padx=12, pady=(2, 10))
+
+        # 4. LIVE-DOMAIN-FEED (LETZTE DNS-EREIGNISSE)
+        feed_card = ctk.CTkFrame(
+            scroll, fg_color=C_SURFACE, border_color=C_BORDER, border_width=1, corner_radius=10
+        )
+        feed_card.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        feed_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            feed_card,
+            text="LIVE-DNS-EREIGNISSTROM (LETZTE ANFRAGEN)",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=C_TEXT,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+
+        self.txt_eh_feed = ctk.CTkTextbox(
+            feed_card,
+            height=175,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            fg_color="#070C16",
+            text_color="#CBD5E1",
+            border_color=C_BORDER,
+            border_width=1,
+            corner_radius=8,
+            wrap="none",
+        )
+        self.txt_eh_feed.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self.txt_eh_feed.insert(
+            "1.0",
+            "Noch keine DNS-Anfragen protokolliert. Starte Event Horizon oder teste eine Domain im KI-Analysator oben.\n",
+        )
+        self.txt_eh_feed.configure(state="disabled")
+
+    def _create_eh_kpi_cell(
+        self, parent: ctk.CTkFrame, row: int, col: int, title: str, initial: str
+    ) -> ctk.CTkLabel:
+        cell = ctk.CTkFrame(parent, fg_color=C_PANEL, corner_radius=8)
+        cell.grid(
+            row=row,
+            column=col,
+            sticky="ew",
+            padx=(10 if col == 0 else 4, 4 if col == 0 else 10),
+            pady=(8 if row == 0 else 4, 4 if row == 0 else 8),
+        )
+        ctk.CTkLabel(
+            cell,
+            text=title,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            text_color=C_MUTED,
+        ).pack(anchor="w", padx=10, pady=(6, 1))
+        val = ctk.CTkLabel(
+            cell,
+            text=initial,
+            font=ctk.CTkFont(family="Consolas", size=13, weight="bold"),
+            text_color=C_TEXT,
+        )
+        val.pack(anchor="w", padx=10, pady=(0, 6))
+        return val
+
+    def _bind_event_horizon_callbacks(self) -> None:
+        eh = self.engine.event_horizon
+
+        def trigger_refresh(*_args: Any) -> None:
+            if self._eh_ui_refresh_pending or self._is_closing:
+                return
+            self._eh_ui_refresh_pending = True
+
+            def _do() -> None:
+                self._eh_ui_refresh_pending = False
+                self._update_event_horizon_ui()
+
+            self._schedule_ui(_do)
+
+        eh.on_domain_swallowed.append(trigger_refresh)
+        eh.on_domain_allowed.append(trigger_refresh)
+        eh.on_ai_threat.append(trigger_refresh)
+        eh.on_kill_switch_changed.append(trigger_refresh)
+
+    def _update_event_horizon_ui(self) -> None:
+        if not hasattr(self, "lbl_eh_status_badge"):
+            return
+        eh = self.engine.event_horizon
+        stats = eh.get_stats()
+
+        if stats.running:
+            if stats.mode == BlackholeMode.KILL_SWITCH.value:
+                self.lbl_eh_status_badge.configure(text="KILL-SWITCH AKTIV", text_color=C_DANGER)
+            elif stats.mode == BlackholeMode.PAUSED.value:
+                rem = max(0, int(stats.paused_until_ts - time.time()))
+                self.lbl_eh_status_badge.configure(text=f"PAUSIERT ({rem} s)", text_color=C_WARN)
+            else:
+                self.lbl_eh_status_badge.configure(
+                    text=f"AKTIV ({stats.bind_address})", text_color=C_SUCCESS
+                )
+        else:
+            self.lbl_eh_status_badge.configure(text="BEREIT (AUS)", text_color=C_MUTED)
+
+        self.lbl_eh_kpi_swallowed.configure(
+            text=f"{stats.swallowed_total} / {stats.total_queries}",
+            text_color="#A855F7" if stats.swallowed_total > 0 else C_TEXT,
+        )
+        self.lbl_eh_kpi_ai.configure(
+            text=f"{stats.ai_threats_detected} KI | {stats.cname_cloaked_blocked} CNAME",
+            text_color=C_WARN if stats.ai_threats_detected > 0 else C_TEXT,
+        )
+        self.lbl_eh_kpi_latency.configure(text=f"{stats.avg_latency_ms:.2f} ms")
+        self.lbl_eh_kpi_saved.configure(
+            text=f"{stats.estimated_saved_kb:.0f} KB | {stats.blocklist_size} Regeln"
+        )
+
+        # Live-Feed aktualisieren
+        events: List[DnsEventRecord] = list(eh.recent_events)[:40]
+        if events:
+            lines = []
+            for ev in events:
+                ai_tag = f" [AI {ev.ai_score:.2f}]" if ev.ai_score >= 0.50 else ""
+                lines.append(
+                    f"{ev.timestamp} [{ev.action:<11}] {ev.qtype:<5} {ev.domain}{ai_tag} ({ev.latency_ms:.1f} ms) — {ev.reason}"
+                )
+            self.txt_eh_feed.configure(state="normal")
+            self.txt_eh_feed.delete("1.0", "end")
+            self.txt_eh_feed.insert("1.0", "\n".join(lines) + "\n")
+            self.txt_eh_feed.configure(state="disabled")
+
+    def _on_eh_start(self) -> None:
+        if not self._require_admin_guard("Event Horizon AI DNS-Blackhole starten (Port 53 & lokales DNS-Backup)"):
+            return
+
+        def job() -> None:
+            adapters: List[str] = []
+            if is_windows():
+                nic = self.engine.detect_physical_nic()
+                if nic and nic.get("Name"):
+                    adapters.append(str(nic["Name"]))
+                tunnel = self.engine.get_selected_tunnel()
+                if tunnel and is_tunnel_active(tunnel):
+                    adapters.append(tunnel.name)
+            ok, msg = self.engine.event_horizon.start(bind_adapters=adapters or None)
+            if not ok:
+                self.logger.error(f"[Event Horizon] {msg}")
+            self._schedule_ui(self._update_event_horizon_ui)
+
+        self._run_async(job)
+
+    def _on_eh_stop(self) -> None:
+        def job() -> None:
+            self.engine.event_horizon.stop(restore_dns=True)
+            self._schedule_ui(self._update_event_horizon_ui)
+
+        self._run_async(job)
+
+    def _on_eh_pause(self) -> None:
+        eh = self.engine.event_horizon
+        if eh.mode == BlackholeMode.PAUSED:
+            eh.resume_from_pause()
+            self.btn_eh_pause.configure(text="5 Min. pausieren")
+        else:
+            eh.pause_for_seconds(300)
+            self.btn_eh_pause.configure(text="Pause jetzt beenden")
+        self._update_event_horizon_ui()
+
+    def _on_eh_mode_changed(self, selected_label: str) -> None:
+        for mode, label in EH_MODE_LABELS.items():
+            if label == selected_label:
+                self.engine.event_horizon.set_mode(mode)
+                break
+        self._update_event_horizon_ui()
+
+    def _on_eh_upstream_changed(self, selected_label: str) -> None:
+        tunnel = self.engine.get_selected_tunnel()
+        wg_dns = tunnel.dns if tunnel and tunnel.dns else ""
+        for prov, label in EH_UPSTREAM_LABELS.items():
+            if label == selected_label:
+                self.engine.event_horizon.set_upstream(prov, wireguard_dns_ip=wg_dns)
+                break
+        self._update_event_horizon_ui()
+
+    def _on_eh_toggle_auto_ks(self) -> None:
+        self.engine.event_horizon.set_auto_kill_switch(bool(self.var_eh_auto_ks.get()))
+        self._update_event_horizon_ui()
+
+    def _on_eh_load_blocklist(self) -> None:
+        file_path = filedialog.askopenfilename(
+            title="Lokale Blocklist (.txt oder .hosts) in Event Horizon laden",
+            filetypes=[("Blocklist / Hosts", "*.txt *.hosts *.list"), ("Alle Dateien", "*.*")],
+        )
+        if not file_path:
+            return
+        ok, count, msg = self.engine.event_horizon.load_hosts_or_domain_file(Path(file_path))
+        if ok:
+            self.lbl_eh_explanation.configure(text=f"Blocklist geladen: {msg}", text_color=C_SUCCESS)
+        else:
+            self.lbl_eh_explanation.configure(text=msg, text_color=C_DANGER)
+        self._update_event_horizon_ui()
+
+    def _on_eh_check_domain(self) -> None:
+        raw = self.var_eh_domain_input.get().strip()
+        if not raw:
+            self.lbl_eh_explanation.configure(
+                text="Bitte gib eine Domain ein (z. B. doubleclick.net oder x9q4m8k2p7z1.xyz).",
+                text_color=C_WARN,
+            )
+            return
+        exp = self.engine.event_horizon.explain_domain(raw)
+        verdict_color = (
+            C_DANGER
+            if exp.verdict in ("BLOCKED", "KI-BLOCK", "CNAME-BLOCK", "KILL-SWITCH")
+            else (C_WARN if exp.verdict == "AUDIT" else C_SUCCESS)
+        )
+        summary = (
+            f"Urteil: [{exp.verdict}] {exp.domain} (KI-Score {exp.ai_score:.2f} · Entropie {exp.entropy:.2f} Bit)\n"
+            f"Was ist das? {exp.what_is_it}\n"
+            f"Warum? {exp.why_decision}\n"
+            f"Auswirkung: {exp.whitelist_impact}"
+        )
+        self.lbl_eh_explanation.configure(text=summary, text_color=verdict_color)
+        self.logger.info(f"[Event Horizon KI-Check] {exp.domain} -> {exp.verdict} (Score {exp.ai_score:.2f})")
+
+    def _on_eh_rescue_domain(self) -> None:
+        raw = self.var_eh_domain_input.get().strip()
+        if not raw:
+            self.lbl_eh_explanation.configure(text="Bitte zuerst eine Domain eingeben.", text_color=C_WARN)
+            return
+        ok, msg = self.engine.event_horizon.rescue_domain(raw)
+        self.lbl_eh_explanation.configure(text=msg, text_color=C_SUCCESS if ok else C_DANGER)
+        self._update_event_horizon_ui()
+
+    def _on_eh_block_domain(self) -> None:
+        raw = self.var_eh_domain_input.get().strip()
+        if not raw:
+            self.lbl_eh_explanation.configure(text="Bitte zuerst eine Domain eingeben.", text_color=C_WARN)
+            return
+        ok, msg = self.engine.event_horizon.block_domain(raw)
+        self.lbl_eh_explanation.configure(text=msg, text_color=C_WARN if ok else C_DANGER)
+        self._update_event_horizon_ui()
+
+    # ------------------------------------------------------------------
     # SYSTEM-TRAY (PYSTRAY)
     # ------------------------------------------------------------------
 
@@ -6229,6 +6789,10 @@ class NetMaxDashboardApp(ctk.CTk):
     def _shutdown_completely(self) -> None:
         self._is_closing = True
         self._stop_event.set()
+        try:
+            self.engine.event_horizon.stop(restore_dns=True)
+        except Exception:
+            pass
         for dlg_attr in ("_scan_dialog", "_tutorial_dialog", "_legal_dialog"):
             dlg = getattr(self, dlg_attr, None)
             if dlg is not None:
@@ -6265,6 +6829,8 @@ class NetMaxDashboardApp(ctk.CTk):
         show_tut = bool(self.config.get("show_tutorial_on_start", True))
 
         def worker() -> None:
+            # Crash-Recovery (rein lokale JSON-Prüfung, 0 externe Netzwerkanfragen)
+            self.engine.event_horizon.recover_from_previous_crash_if_needed()
             scan_res = self.engine.run_readonly_system_scan()
             if self._is_closing or self._stop_event.is_set():
                 return

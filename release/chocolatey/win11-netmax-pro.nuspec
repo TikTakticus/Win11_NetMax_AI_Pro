@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT | Copyright (c) 2026 Tiktakticus -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>win11-netmax-pro</id>
+    <version>2.2.0</version>
+    <title>Win11 NetMax Pro - WireGuard Unified Edition</title>
+    <authors>Tiktakticus</authors>
+    <owners>Tiktakticus</owners>
+    <projectUrl>https://github.com/Tiktakticus/&lt;REPO&gt;</projectUrl>
+    <licenseUrl>https://github.com/Tiktakticus/&lt;REPO&gt;/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <projectSourceUrl>https://github.com/Tiktakticus/&lt;REPO&gt;</projectSourceUrl>
+    <docsUrl>https://github.com/Tiktakticus/&lt;REPO&gt;/blob/main/README.md</docsUrl>
+    <bugTrackerUrl>https://github.com/Tiktakticus/&lt;REPO&gt;/issues</bugTrackerUrl>
+    <tags>wireguard vpn dns blackhole privacy windows11 adblock network</tags>
+    <summary>Windows 11 WireGuard Unified Suite with Scientific PMTUD Optimizer and Event Horizon local AI DNS-Blackhole.</summary>
+    <description>Open-source, 100% local, zero-telemetry Windows 11 WireGuard optimization suite featuring Official WireGuard Service Sync, live MTU tuning, Scientific PMTUD config analyzer, Safe Rollback, and Event Horizon AI DNS-Blackhole with CNAME-cloaking detection, DoH upstreams, and crash-safe DNS recovery.</description>
+    <releaseNotes>https://github.com/Tiktakticus/&lt;REPO&gt;/blob/main/RELEASE_NOTES_v2.2.0.md</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

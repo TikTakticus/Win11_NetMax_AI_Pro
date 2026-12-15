@@ -1,0 +1,13 @@
+VERIFICATION
+Verification is intended to assist the Chocolatey moderators and community
+in verifying that this package's contents are trustworthy.
+
+1. Official Release URL:
+   https://github.com/Tiktakticus/<REPO>/releases/tag/v2.2.0
+2. Download `Win11_NetMax_WireGuard_Pro_v2.2.0_Setup_x64.exe` and `SHA256SUMS.txt`.
+3. Verify checksum via PowerShell:
+   Get-FileHash .\Win11_NetMax_WireGuard_Pro_v2.2.0_Setup_x64.exe -Algorithm SHA256
+4. Optional Supply-Chain Verification:
+   Verify GitHub Build Provenance Attestation and `sbom.cdx.json` / `sbom.spdx.json`
+   attached to the GitHub Release.
+5. License: MIT (see LICENSE in repository root).

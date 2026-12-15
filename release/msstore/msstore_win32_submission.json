@@ -1,0 +1,35 @@
+{
+  "schema": "microsoft-store-win32-external-installer-template",
+  "productName": "Win11 NetMax Pro - WireGuard Unified Edition",
+  "publisher": "Tiktakticus",
+  "version": "2.2.0",
+  "distributionType": "Win32_External_EXE_Installer",
+  "rationale": "Classic Win32 installer is recommended over sandboxed MSIX/UWP because Event Horizon DNS-Blackhole and WireGuard service synchronization require explicit local administrator elevation for Port 53 and Windows adapter DNS settings.",
+  "installer": {
+    "url": "https://github.com/Tiktakticus/<REPO>/releases/download/v2.2.0/Win11_NetMax_WireGuard_Pro_v2.2.0_Setup_x64.exe",
+    "architecture": "x64",
+    "silentSwitches": "/VERYSILENT /NORESTART",
+    "sha256": "REPLACE_WITH_REAL_SHA256_FROM_SHA256SUMS_TXT"
+  },
+  "urls": {
+    "website": "https://github.com/Tiktakticus/<REPO>",
+    "privacyPolicy": "https://github.com/Tiktakticus/<REPO>/blob/main/legal/PRIVACY.md",
+    "support": "https://github.com/Tiktakticus/<REPO>/issues",
+    "license": "https://github.com/Tiktakticus/<REPO>/blob/main/LICENSE"
+  },
+  "privacyQuestionnaire": {
+    "collectsPersonalData": false,
+    "sharesDataWithThirdParties": false,
+    "containsAdsOrTrackers": false,
+    "localOnlyOfflineAi": true,
+    "zeroMitmNoRootCa": true
+  },
+  "iarcAgeRatingAnswers": {
+    "category": "Utility / Productivity / Network Tool",
+    "violenceOrFear": false,
+    "userGeneratedContent": false,
+    "unrestrictedInternetBrowser": false,
+    "inAppPurchases": false,
+    "expectedRating": "USK 0 / PEGI 3 / ESRB Everyone"
+  }
+}
