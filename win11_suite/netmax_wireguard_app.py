@@ -291,6 +291,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "watchdog_enabled": True,
     "watchdog_interval_sec": 30,
     "selected_tunnel": "",
+    "managed_tunnels": [],
+    "ignored_tunnels": [],
     "ping_target": "1.1.1.1",
     "gateway_timeout_sec": 30,
     "backup_power_guid": "",
@@ -446,7 +448,12 @@ class AppLogger:
                 self._logger.removeHandler(existing_handler)
 
     def log(self, level: str, message: str) -> None:
-        safe_msg = sanitize_log_text(str(message))
+        raw_msg = str(message)
+        if "#< CLIXML" in raw_msg:
+            raw_msg = strip_powershell_clixml_progress(raw_msg)
+            if not raw_msg:
+                return
+        safe_msg = sanitize_log_text(raw_msg)
         lvl = level.upper()
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] [{lvl}] {safe_msg}"
@@ -738,6 +745,93 @@ class TunnelInfo:
     endpoint: str = ""
 
 
+class OperationLock:
+    """
+    Zentraler reentranter Operations-Mutex (RLock) fuer 5-Stufen-Sequenz,
+    Watchdog-Reconnect, Optimizer, Auto-Sync und Safe Rollback.
+    Verhindert Race-Conditions zwischen Threads, erlaubt aber verschachtelte
+    Aufrufe auf demselben Worker-Thread (z. B. 5-Stufen -> start_or_restart_tunnel).
+    """
+
+    def __init__(self) -> None:
+        self._rlock = threading.RLock()
+        self._meta_lock = threading.Lock()
+        self._depth = 0
+        self._owner: Optional[int] = None
+        self._active_op: str = ""
+
+    def acquire(self, blocking: bool = True, op_name: str = "") -> bool:
+        acquired = self._rlock.acquire(blocking=blocking)
+        if not acquired:
+            return False
+        with self._meta_lock:
+            self._depth += 1
+            self._owner = threading.get_ident()
+            if self._depth == 1:
+                self._active_op = op_name
+        return True
+
+    def release(self) -> None:
+        with self._meta_lock:
+            if self._depth > 0:
+                self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._active_op = ""
+        self._rlock.release()
+
+    def locked(self) -> bool:
+        with self._meta_lock:
+            return self._depth > 0
+
+    def is_locked_by_other_thread(self) -> bool:
+        tid = threading.get_ident()
+        with self._meta_lock:
+            return self._depth > 0 and self._owner != tid
+
+    @property
+    def active_operation(self) -> str:
+        with self._meta_lock:
+            return self._active_op
+
+    def __enter__(self) -> "OperationLock":
+        self.acquire(blocking=True)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+# Bekannte Fremd-VPN-Client-Praefixe (z. B. Malwarebytes Privacy 'mbvpn', Mullvad, NordLynx, etc.),
+# die NetMax im Auto-Sync oder Konflikt-Schutz niemals automatisch uebernehmen oder beenden darf.
+EXTERNAL_THIRD_PARTY_VPN_RE = re.compile(
+    r"^(mbvpn|mullvad|nordlynx|proton|surfshark|ivpn|azire|tailscale|cloudflarewarp|warp|cyberghost|pia_)",
+    re.IGNORECASE,
+)
+
+
+def is_external_third_party_vpn(
+    tunnel_name: str,
+    managed_tunnels: Optional[Sequence[str]] = None,
+    ignored_tunnels: Optional[Sequence[str]] = None,
+) -> bool:
+    """
+    Erkennt Fremd-VPN-Profile (z. B. 'mbvpn', 'mbvpn 1') sowie explizit ignorierte Profile.
+    Explizit in managed_tunnels freigegebene Profile gelten als vom Nutzer verwaltet.
+    """
+    clean = (tunnel_name or "").strip()
+    if not clean:
+        return False
+    low = clean.casefold()
+    ignored_set = {str(x).strip().casefold() for x in (ignored_tunnels or []) if str(x).strip()}
+    if low in ignored_set:
+        return True
+    managed_set = {str(x).strip().casefold() for x in (managed_tunnels or []) if str(x).strip()}
+    if low in managed_set:
+        return False
+    return bool(EXTERNAL_THIRD_PARTY_VPN_RE.match(clean))
+
+
 def is_tunnel_active(tunnel: Optional[TunnelInfo]) -> bool:
     """Prüft den echten Live-Zustand (laufender WireGuardTunnel$-Dienst oder aktiver Wintun-Adapter)."""
     if not tunnel:
@@ -748,18 +842,36 @@ def is_tunnel_active(tunnel: Optional[TunnelInfo]) -> bool:
 def select_active_or_preferred_tunnel(
     tunnels: List[TunnelInfo],
     saved_name: str = "",
+    managed_tunnels: Optional[Sequence[str]] = None,
+    ignored_tunnels: Optional[Sequence[str]] = None,
 ) -> Optional[TunnelInfo]:
     """
-    Reine, testbare Tunnel-Auswahl mit Vorrang für tatsächlich laufende Dienste:
-    1. Aktiv laufender Tunnel (bei mehreren: zuerst saved_name, dann offizielles Profil).
-    2. Gespeichertes Profil (saved_name), falls vorhanden.
-    3. Offizielles WireGuard-Profil vor lokalen Kopien, sonst erster Eintrag.
+    Reine, testbare Tunnel-Auswahl mit Schutz vor Fremd-VPN-Hijacking:
+    1. Fremd-VPN-Profile (z. B. mbvpn*) und ignored_tunnels werden im Auto-Sync NICHT automatisch uebernommen
+       (ausser der Nutzer hat das Profil explizit als saved_name oder in managed_tunnels freigegeben).
+    2. Aktiv laufender verwaltbarer Tunnel (zuerst saved_name, dann offizielles Profil).
+    3. Gespeichertes Profil (saved_name), falls vorhanden.
+    4. Offizielles WireGuard-Profil vor lokalen Kopien, sonst erster Eintrag.
     """
     if not tunnels:
         return None
 
     saved_clean = (saved_name or "").strip()
-    active = [t for t in tunnels if is_tunnel_active(t)]
+    effective_managed = list(managed_tunnels or [])
+    if saved_clean:
+        effective_managed.append(saved_clean)
+
+    eligible = [
+        t for t in tunnels
+        if not is_external_third_party_vpn(
+            t.name,
+            managed_tunnels=effective_managed,
+            ignored_tunnels=ignored_tunnels,
+        )
+    ]
+    pool = eligible if eligible else tunnels
+
+    active = [t for t in pool if is_tunnel_active(t)]
     if active:
         for t in active:
             if saved_clean and t.name == saved_clean:
@@ -768,11 +880,11 @@ def select_active_or_preferred_tunnel(
         return active[0]
 
     if saved_clean:
-        for t in tunnels:
+        for t in pool:
             if t.name == saved_clean:
                 return t
 
-    ordered = sorted(tunnels, key=lambda t: (0 if t.is_official else 1, t.name.casefold()))
+    ordered = sorted(pool, key=lambda t: (0 if t.is_official else 1, t.name.casefold()))
     return ordered[0]
 
 
@@ -938,6 +1050,10 @@ def classify_path_mtu(path_mtu: int) -> str:
     return "Standard-Pfad"
 
 
+WG_MTU_MIN_FLOOR = 1280  # RFC-8200 IPv6-Minimum: MTU darf niemals darunter fallen
+WG_MTU_CABLE_DEFAULT = 1360  # Sichere Standard-Empfehlung fuer Kabel / DS-Lite (1360-1380 B)
+
+
 def calculate_optimal_wg_mtu(
     path_mtu: int,
     ipv6_outer: bool = False,
@@ -948,8 +1064,9 @@ def calculate_optimal_wg_mtu(
     - IPv4-Außenheader (20 B) + UDP (8 B) + WireGuard/Poly1305 (32 B) = 60 B
     - IPv6-Außenheader (40 B) + UDP (8 B) + WireGuard/Poly1305 (32 B) = 80 B
       (wird auch bei Dual-Stack im Tunnel sicherheitshalber als 80-B-Reserve angesetzt)
+    - Harte Sicherheits-Untergrenze: 1280 B (RFC-Minimum fuer IPv6 / Schutz vor Abwaertsspirale)
     """
-    safe_path_mtu = max(1280, min(9000, int(path_mtu)))
+    safe_path_mtu = max(WG_MTU_MIN_FLOOR, min(9000, int(path_mtu)))
     use_80 = bool(ipv6_outer or dual_stack_inside)
     overhead = WG_OVERHEAD_IPV6 if use_80 else WG_OVERHEAD_IPV4
     if ipv6_outer:
@@ -962,11 +1079,11 @@ def calculate_optimal_wg_mtu(
         overhead_reason = "WireGuard IPv4-Overhead (20 B IPv4 + 8 B UDP + 32 B WG/AEAD)"
         short_oh = "WireGuard-IPv4-Overhead"
 
-    optimal_mtu = max(1200, min(1440, safe_path_mtu - overhead))
+    optimal_mtu = max(WG_MTU_MIN_FLOOR, min(1440, safe_path_mtu - overhead))
     link_type = classify_path_mtu(safe_path_mtu)
     formula = (
         f"Gemessene Pfad-MTU: {safe_path_mtu} B ({link_type}) − {overhead} B {short_oh} "
-        f"= Optimale Tunnel-MTU: {optimal_mtu} B (0 % Fragmentierung)"
+        f"= Optimale Tunnel-MTU: {optimal_mtu} B (0 % Fragmentierung, Floor >= {WG_MTU_MIN_FLOOR} B)"
     )
     return optimal_mtu, overhead, overhead_reason, formula
 
@@ -1100,29 +1217,30 @@ def build_optimized_wg_conf(
     return "\n".join(new_lines).rstrip() + "\n"
 
 
-def icmp_ping_df_probe(host: str, payload_size: int, timeout_ms: int = 1200) -> bool:
+def icmp_ping_df_probe(
+    host: str,
+    payload_size: int,
+    timeout_ms: int = 1200,
+    source_ip: str = "",
+) -> bool:
     """
     Sendet ein einzelnes ICMP-Echo-Paket mit gesetztem Don't-Fragment-Flag (-f -l <payload>).
-    Gibt True zurück, wenn das Paket unfragmentiert beantwortet wurde.
+    Optional kann source_ip (physische Ethernet-IPv4) uebergeben werden, um ueber das physische Interface zu messen.
     """
     if not host or not re.match(r"^[A-Za-z0-9.\-:]+$", host):
         return False
     size = max(64, min(8972, int(payload_size)))
     if is_windows():
         ping_exe = find_system_tool("ping.exe")
-        cmd = [
-            str(ping_exe) if ping_exe else "ping.exe",
-            "-n",
-            "1",
-            "-f",
-            "-l",
-            str(size),
-            "-w",
-            str(timeout_ms),
-            host,
-        ]
+        cmd = [str(ping_exe) if ping_exe else "ping.exe", "-n", "1", "-f", "-l", str(size), "-w", str(timeout_ms)]
+        if source_ip and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", source_ip):
+            cmd.extend(["-S", source_ip])
+        cmd.append(host)
     else:
-        cmd = ["ping", "-c", "1", "-M", "do", "-s", str(size), "-W", "1", host]
+        cmd = ["ping", "-c", "1", "-M", "do", "-s", str(size), "-W", "1"]
+        if source_ip and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", source_ip):
+            cmd.extend(["-I", source_ip])
+        cmd.append(host)
 
     rc, out, err = run_cmd(cmd, timeout=max(3, (timeout_ms // 1000) + 3))
     combined = f"{out}\n{err}"
@@ -1145,12 +1263,21 @@ def measure_path_mtu_binary_search(
     fallback_hosts: Tuple[str, ...] = ("1.1.1.1", "9.9.9.9"),
     low_payload: int = PMTUD_MIN_PAYLOAD,
     high_payload: int = PMTUD_MAX_PAYLOAD,
+    tunnel_active: bool = False,
+    active_tunnel_mtu: Optional[int] = None,
+    source_ip: str = "",
 ) -> PmtudResult:
     """
     Ermittelt per binärer Suche über ICMP Don't-Fragment die exakte maximale unfragmentierte
     Pfad-MTU zum WireGuard-Endpoint (oder Fallback-Ziel, falls der Endpoint ICMP blockiert).
+
+    Anti-Abwaertsspirale:
+    - Wenn ein WireGuard-Tunnel aktiv ist und die Messung durch den bereits gekapselten Tunnel
+      laeuft (gemessene Pfad-MTU <= aktive Tunnel-MTU + 16 B bzw. <= 1420 B), wird der
+      WireGuard-Overhead NICHT ein zweites Mal abgezogen.
+    - Erzwingt strikt die RFC-Untergrenze >= 1280 B (Standard-Empfehlung Kabel/DS-Lite: 1360-1380 B).
     """
-    probe = probe_fn or (lambda h, sz: icmp_ping_df_probe(h, sz, timeout_ms=1200))
+    probe = probe_fn or (lambda h, sz: icmp_ping_df_probe(h, sz, timeout_ms=1200, source_ip=source_ip))
     candidates: List[Tuple[str, bool]] = []
     clean_target = (target_host or "").strip()
     if clean_target and not is_ipv6_literal_or_cidr(clean_target):
@@ -1181,7 +1308,7 @@ def measure_path_mtu_binary_search(
         )
         formula = (
             f"ICMP-DF-Sonde blockiert (Firewall/Offline) -> Konservative Sicherheits-MTU: "
-            f"{opt_mtu} B (Basis {fallback_path_mtu} B − {oh} B Overhead)"
+            f"{opt_mtu} B (Basis {fallback_path_mtu} B − {oh} B Overhead, Kabel/DS-Lite-Standard 1360–1380 B)"
         )
         return PmtudResult(
             target_host=chosen_host,
@@ -1215,6 +1342,44 @@ def measure_path_mtu_binary_search(
                 hi = mid - 1
 
     path_mtu = best_payload + ICMP_IPV4_HEADER_BYTES
+
+    # Schutz gegen rekursive PMTUD-Abwaertsspirale bei aktivem WireGuard-Tunnel:
+    # Wenn die Messung erkennbar durch den laufenden Tunnel gelaufen ist (<= aktive Tunnel-MTU + 16 B oder <= 1420 B),
+    # darf der WireGuard-Overhead (60/80 B) NICHT erneut abgezogen werden!
+    suspected_in_tunnel = False
+    if tunnel_active:
+        ref_ceiling = (int(active_tunnel_mtu) + 16) if (active_tunnel_mtu and active_tunnel_mtu > 0) else 1420
+        if path_mtu <= max(1420, ref_ceiling):
+            suspected_in_tunnel = True
+
+    if suspected_in_tunnel:
+        _, oh, oh_reason, _ = calculate_optimal_wg_mtu(
+            1440,
+            ipv6_outer=ipv6_outer,
+            dual_stack_inside=dual_stack_inside,
+        )
+        # Keine doppelte Overhead-Reduktion: bestehende gesunde Tunnel-MTU bzw. Kabel/DS-Lite-Empfehlung halten
+        base_keep = int(active_tunnel_mtu) if (active_tunnel_mtu and WG_MTU_MIN_FLOOR <= active_tunnel_mtu <= 1420) else max(path_mtu, WG_MTU_CABLE_DEFAULT)
+        safe_mtu = max(WG_MTU_MIN_FLOOR, min(1380, base_keep))
+        formula = (
+            f"Aktiver VPN-Tunnel erkannt (gemessene Tunnel-Pfad-MTU: {path_mtu} B) – "
+            f"kein doppelter {oh}-B-Abzug! Sichere Ziel-MTU: {safe_mtu} B "
+            f"(RFC-Minimum >= {WG_MTU_MIN_FLOOR} B; fuer reine WAN-Messung Tunnel kurz pausieren)"
+        )
+        return PmtudResult(
+            target_host=chosen_host,
+            used_fallback=used_fallback,
+            max_payload=best_payload,
+            path_mtu=path_mtu,
+            link_classification="Messung durch aktiven WireGuard-Tunnel (Anti-Abwaertsspirale aktiv)",
+            overhead_bytes=oh,
+            overhead_reason=oh_reason,
+            optimal_tunnel_mtu=safe_mtu,
+            formula_text=formula,
+            measured_live=False,
+            probes_count=probes_count,
+        )
+
     opt_mtu, oh, oh_reason, formula = calculate_optimal_wg_mtu(
         path_mtu,
         ipv6_outer=ipv6_outer,
@@ -1651,13 +1816,14 @@ class NetMaxEngine:
     def __init__(self, config: ConfigManager, logger: AppLogger) -> None:
         self.config = config
         self.logger = logger
-        self.op_lock = threading.Lock()
+        self.op_lock = OperationLock()
         self.state = SystemState()
         self.last_scan: Optional[FirstRunScanResult] = None
         self._last_watchdog_restart = 0.0
         self._watchdog_failures = 0
         self._last_synced_active_tunnel: str = ""
         self._handshake_hint_logged: bool = False
+        self._warned_external_tunnels: Set[str] = set()
         self.event_horizon = EventHorizonDnsService(
             state_dir=self.config.path.parent,
             logger=self.logger,
@@ -2360,6 +2526,8 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
             "Description": chosen.description,
             "LinkSpeed": chosen.link_speed,
             "Gateway": chosen.gateway if has_valid_gateway(chosen.gateway) else "",
+            "IsUp": bool(chosen.is_up),
+            "Ipv4": bool(chosen.ipv4_enabled),
         }
 
     def run_stage2_nic_tuning(self) -> Optional[Dict[str, Any]]:
@@ -2602,22 +2770,130 @@ foreach ($r in $routes) {
                 return gw
         return None
 
+    def _get_physical_ipv4_address(self, nic: Optional[Dict[str, Any]] = None) -> str:
+        """Ermittelt die lokale IPv4-Adresse des aktiven physischen Adapters (fuer Fallback/PMTUD)."""
+        if nic and nic.get("Ipv4Address"):
+            cand = str(nic["Ipv4Address"]).strip()
+            if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", cand) and not cand.startswith("169.254."):
+                return cand
+        nic_name = str((nic or {}).get("Name", "") or "").strip()
+        if is_windows() and nic_name:
+            ps_ip = f"""
+$ip = Get-NetIPAddress -InterfaceAlias {ps_quote(nic_name)} -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.IPAddress -notmatch '^169\\.254\\.' -and $_.IPAddress -ne '127.0.0.1' }} |
+    Select-Object -First 1 -ExpandProperty IPAddress
+if ($ip) {{ Write-Output $ip }}
+"""
+            rc, out, _ = run_powershell(ps_ip, timeout=10)
+            if rc == 0 and out:
+                cand = out.splitlines()[0].strip()
+                if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", cand):
+                    return cand
+        return ""
+
+    def _has_active_full_tunnel_or_killswitch(self) -> Tuple[bool, str]:
+        """Prueft, ob ein aktiver Full-Tunnel (0.0.0.0/0) oder Event-Horizon-Kill-Switch lokale Pings filtern kann."""
+        try:
+            eh_stats = self.event_horizon.get_stats()
+            if eh_stats.running and eh_stats.mode == BlackholeMode.KILL_SWITCH.value:
+                return True, "Event Horizon Kill-Switch aktiv"
+        except Exception:
+            pass
+
+        try:
+            tunnels = self.state.tunnels or []
+            for t in tunnels:
+                if not is_tunnel_active(t):
+                    continue
+                if t.conf_path and t.conf_path.exists() and not t.is_dpapi:
+                    txt = t.conf_path.read_text(encoding="utf-8", errors="ignore")
+                    if re.search(r"AllowedIPs\s*=\s*.*0\.0\.0\.0/0", txt, re.IGNORECASE):
+                        return True, f"Aktiver Full-Tunnel '{t.name}' (AllowedIPs = 0.0.0.0/0)"
+                return True, f"Aktiver VPN-Tunnel '{t.name}'"
+        except Exception:
+            pass
+        return False, ""
+
+    def _check_gateway_arp_entry(self, gateway: str) -> bool:
+        """Prueft, ob fuer das physische Gateway ein gueltiger ARP-/Neighbor-Eintrag existiert."""
+        if not gateway or not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", gateway):
+            return False
+        if is_windows():
+            ps_arp = f"""
+$n = Get-NetNeighbor -IPAddress {ps_quote(gateway)} -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.State -in @('Reachable','Stale','Delay','Probe','Permanent') -and $_.LinkLayerAddress -and $_.LinkLayerAddress -notmatch '^00(-00){{5}}$' }} |
+    Select-Object -First 1
+if ($n) {{ Write-Output ('ARP_OK:' + $n.LinkLayerAddress) }}
+"""
+            rc, out, _ = run_powershell(ps_arp, timeout=8)
+            if rc == 0 and "ARP_OK:" in (out or ""):
+                return True
+            arp_exe = find_system_tool("arp.exe")
+            rc_a, out_a, _ = run_cmd([str(arp_exe) if arp_exe else "arp.exe", "-a", gateway], timeout=6)
+            if rc_a == 0 and out_a and re.search(r"([0-9a-f]{2}[-:]){5}[0-9a-f]{2}", out_a, re.IGNORECASE):
+                if not re.search(r"00[-:]00[-:]00[-:]00[-:]00[-:]00", out_a):
+                    return True
+        return False
+
+    @staticmethod
+    def _tcp_connect_probe(host: str, port: int, timeout_sec: float = 1.5) -> bool:
+        """Schneller TCP-Connect-Fallback (z. B. Router Port 80/443 oder 1.1.1.1:443)."""
+        if not host or not re.match(r"^[A-Za-z0-9.\-:]+$", host):
+            return False
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout_sec):
+                return True
+        except OSError:
+            return False
+
+    def _run_gateway_fallback_check(self, gateway: str, nic: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+        """
+        Intelligenter Fallback fuer Stufe 4, wenn ICMP blockiert ist (z. B. Full-Tunnel / Firewall):
+        Prueft ARP-Nachbareintrag fuer das Gateway sowie TCP-Erreichbarkeit (Router :80/:443 oder Ping-Target :443).
+        """
+        if self._check_gateway_arp_entry(gateway):
+            return True, f"ARP-Nachbareintrag fuer Gateway {gateway} gueltig"
+
+        for port in (80, 443):
+            if self._tcp_connect_probe(gateway, port, timeout_sec=1.5):
+                return True, f"TCP-Connect auf Router {gateway}:{port} erfolgreich"
+
+        ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1").strip()
+        if ping_target and self._tcp_connect_probe(ping_target, 443, timeout_sec=1.8):
+            return True, f"TCP-Connect auf {ping_target}:443 erfolgreich (Internet aktiv)"
+
+        return False, "ARP- & TCP-Fallback ohne Antwort"
+
     def run_stage4_gateway_test(self, nic: Optional[Dict[str, Any]] = None) -> Tuple[bool, Optional[str]]:
-        self.logger.info("=== STUFE 4: Echter Gateway-Stabilitätstest (ICMP) ===")
+        self.logger.info("=== STUFE 4: Intelligenter Gateway-Stabilitätstest (ICMP + ARP/TCP-Fallback) ===")
         timeout_sec = int(self.config.get("gateway_timeout_sec", 30))
         deadline = time.monotonic() + max(5, timeout_sec)
+        active_nic = nic or self.detect_physical_nic()
         gateway: Optional[str] = None
         attempt = 0
+        icmp_failures = 0
+
+        vpn_or_ks_active, vpn_or_ks_reason = self._has_active_full_tunnel_or_killswitch()
+        if vpn_or_ks_active:
+            self.logger.info(
+                f"[Stufe 4] Hinweis: {vpn_or_ks_reason} erkannt – schalte bei stummem ICMP nach max. 5 Versuchen auf ARP/TCP-Fallback um."
+            )
+
+        nic_is_up_ipv4 = bool(
+            active_nic
+            and active_nic.get("IsUp", True)
+            and (active_nic.get("Ipv4", True) or bool(self._get_physical_ipv4_address(active_nic)))
+        )
 
         while time.monotonic() < deadline:
             attempt += 1
             if not gateway:
-                gateway = self.get_physical_gateway(nic)
+                gateway = self.get_physical_gateway(active_nic)
                 if not gateway:
                     self.logger.info(
                         f"Warte auf physisches Standard-Gateway (Versuch {attempt})..."
                     )
-                    time.sleep(1.5)
+                    time.sleep(1.0)
                     continue
 
             self.state.nic_gateway = gateway
@@ -2627,13 +2903,28 @@ foreach ($r in $routes) {
                     f"Physisches Standard-Gateway {gateway} stabil erreichbar ({latency} ms nach Versuch {attempt})."
                 )
                 return True, gateway
+
+            icmp_failures += 1
+            if nic_is_up_ipv4 and icmp_failures >= 5:
+                self.logger.info(
+                    f"Gateway {gateway}: ICMP nach {icmp_failures} Versuchen stumm (NIC Up + IPv4 vorhanden) – pruefe ARP/TCP-Fallback..."
+                )
+                fb_ok, fb_reason = self._run_gateway_fallback_check(gateway, active_nic)
+                if fb_ok:
+                    self.logger.ok(
+                        f"Physisches Standard-Gateway {gateway} via Fallback verifiziert ({fb_reason})."
+                    )
+                    return True, gateway
+                self.logger.warn(f"Gateway-Fallback ({gateway}): {fb_reason}.")
+                break
+
             self.logger.info(
-                f"Gateway {gateway} antwortet noch nicht (Versuch {attempt}) – warte 1s..."
+                f"Gateway {gateway} antwortet noch nicht (Versuch {icmp_failures}/5) – warte 1s..."
             )
             time.sleep(1.0)
 
         self.logger.error(
-            f"Gateway-Stabilitätstest nach {timeout_sec}s fehlgeschlagen (Gateway: {gateway or 'nicht ermittelt'})."
+            f"Gateway-Stabilitätstest fehlgeschlagen (Gateway: {gateway or 'nicht ermittelt'})."
         )
         return False, gateway
 
@@ -2819,12 +3110,50 @@ foreach ($n in $nics) {
         tunnels, _ = self.discover_tunnels_with_status()
         return tunnels
 
+    def get_managed_tunnels(self) -> List[str]:
+        raw = self.config.get("managed_tunnels", [])
+        return [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+
+    def get_ignored_tunnels(self) -> List[str]:
+        raw = self.config.get("ignored_tunnels", [])
+        return [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+
+    def mark_tunnel_managed(self, tunnel_name: str) -> None:
+        clean = (tunnel_name or "").strip()
+        if not clean:
+            return
+        managed = self.get_managed_tunnels()
+        if all(m.casefold() != clean.casefold() for m in managed):
+            managed.append(clean)
+            self.config.set("managed_tunnels", managed)
+
+    def is_tunnel_external_unmanaged(self, tunnel_name: str) -> bool:
+        return is_external_third_party_vpn(
+            tunnel_name,
+            managed_tunnels=self.get_managed_tunnels(),
+            ignored_tunnels=self.get_ignored_tunnels(),
+        )
+
+    def _warn_external_tunnel_once(self, tunnel_name: str, context: str) -> None:
+        key = f"{context}:{tunnel_name.casefold()}"
+        if key not in self._warned_external_tunnels:
+            self._warned_external_tunnels.add(key)
+            self.logger.warn(
+                f"[{context}] Fremd-VPN-Dienst '{tunnel_name}' erkannt – wird von NetMax Pro NICHT automatisch beendet "
+                "oder umgeschrieben (zum manuellen Verwalten bitte explizit im Dropdown auswaehlen)."
+            )
+
     def get_selected_tunnel(self) -> Optional[TunnelInfo]:
         tunnels = self.discover_tunnels()
         if not tunnels:
             return None
         saved = str(self.config.get("selected_tunnel", "")).strip()
-        chosen = select_active_or_preferred_tunnel(tunnels, saved)
+        chosen = select_active_or_preferred_tunnel(
+            tunnels,
+            saved_name=saved,
+            managed_tunnels=self.get_managed_tunnels(),
+            ignored_tunnels=self.get_ignored_tunnels(),
+        )
         if chosen and chosen.name != saved:
             self.config.set("selected_tunnel", chosen.name)
             if is_tunnel_active(chosen) and saved:
@@ -2849,14 +3178,16 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         return None
 
     def get_target_mtu(self) -> int:
-        """Liefert die konfigurierte Ziel-MTU (Standard 1360 oder wissenschaftlich ermittelter Wert)."""
+        """Liefert die konfigurierte Ziel-MTU (Standard 1360, strikt >= RFC-Minimum 1280 B)."""
         try:
-            val = int(self.config.get("target_mtu", 1360))
-            if 1200 <= val <= 1440:
+            val = int(self.config.get("target_mtu", WG_MTU_CABLE_DEFAULT))
+            if val < WG_MTU_MIN_FLOOR:
+                return WG_MTU_MIN_FLOOR
+            if val <= 1440:
                 return val
         except (TypeError, ValueError):
             pass
-        return 1360
+        return WG_MTU_CABLE_DEFAULT
 
     def apply_live_interface_mtu(self, tunnel_name: str, target_mtu: Optional[int] = None) -> Tuple[bool, str]:
         """
@@ -3016,6 +3347,24 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         ipv6_outer = bool(model and model.endpoint_is_ipv6)
         dual_stack_inside = bool(force_ipv6_reserve or (model and model.has_ipv6_inside))
 
+        # Pruefen, ob aktuell ein WireGuard-Tunnel aktiv ist (Anti-Abwaertsspirale)
+        active_tunnels = [t for t in (self.state.tunnels or []) if is_tunnel_active(t)]
+        if not active_tunnels and selected_tunnel and is_tunnel_active(selected_tunnel):
+            active_tunnels = [selected_tunnel]
+        tunnel_currently_active = bool(active_tunnels)
+        active_tun_mtu = live_mtu
+        if active_tun_mtu is None and active_tunnels:
+            active_tun_mtu = active_tunnels[0].live_mtu or active_tunnels[0].mtu
+
+        phys_source_ip = ""
+        if tunnel_currently_active and is_windows():
+            phys_nic = self.detect_physical_nic()
+            phys_source_ip = self._get_physical_ipv4_address(phys_nic)
+            self.logger.info(
+                f"[PMTUD] Aktiver VPN-Tunnel erkannt (Live-MTU: {active_tun_mtu or 'Standard'}) – "
+                "Anti-Abwaertsspirale aktiv (kein doppelter 80-B-Abzug, RFC-Minimum >= 1280 B)."
+            )
+
         self.logger.info(
             f"[PMTUD] Starte binäre Don't-Fragment-Suche zu '{target_host}' "
             f"({PMTUD_MIN_PAYLOAD}–{PMTUD_MAX_PAYLOAD} B Payload)..."
@@ -3024,6 +3373,9 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             target_host=target_host,
             ipv6_outer=ipv6_outer,
             dual_stack_inside=dual_stack_inside,
+            tunnel_active=tunnel_currently_active,
+            active_tunnel_mtu=active_tun_mtu,
+            source_ip=phys_source_ip,
         )
         if pmtud.used_fallback and pmtud.target_host != target_host:
             self.logger.info(
@@ -3077,71 +3429,73 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
     def apply_scientific_optimization(self, report: ScientificAnalysisReport) -> Tuple[bool, str]:
         """
         Erstellt automatisch ein Backup (<name>.conf.bak), wendet die wissenschaftlich ermittelte
-        Konfiguration (MTU, PersistentKeepalive, ggf. DNS-Bereinigung) an, speichert die neue
+        Konfiguration (MTU >= 1280 B, PersistentKeepalive, ggf. DNS-Bereinigung) an, speichert die neue
         Ziel-MTU für den Auto-Sync und synchronisiert den Tunnel kontrolliert neu.
         """
-        if not self.op_lock.acquire(blocking=False):
+        if not self.op_lock.acquire(blocking=False, op_name="optimizer"):
             return False, "Ein anderer Vorgang läuft bereits – bitte kurz warten."
         try:
-            self.config.set("target_mtu", int(report.recommended_mtu))
-            self.config.set("mtu_optimize_1360", True)
+            with self.event_horizon.maintenance_lock("Wissenschaftlicher Optimizer"):
+                safe_rec_mtu = max(WG_MTU_MIN_FLOOR, min(1440, int(report.recommended_mtu)))
+                self.config.set("target_mtu", safe_rec_mtu)
+                self.config.set("mtu_optimize_1360", True)
 
-            backup_created_msg = ""
-            if report.conf_path and report.conf_path.exists() and not report.is_dpapi_only and report.raw_optimized_conf:
-                bak_sibling = report.conf_path.with_name(f"{report.conf_path.name}.bak")
-                shutil.copy2(report.conf_path, bak_sibling)
-                b_ok, bdir = self.ensure_backup_dir()
-                if b_ok:
-                    ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                    try:
-                        shutil.copy2(report.conf_path, bdir / f"{report.conf_path.stem}_{ts_tag}.conf.bak")
-                    except Exception:
-                        pass
-                tmp_path = report.conf_path.with_suffix(".conf.tmp")
-                tmp_path.write_text(report.raw_optimized_conf, encoding="utf-8")
-                tmp_path.replace(report.conf_path)
-                backup_created_msg = f"Backup: {bak_sibling.name}"
-                self.logger.ok(
-                    f"[Optimizer] Optimierte Konfiguration geschrieben ({report.conf_path.name}, "
-                    f"MTU={report.recommended_mtu}, Keepalive={report.recommended_keepalive}s, {backup_created_msg})."
-                )
-
-            target_tunnel = report.tunnel_name or str(self.config.get("selected_tunnel") or "").strip()
-            tunnels = self.discover_tunnels()
-            matched = next((t for t in tunnels if t.name == target_tunnel), None)
-
-            if matched and is_windows() and is_admin():
-                if report.is_dpapi_only:
-                    if is_tunnel_active(matched):
-                        ok_live, msg_live = self.apply_live_interface_mtu(matched.name, report.recommended_mtu)
-                        if ok_live:
-                            matched.live_mtu = report.recommended_mtu
-                            self.logger.ok(f"[Optimizer] {msg_live}")
-                            return True, f"Wissenschaftliche Live-MTU {report.recommended_mtu} B auf '{matched.name}' angewendet."
-                        return False, msg_live
-                    self.logger.info(
-                        f"[Optimizer] Ziel-MTU {report.recommended_mtu} B gespeichert – wird beim nächsten Tunnel-Start live angewendet."
+                backup_created_msg = ""
+                if report.conf_path and report.conf_path.exists() and not report.is_dpapi_only and report.raw_optimized_conf:
+                    bak_sibling = report.conf_path.with_name(f"{report.conf_path.name}.bak")
+                    shutil.copy2(report.conf_path, bak_sibling)
+                    b_ok, bdir = self.ensure_backup_dir()
+                    if b_ok:
+                        ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                        try:
+                            shutil.copy2(report.conf_path, bdir / f"{report.conf_path.stem}_{ts_tag}.conf.bak")
+                        except Exception:
+                            pass
+                    tmp_path = report.conf_path.with_suffix(".conf.tmp")
+                    tmp_path.write_text(report.raw_optimized_conf, encoding="utf-8")
+                    tmp_path.replace(report.conf_path)
+                    backup_created_msg = f"Backup: {bak_sibling.name}"
+                    self.logger.ok(
+                        f"[Optimizer] Optimierte Konfiguration geschrieben ({report.conf_path.name}, "
+                        f"MTU={safe_rec_mtu}, Keepalive={report.recommended_keepalive}s, {backup_created_msg})."
                     )
-                    return True, f"Ziel-MTU {report.recommended_mtu} B für '{matched.name}' gespeichert."
 
-                self.logger.info(f"[Optimizer] Synchronisiere WireGuard-Tunnel '{matched.name}' mit neuer Konfiguration...")
-                restarted = self.start_or_restart_tunnel(matched.name, force_restart=True)
-                if restarted:
+                target_tunnel = report.tunnel_name or str(self.config.get("selected_tunnel") or "").strip()
+                tunnels = self.discover_tunnels()
+                matched = next((t for t in tunnels if t.name == target_tunnel), None)
+
+                if matched and is_windows() and is_admin():
+                    if report.is_dpapi_only:
+                        if is_tunnel_active(matched):
+                            ok_live, msg_live = self.apply_live_interface_mtu(matched.name, safe_rec_mtu)
+                            if ok_live:
+                                matched.live_mtu = safe_rec_mtu
+                                self.logger.ok(f"[Optimizer] {msg_live}")
+                                return True, f"Wissenschaftliche Live-MTU {safe_rec_mtu} B auf '{matched.name}' angewendet."
+                            return False, msg_live
+                        self.logger.info(
+                            f"[Optimizer] Ziel-MTU {safe_rec_mtu} B gespeichert – wird beim nächsten Tunnel-Start live angewendet."
+                        )
+                        return True, f"Ziel-MTU {safe_rec_mtu} B für '{matched.name}' gespeichert."
+
+                    self.logger.info(f"[Optimizer] Synchronisiere WireGuard-Tunnel '{matched.name}' mit neuer Konfiguration...")
+                    restarted = self.start_or_restart_tunnel(matched.name, force_restart=True)
+                    if restarted:
+                        return (
+                            True,
+                            f"Optimierung angewendet ({backup_created_msg}, MTU {safe_rec_mtu} B) und Tunnel '{matched.name}' neu synchronisiert.",
+                        )
                     return (
                         True,
-                        f"Optimierung angewendet ({backup_created_msg}, MTU {report.recommended_mtu} B) und Tunnel '{matched.name}' neu synchronisiert.",
+                        f"Konfiguration optimiert ({backup_created_msg}, MTU {safe_rec_mtu} B). Tunnel-Ping bitte im Log prüfen.",
                     )
-                return (
-                    True,
-                    f"Konfiguration optimiert ({backup_created_msg}, MTU {report.recommended_mtu} B). Tunnel-Ping bitte im Log prüfen.",
-                )
 
-            if backup_created_msg:
-                return (
-                    True,
-                    f"Datei erfolgreich optimiert ({backup_created_msg}, MTU {report.recommended_mtu} B, Keepalive {report.recommended_keepalive}s).",
-                )
-            return True, f"Ziel-MTU {report.recommended_mtu} B im Auto-Sync gespeichert."
+                if backup_created_msg:
+                    return (
+                        True,
+                        f"Datei erfolgreich optimiert ({backup_created_msg}, MTU {safe_rec_mtu} B, Keepalive {report.recommended_keepalive}s).",
+                    )
+                return True, f"Ziel-MTU {safe_rec_mtu} B im Auto-Sync gespeichert."
         except Exception as exc:
             self.logger.error(f"[Optimizer] Fehler beim Anwenden: {exc}")
             return False, f"Anwenden fehlgeschlagen: {exc}"
@@ -3185,6 +3539,7 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 return False, f"Tunnel-Dienst-Installation fehlgeschlagen: {err or out}"
 
             self.ensure_tunnel_manual_startup(safe_stem)
+            self.mark_tunnel_managed(safe_stem)
             self.config.set("selected_tunnel", safe_stem)
             self.discover_tunnels()
             return True, f"Profil '{safe_stem}' erfolgreich importiert (Dienst auf Manual)."
@@ -3203,7 +3558,9 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
     def stop_conflicting_tunnels(self, keep_tunnel_name: str) -> List[str]:
         """
         Beendet konkurrierende laufende WireGuardTunnel$*-Dienste sauber, bevor ein anderer
-        Tunnel gestartet wird – damit der Nutzer in der originalen WireGuard-App nichts manuell deaktivieren muss.
+        Tunnel gestartet wird.
+        WICHTIG (Profil-Isolation): Fremd-VPN-Dienste (z. B. mbvpn*, ignored_tunnels) werden
+        NIEMALS automatisch getoetet oder deinstalliert – stattdessen erfolgt eine klare Warnung.
         """
         stopped: List[str] = []
         tunnels = self.discover_tunnels()
@@ -3213,6 +3570,9 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             if t.name == keep_tunnel_name:
                 continue
             if not is_tunnel_active(t):
+                continue
+            if self.is_tunnel_external_unmanaged(t.name):
+                self._warn_external_tunnel_once(t.name, "Konflikt-Schutz")
                 continue
             self.logger.info(
                 f"Konflikt-Schutz: Beende anderen laufenden WireGuard-Tunnel '{t.name}' automatisch..."
@@ -3238,127 +3598,157 @@ if ($s -and $s.Status -ne 'Stopped') {{
         return stopped
 
     def stop_tunnel(self, tunnel_name: str) -> bool:
-        svc = f"WireGuardTunnel${tunnel_name}"
-        tunnels = self.discover_tunnels()
-        target = next((t for t in tunnels if t.name == tunnel_name), None)
-        wg_exe = self.find_wireguard_exe()
+        if not self.op_lock.acquire(blocking=False, op_name=f"stop_tunnel:{tunnel_name}"):
+            self.logger.warn("Ein Vorgang läuft bereits – Stop-Anfrage übersprungen.")
+            return False
+        try:
+            with self.event_horizon.maintenance_lock(f"Tunnel-Stop ({tunnel_name})"):
+                svc = f"WireGuardTunnel${tunnel_name}"
+                tunnels = self.discover_tunnels()
+                target = next((t for t in tunnels if t.name == tunnel_name), None)
+                wg_exe = self.find_wireguard_exe()
 
-        self.logger.info(f"Stoppe WireGuard-Tunnel '{tunnel_name}' (Official Service Sync)...")
+                self.logger.info(f"Stoppe WireGuard-Tunnel '{tunnel_name}' (Official Service Sync)...")
 
-        # Bei offiziellen WireGuard-Profilen deinstalliert /uninstalltunnelservice den Dienst
-        # exakt wie der 'Deaktivieren'-Button der originalen WireGuard-App (Tray-Symbol wird grau).
-        if target and (target.is_official or target.official_conf_path or target.is_dpapi) and wg_exe and wg_exe.exists():
-            rc_u, _, _ = run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
-            if rc_u == 0:
-                self._last_synced_active_tunnel = ""
-                self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name=tunnel_name)
-                self.logger.ok(f"Offizieller WireGuard-Tunnel '{tunnel_name}' synchron gestoppt.")
-                self.state.wg_status = "WARN"
-                self.state.wg_label = f"Gestoppt ({tunnel_name})"
-                return True
+                if target and (target.is_official or target.official_conf_path or target.is_dpapi) and wg_exe and wg_exe.exists():
+                    rc_u, _, _ = run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
+                    if rc_u == 0:
+                        self._last_synced_active_tunnel = ""
+                        self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name=tunnel_name)
+                        self.logger.ok(f"Offizieller WireGuard-Tunnel '{tunnel_name}' synchron gestoppt.")
+                        self.state.wg_status = "WARN"
+                        self.state.wg_label = f"Gestoppt ({tunnel_name})"
+                        return True
 
-        ps = f"""
+                ps = f"""
 $s = Get-Service -Name {ps_quote(svc)} -ErrorAction SilentlyContinue
-if ($s -and $s.Status -ne 'Stopped') {{
+if (-not $s) {{
+    Write-Output 'SERVICE_NOT_FOUND'
+    exit 0
+}}
+if ($s.Status -ne 'Stopped') {{
     Stop-Service -Name {ps_quote(svc)} -Force -ErrorAction Stop
     $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
 }}
 """
-        rc, _, err = run_powershell(ps, timeout=25)
-        if rc == 0:
-            self._last_synced_active_tunnel = ""
-            self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name=tunnel_name)
-            self.logger.ok(f"WireGuard-Tunnel '{tunnel_name}' sauber gestoppt.")
-            self.state.wg_status = "WARN"
-            self.state.wg_label = f"Gestoppt ({tunnel_name})"
-            return True
-        self.logger.error(f"Stoppen von '{tunnel_name}' fehlgeschlagen: {err}")
-        return False
+                rc, out, err = run_powershell(ps, timeout=25)
+                if rc == 0:
+                    self._last_synced_active_tunnel = ""
+                    self.event_horizon.sync_wireguard_state(tunnel_active=False, tunnel_name=tunnel_name)
+                    if "SERVICE_NOT_FOUND" in (out or ""):
+                        self.logger.info(f"WireGuard-Dienst '{svc}' existiert nicht mehr (bereits inaktiv).")
+                    else:
+                        self.logger.ok(f"WireGuard-Tunnel '{tunnel_name}' sauber gestoppt.")
+                    self.state.wg_status = "WARN"
+                    self.state.wg_label = f"Gestoppt ({tunnel_name})"
+                    return True
+                self.logger.error(f"Stoppen von '{tunnel_name}' fehlgeschlagen: {err}")
+                return False
+        finally:
+            self.op_lock.release()
 
     def start_or_restart_tunnel(self, tunnel_name: str, force_restart: bool = False) -> bool:
         """
         Startet, übernimmt oder startet einen WireGuard-Tunnel konfliktfrei neu:
-        - Beendet automatisch konkurrierende laufende WireGuard-Dienste.
-        - Übernimmt einen bereits laufenden Ziel-Tunnel nahtlos (wenn force_restart=False).
-        - Nutzt bei offiziellen Profilen stets den originalen Pfad unter
-          Program Files\\WireGuard\\Data\\Configurations\\ per wireguard.exe /installtunnelservice,
-          damit das grüne Tray-Symbol der originalen WireGuard-App synchron bleibt.
-        - Wendet MTU = 1360 anschließend live auf das aktive Wintun-Interface an.
+        - Zentral durch op_lock (RLock) & Event-Horizon maintenance_lock abgesichert.
+        - Prueft Dienst- und Konfigurations-Existenz VOR jedem Get-Service/Start-Service (kein ObjectNotFound/CLIXML).
+        - Beendet konkurrierende verwaltete Dienste, laesst Fremd-VPNs (z. B. mbvpn*) unberuehrt.
+        - Wendet Ziel-MTU (>= 1280 B) anschließend live auf das aktive Wintun-Interface an.
         """
-        svc = f"WireGuardTunnel${tunnel_name}"
-        self.stop_conflicting_tunnels(keep_tunnel_name=tunnel_name)
+        if not self.op_lock.acquire(blocking=False, op_name=f"start_tunnel:{tunnel_name}"):
+            self.logger.warn("Ein Vorgang läuft bereits – Tunnel-Start übersprungen (Race-Condition-Schutz).")
+            return False
+        try:
+            with self.event_horizon.maintenance_lock(f"WireGuard Start ({tunnel_name})"):
+                svc = f"WireGuardTunnel${tunnel_name}"
+                self.stop_conflicting_tunnels(keep_tunnel_name=tunnel_name)
 
-        tunnels = self.discover_tunnels()
-        target = next((t for t in tunnels if t.name == tunnel_name), None)
-        wg_exe = self.find_wireguard_exe()
+                tunnels = self.discover_tunnels()
+                target = next((t for t in tunnels if t.name == tunnel_name), None)
+                wg_exe = self.find_wireguard_exe()
 
-        # 1. Nahtlose Übernahme eines bereits laufenden Tunnels (kein unnötiger Disconnect)
-        target_mtu = self.get_target_mtu()
-        if target and is_tunnel_active(target) and not force_restart:
-            self.logger.ok(
-                f"Laufender WireGuard-Tunnel '{tunnel_name}' automatisch übernommen (Official Service Sync)."
-            )
-            if self.config.get("mtu_optimize_1360", True):
-                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel_name, target_mtu)
-                if ok_mtu:
-                    self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
-                else:
-                    self.logger.warn(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
-            if target.service_exists:
-                self.ensure_tunnel_manual_startup(tunnel_name)
-            self._last_synced_active_tunnel = tunnel_name
-            return self.verify_tunnel_connectivity(tunnel_name)
-
-        # 2. Klartext-.conf vor Start auf Ziel-MTU prüfen (bei DPAPI erfolgt Live-Apply nach Start)
-        if target and self.config.get("mtu_optimize_1360", True) and not target.is_dpapi and target.conf_path:
-            ok_mtu, msg_mtu = self.optimize_mtu_1360(target, target_mtu=target_mtu)
-            if ok_mtu:
-                self.logger.info(f"MTU-Check ({tunnel_name}): {msg_mtu}")
-            else:
-                self.logger.warn(f"MTU-Check ({tunnel_name}): {msg_mtu}")
-
-        # 3. Offiziellen Pfad (Program Files\WireGuard\Data\Configurations\...) bevorzugen,
-        #    damit WireGuardManager das grüne Aktiv-Symbol in der Taskleiste anzeigt.
-        install_conf: Optional[Path] = None
-        if target:
-            if target.official_conf_path and target.official_conf_path.exists():
-                install_conf = target.official_conf_path
-            elif target.conf_path and target.conf_path.exists():
-                install_conf = target.conf_path
-
-        started_via_official_cli = False
-        if wg_exe and wg_exe.exists() and install_conf:
-            use_official_reinstall = (
-                (target is not None and (target.is_official or target.official_conf_path is not None))
-                or (target is not None and not target.service_exists)
-            )
-            if use_official_reinstall:
-                if target and (target.service_exists or is_tunnel_active(target)):
-                    self.logger.info(
-                        f"Synchroner Neustart des offiziellen WireGuard-Dienstes '{tunnel_name}'..."
+                # 1. Nahtlose Übernahme eines bereits laufenden Tunnels (kein unnötiger Disconnect)
+                target_mtu = self.get_target_mtu()
+                if target and is_tunnel_active(target) and not force_restart:
+                    self.logger.ok(
+                        f"Laufender WireGuard-Tunnel '{tunnel_name}' automatisch übernommen (Official Service Sync)."
                     )
-                    run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
-                    time.sleep(0.8)
-                else:
-                    self.logger.info(
-                        f"Aktiviere offiziellen WireGuard-Tunnel '{tunnel_name}' (Tray-Sync)..."
-                    )
-                rc_inst, out_inst, err_inst = run_cmd(
-                    [str(wg_exe), "/installtunnelservice", str(install_conf)],
-                    timeout=25,
-                )
-                if rc_inst == 0:
-                    started_via_official_cli = True
-                    time.sleep(1.2)
-                else:
+                    if self.config.get("mtu_optimize_1360", True):
+                        ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel_name, target_mtu)
+                        if ok_mtu:
+                            self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
+                        else:
+                            self.logger.warn(f"MTU-Live-Sync ({tunnel_name}): {msg_mtu}")
+                    if target.service_exists:
+                        self.ensure_tunnel_manual_startup(tunnel_name)
+                    self._last_synced_active_tunnel = tunnel_name
+                    return self.verify_tunnel_connectivity(tunnel_name)
+
+                # 2. Klartext-.conf vor Start auf Ziel-MTU prüfen (bei DPAPI erfolgt Live-Apply nach Start)
+                if target and self.config.get("mtu_optimize_1360", True) and not target.is_dpapi and target.conf_path:
+                    ok_mtu, msg_mtu = self.optimize_mtu_1360(target, target_mtu=target_mtu)
+                    if ok_mtu:
+                        self.logger.info(f"MTU-Check ({tunnel_name}): {msg_mtu}")
+                    else:
+                        self.logger.warn(f"MTU-Check ({tunnel_name}): {msg_mtu}")
+
+                # 3. Offiziellen Pfad (Program Files\WireGuard\Data\Configurations\...) bevorzugen
+                install_conf: Optional[Path] = None
+                if target:
+                    if target.official_conf_path and target.official_conf_path.exists():
+                        install_conf = target.official_conf_path
+                    elif target.conf_path and target.conf_path.exists():
+                        install_conf = target.conf_path
+
+                # Pflicht-Pruefung VOR Start-Service / Get-Service:
+                # Existiert weder Windows-Dienst noch .conf/.conf.dpapi -> sauberer Abbruch ohne ObjectNotFound/CLIXML!
+                service_exists_now = bool(target and target.service_exists)
+                if not service_exists_now and install_conf is None:
                     self.logger.warn(
-                        f"wireguard.exe /installtunnelservice meldete Fehler ({err_inst or out_inst}) – nutze Dienst-Fallback."
+                        f"Dienst '{svc}' existiert nicht und fuer '{tunnel_name}' liegt keine .conf/.conf.dpapi vor – "
+                        "Start sauber abgebrochen (bitte Profil pruefen oder in WireGuard neu importieren)."
                     )
+                    self.state.wg_status = "WARN"
+                    self.state.wg_label = f"Dienst fehlt ({tunnel_name})"
+                    return False
 
-        if not started_via_official_cli:
-            ps_start = f"""
+                started_via_official_cli = False
+                if wg_exe and wg_exe.exists() and install_conf:
+                    use_official_reinstall = (
+                        (target is not None and (target.is_official or target.official_conf_path is not None))
+                        or (target is not None and not target.service_exists)
+                    )
+                    if use_official_reinstall:
+                        if target and (target.service_exists or is_tunnel_active(target)):
+                            self.logger.info(
+                                f"Synchroner Neustart des offiziellen WireGuard-Dienstes '{tunnel_name}'..."
+                            )
+                            run_cmd([str(wg_exe), "/uninstalltunnelservice", tunnel_name], timeout=20)
+                            time.sleep(0.8)
+                        else:
+                            self.logger.info(
+                                f"Aktiviere offiziellen WireGuard-Tunnel '{tunnel_name}' (Tray-Sync)..."
+                            )
+                        rc_inst, out_inst, err_inst = run_cmd(
+                            [str(wg_exe), "/installtunnelservice", str(install_conf)],
+                            timeout=25,
+                        )
+                        if rc_inst == 0:
+                            started_via_official_cli = True
+                            time.sleep(1.2)
+                        else:
+                            self.logger.warn(
+                                f"wireguard.exe /installtunnelservice meldete Fehler ({err_inst or out_inst}) – nutze Dienst-Fallback."
+                            )
+
+                if not started_via_official_cli:
+                    ps_start = f"""
 $svcName = {ps_quote(svc)}
-$s = Get-Service -Name $svcName -ErrorAction Stop
+$s = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if (-not $s) {{
+    Write-Output 'SERVICE_NOT_FOUND'
+    exit 0
+}}
 if ($s.Status -eq 'Running' -and {'$true' if force_restart else '$false'}) {{
     Stop-Service -Name $svcName -Force -ErrorAction Stop
     $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
@@ -3369,63 +3759,83 @@ if ($s.Status -ne 'Running') {{
     Start-Service -Name $svcName -ErrorAction Stop
     $s.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
 }}
+Write-Output 'SERVICE_STARTED'
 """
-            rc, _, err = run_powershell(ps_start, timeout=30)
-            if rc != 0:
-                self.logger.error(f"Start/Neustart von '{svc}' fehlgeschlagen: {err}")
-                self.state.wg_status = "ERR"
-                self.state.wg_label = f"Fehler ({tunnel_name})"
-                return False
+                    rc, out, err = run_powershell(ps_start, timeout=30)
+                    if "SERVICE_NOT_FOUND" in (out or ""):
+                        self.logger.warn(
+                            f"Windows-Dienst '{svc}' nicht gefunden – Start sauber abgebrochen (kein ObjectNotFound-Fehler)."
+                        )
+                        self.state.wg_status = "WARN"
+                        self.state.wg_label = f"Dienst fehlt ({tunnel_name})"
+                        return False
+                    if rc != 0:
+                        self.logger.error(f"Start/Neustart von '{svc}' fehlgeschlagen: {err}")
+                        self.state.wg_status = "ERR"
+                        self.state.wg_label = f"Fehler ({tunnel_name})"
+                        return False
 
-        self.ensure_tunnel_manual_startup(tunnel_name)
-        self.logger.ok(f"Dienst '{svc}' läuft – synchronisiere Interface-Tweaks & Konnektivität...")
-        time.sleep(1.5)
+                self.ensure_tunnel_manual_startup(tunnel_name)
+                self.logger.ok(f"Dienst '{svc}' läuft – synchronisiere Interface-Tweaks & Konnektivität...")
+                time.sleep(1.5)
 
-        if self.config.get("mtu_optimize_1360", True):
-            ok_live, msg_live = self.apply_live_interface_mtu(tunnel_name, target_mtu)
-            if ok_live:
-                self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
-            else:
-                self.logger.warn(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
+                if self.config.get("mtu_optimize_1360", True):
+                    ok_live, msg_live = self.apply_live_interface_mtu(tunnel_name, target_mtu)
+                    if ok_live:
+                        self.logger.ok(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
+                    else:
+                        self.logger.warn(f"MTU-Live-Sync ({tunnel_name}): {msg_live}")
 
-        self._last_synced_active_tunnel = tunnel_name
-        return self.verify_tunnel_connectivity(tunnel_name)
+                self._last_synced_active_tunnel = tunnel_name
+                return self.verify_tunnel_connectivity(tunnel_name)
+        finally:
+            self.op_lock.release()
 
     def sync_external_tunnel_tweaks(self, tunnel: TunnelInfo) -> bool:
         """
-        Erkennt, wenn ein Tunnel extern über die originale WireGuard-App gestartet oder neu gestartet wurde,
-        und wendet gewünschte NetMax-Interface-Optimierungen (Ziel-MTU) automatisch wieder an.
+        Erkennt, wenn ein verwalteter Tunnel extern über die originale WireGuard-App gestartet oder
+        neu gestartet wurde, und wendet gewünschte NetMax-Interface-Optimierungen (Ziel-MTU) an.
+        Fremd-VPNs (z. B. mbvpn*) und parallele laufende Operationen werden strikt respektiert.
         """
         if not is_tunnel_active(tunnel):
             return False
+        if self.op_lock.is_locked_by_other_thread():
+            return False
+        if self.is_tunnel_external_unmanaged(tunnel.name):
+            self._warn_external_tunnel_once(tunnel.name, "Auto-Sync")
+            return False
+        if not self.op_lock.acquire(blocking=False, op_name=f"auto_sync:{tunnel.name}"):
+            return False
+        try:
+            reapplied = False
+            externally_changed = self._last_synced_active_tunnel != tunnel.name
+            target_mtu = self.get_target_mtu()
 
-        reapplied = False
-        externally_changed = self._last_synced_active_tunnel != tunnel.name
-        target_mtu = self.get_target_mtu()
-
-        if self.config.get("mtu_optimize_1360", True) and is_windows() and is_admin():
-            live_mtu = tunnel.live_mtu if tunnel.live_mtu is not None else self.get_interface_mtu(tunnel.name)
-            if live_mtu is not None and live_mtu != target_mtu:
-                ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel.name, target_mtu)
-                if ok_mtu:
+            if self.config.get("mtu_optimize_1360", True) and is_windows() and is_admin():
+                live_mtu = tunnel.live_mtu if tunnel.live_mtu is not None else self.get_interface_mtu(tunnel.name)
+                if live_mtu is not None and live_mtu != target_mtu:
+                    ok_mtu, msg_mtu = self.apply_live_interface_mtu(tunnel.name, target_mtu)
+                    if ok_mtu:
+                        tunnel.live_mtu = target_mtu
+                        reapplied = True
+                        self.logger.ok(
+                            f"[Auto-Sync] Externer WireGuard-Start erkannt ({tunnel.name}, MTU war {live_mtu}) -> {msg_mtu}"
+                        )
+                    else:
+                        self.logger.warn(f"[Auto-Sync] Konnte Live-MTU nicht nachziehen: {msg_mtu}")
+                elif live_mtu == target_mtu:
                     tunnel.live_mtu = target_mtu
-                    reapplied = True
-                    self.logger.ok(
-                        f"[Auto-Sync] Externer WireGuard-Start erkannt ({tunnel.name}, MTU war {live_mtu}) -> {msg_mtu}"
-                    )
-                else:
-                    self.logger.warn(f"[Auto-Sync] Konnte Live-MTU nicht nachziehen: {msg_mtu}")
-            elif live_mtu == target_mtu:
-                tunnel.live_mtu = target_mtu
 
-        if externally_changed:
-            self._last_synced_active_tunnel = tunnel.name
-            self.logger.info(
-                f"[Auto-Sync] NetMax Pro greift aktiv auf laufenden WireGuard-Tunnel '{tunnel.name}' "
-                f"(MTU: {tunnel.live_mtu or tunnel.mtu or 'Standard'})."
-            )
+            if externally_changed:
+                self._last_synced_active_tunnel = tunnel.name
+                self.logger.info(
+                    f"[Auto-Sync] NetMax Pro greift aktiv auf laufenden WireGuard-Tunnel '{tunnel.name}' "
+                    f"(MTU: {tunnel.live_mtu or tunnel.mtu or 'Standard'})."
+                )
 
-        return reapplied
+            return reapplied
+        finally:
+            self.op_lock.release()
 
     @staticmethod
     def _parse_latest_handshake_timestamp(stdout: str, tunnel_filter: Optional[str] = None) -> int:
@@ -3520,46 +3930,47 @@ if ($s.Status -ne 'Running') {{
     # ------------------------------------------------------------------
 
     def run_full_boot_sequence(self, force_restart_vpn: bool = True) -> bool:
-        if not self.op_lock.acquire(blocking=False):
+        if not self.op_lock.acquire(blocking=False, op_name="5_stage_boot"):
             self.logger.warn("Ein Vorgang läuft bereits – Anfrage übersprungen (Race-Condition-Schutz).")
             return False
         try:
-            self.logger.info("============================================================")
-            self.logger.info("STARTE DETERMINISTISCHE 5-STUFEN-SEQUENZ (MAX POWER + VPN)")
-            self.logger.info("============================================================")
+            with self.event_horizon.maintenance_lock("5-Stufen-Sequenz"):
+                self.logger.info("============================================================")
+                self.logger.info("STARTE DETERMINISTISCHE 5-STUFEN-SEQUENZ (MAX POWER + VPN)")
+                self.logger.info("============================================================")
 
-            self.create_state_backup_snapshot()
-            self.run_stage1_max_power()
-            nic = self.run_stage2_nic_tuning()
-            self.run_stage3_firewall()
+                self.create_state_backup_snapshot()
+                self.run_stage1_max_power()
+                nic = self.run_stage2_nic_tuning()
+                self.run_stage3_firewall()
 
-            gw_ok, _ = self.run_stage4_gateway_test(nic)
-            if not gw_ok:
-                self.logger.error(
-                    "Stufe 5 (WireGuard) wird abgebrochen, da physisches Gateway nicht stabil antwortet."
-                )
-                self.state.wg_status = "ERR"
-                self.state.wg_label = "Gateway nicht bereit"
-                return False
+                gw_ok, _ = self.run_stage4_gateway_test(nic)
+                if not gw_ok:
+                    self.logger.error(
+                        "Stufe 5 (WireGuard) wird abgebrochen, da physisches Gateway nicht stabil antwortet."
+                    )
+                    self.state.wg_status = "ERR"
+                    self.state.wg_label = "Gateway nicht bereit"
+                    return False
 
-            self.logger.info("=== STUFE 5: Integrierte WireGuard-Steuerung ===")
-            tunnel = self.get_selected_tunnel()
-            if not tunnel:
-                self.logger.warn(
-                    "Kein WireGuard-Tunnel gefunden. Bitte .conf-Profil im Kontrollzentrum importieren."
-                )
-                self.state.wg_status = "WARN"
-                self.state.wg_label = "Kein Tunnel konfiguriert"
-                return False
+                self.logger.info("=== STUFE 5: Integrierte WireGuard-Steuerung ===")
+                tunnel = self.get_selected_tunnel()
+                if not tunnel:
+                    self.logger.warn(
+                        "Kein WireGuard-Tunnel gefunden. Bitte .conf-Profil im Kontrollzentrum importieren."
+                    )
+                    self.state.wg_status = "WARN"
+                    self.state.wg_label = "Kein Tunnel konfiguriert"
+                    return False
 
-            if tunnel.dns:
-                self.logger.info(f"Profil-DNS erkannt: {tunnel.dns}")
-            wg_ok = self.start_or_restart_tunnel(tunnel.name, force_restart=force_restart_vpn)
-            self.refresh_external_ip()
-            self.logger.info("============================================================")
-            self.logger.ok("5-STUFEN-SEQUENZ ABGESCHLOSSEN.")
-            self.logger.info("============================================================")
-            return wg_ok
+                if tunnel.dns:
+                    self.logger.info(f"Profil-DNS erkannt: {tunnel.dns}")
+                wg_ok = self.start_or_restart_tunnel(tunnel.name, force_restart=force_restart_vpn)
+                self.refresh_external_ip()
+                self.logger.info("============================================================")
+                self.logger.ok("5-STUFEN-SEQUENZ ABGESCHLOSSEN.")
+                self.logger.info("============================================================")
+                return wg_ok
         finally:
             self.op_lock.release()
 
@@ -3568,32 +3979,33 @@ if ($s.Status -ne 'Running') {{
     # ------------------------------------------------------------------
 
     def run_safe_rollback(self) -> bool:
-        if not self.op_lock.acquire(blocking=False):
+        if not self.op_lock.acquire(blocking=False, op_name="safe_rollback"):
             self.logger.warn("Ein Vorgang läuft bereits – bitte kurz warten.")
             return False
         try:
-            self.logger.info("=== SAFE ROLLBACK: Windows-Standardwerte wiederherstellen ===")
+            with self.event_horizon.maintenance_lock("Safe Rollback"):
+                self.logger.info("=== SAFE ROLLBACK: Windows-Standardwerte wiederherstellen ===")
 
-            restore_guid = str(self.config.get("backup_power_guid") or GUID_BALANCED)
-            rc, _, _ = run_cmd(["powercfg.exe", "/setactive", restore_guid], timeout=10)
-            if rc != 0:
-                run_cmd(["powercfg.exe", "/setactive", GUID_BALANCED], timeout=10)
-                restore_guid = GUID_BALANCED
-            run_cmd(["powercfg.exe", "/setacvalueindex", "scheme_current", GUID_SUB_USB, GUID_USB_SUSPEND, "1"], timeout=10)
-            run_cmd(["powercfg.exe", "/setdcvalueindex", "scheme_current", GUID_SUB_USB, GUID_USB_SUSPEND, "1"], timeout=10)
-            run_cmd(["powercfg.exe", "/setacvalueindex", "scheme_current", GUID_SUB_PCIE, GUID_PCIE_ASPM, "2"], timeout=10)
-            run_cmd(["powercfg.exe", "/setdcvalueindex", "scheme_current", GUID_SUB_PCIE, GUID_PCIE_ASPM, "2"], timeout=10)
-            run_cmd(["powercfg.exe", "/setactive", "scheme_current"], timeout=10)
-            _, restored_name = self.get_active_power_scheme()
-            self.state.power_label = restored_name
-            self.state.power_status = "WARN"
-            self.logger.ok(f"Energieplan auf Standard zurückgesetzt: {restored_name} ({restore_guid}).")
+                restore_guid = str(self.config.get("backup_power_guid") or GUID_BALANCED)
+                rc, _, _ = run_cmd(["powercfg.exe", "/setactive", restore_guid], timeout=10)
+                if rc != 0:
+                    run_cmd(["powercfg.exe", "/setactive", GUID_BALANCED], timeout=10)
+                    restore_guid = GUID_BALANCED
+                run_cmd(["powercfg.exe", "/setacvalueindex", "scheme_current", GUID_SUB_USB, GUID_USB_SUSPEND, "1"], timeout=10)
+                run_cmd(["powercfg.exe", "/setdcvalueindex", "scheme_current", GUID_SUB_USB, GUID_USB_SUSPEND, "1"], timeout=10)
+                run_cmd(["powercfg.exe", "/setacvalueindex", "scheme_current", GUID_SUB_PCIE, GUID_PCIE_ASPM, "2"], timeout=10)
+                run_cmd(["powercfg.exe", "/setdcvalueindex", "scheme_current", GUID_SUB_PCIE, GUID_PCIE_ASPM, "2"], timeout=10)
+                run_cmd(["powercfg.exe", "/setactive", "scheme_current"], timeout=10)
+                _, restored_name = self.get_active_power_scheme()
+                self.state.power_label = restored_name
+                self.state.power_status = "WARN"
+                self.logger.ok(f"Energieplan auf Standard zurückgesetzt: {restored_name} ({restore_guid}).")
 
-            nic = self.detect_physical_nic()
-            if nic:
-                nic_name = str(nic["Name"])
-                kw_array = ",".join(ps_quote(k) for k in NIC_POWER_KEYWORDS)
-                ps_restore_nic = f"""
+                nic = self.detect_physical_nic()
+                if nic:
+                    nic_name = str(nic["Name"])
+                    kw_array = ",".join(ps_quote(k) for k in NIC_POWER_KEYWORDS)
+                    ps_restore_nic = f"""
 $nicName = {ps_quote(nic_name)}
 $keywords = @({kw_array})
 $changed = 0
@@ -3613,44 +4025,44 @@ if ($changed -gt 0) {{
 }}
 Write-Output $changed
 """
-                rc_n, out_n, _ = run_powershell(ps_restore_nic, timeout=35)
-                if rc_n == 0:
-                    self.logger.ok(
-                        f"NIC '{nic_name}' Standard-Stromsparwerte wiederhergestellt ({out_n or '0'} geändert)."
-                    )
+                    rc_n, out_n, _ = run_powershell(ps_restore_nic, timeout=35)
+                    if rc_n == 0:
+                        self.logger.ok(
+                            f"NIC '{nic_name}' Standard-Stromsparwerte wiederhergestellt ({out_n or '0'} geändert)."
+                        )
 
-            netsh_exe = find_system_tool("netsh.exe")
-            run_cmd(
-                [str(netsh_exe) if netsh_exe else "netsh.exe", "int", "tcp", "set", "global", "autotuninglevel=normal"],
-                timeout=10,
-            )
+                netsh_exe = find_system_tool("netsh.exe")
+                run_cmd(
+                    [str(netsh_exe) if netsh_exe else "netsh.exe", "int", "tcp", "set", "global", "autotuninglevel=normal"],
+                    timeout=10,
+                )
 
-            run_powershell(
-                f"Remove-NetFirewallRule -Name {ps_quote(FW_RULE_NAME)} -ErrorAction SilentlyContinue",
-                timeout=15,
-            )
-            self.logger.ok(f"Benutzerdefinierte Firewall-Regel '{FW_RULE_NAME}' entfernt (Localhost unberührt).")
+                run_powershell(
+                    f"Remove-NetFirewallRule -Name {ps_quote(FW_RULE_NAME)} -ErrorAction SilentlyContinue",
+                    timeout=15,
+                )
+                self.logger.ok(f"Benutzerdefinierte Firewall-Regel '{FW_RULE_NAME}' entfernt (Localhost unberührt).")
 
-            ps_restore_tel = r"""
+                ps_restore_tel = r"""
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry' -ErrorAction SilentlyContinue
 $s = Get-Service -Name 'DiagTrack' -ErrorAction SilentlyContinue
 if ($s) {
     Set-Service -Name 'DiagTrack' -StartupType Automatic -ErrorAction SilentlyContinue
 }
 """
-            run_powershell(ps_restore_tel, timeout=15)
-            self.logger.ok("Telemetrie-Richtlinie auf Windows-Standard zurückgesetzt.")
+                run_powershell(ps_restore_tel, timeout=15)
+                self.logger.ok("Telemetrie-Richtlinie auf Windows-Standard zurückgesetzt.")
 
-            try:
-                self.event_horizon.stop(restore_dns=True)
-                if self.event_horizon.recovery.has_active_backup():
-                    _, dns_msg = self.event_horizon.recovery.restore_dns_from_backup()
-                    self.logger.ok(f"Event Horizon DNS-Rollback: {dns_msg}")
-            except Exception as eh_exc:
-                self.logger.warn(f"Event Horizon Rollback-Hinweis: {eh_exc}")
+                try:
+                    self.event_horizon.stop(restore_dns=True)
+                    if self.event_horizon.recovery.has_active_backup():
+                        _, dns_msg = self.event_horizon.recovery.restore_dns_from_backup()
+                        self.logger.ok(f"Event Horizon DNS-Rollback: {dns_msg}")
+                except Exception as eh_exc:
+                    self.logger.warn(f"Event Horizon Rollback-Hinweis: {eh_exc}")
 
-            self.logger.ok("Safe Rollback erfolgreich abgeschlossen. WireGuard-Profile blieben vollständig erhalten.")
-            return True
+                self.logger.ok("Safe Rollback erfolgreich abgeschlossen. WireGuard-Profile blieben vollständig erhalten.")
+                return True
         finally:
             self.op_lock.release()
 
@@ -3824,63 +4236,69 @@ Register-ScheduledTask `
         return self.state
 
     def watchdog_tick(self) -> None:
-        """Prüft alle 30 Sekunden den aktiven Tunnel, zieht externe Neustarts nach und führt bei Abbruch einen Reconnect aus."""
+        """
+        Prüft alle 30 Sekunden den aktiven verwalteten Tunnel, zieht externe Neustarts nach
+        und führt bei Abbruch einen konfliktfreien Reconnect aus (strikter op_lock + maintenance_lock).
+        """
         if not self.config.get("watchdog_enabled", True):
             return
         if self.op_lock.locked():
             return
-
-        tunnel = self.get_selected_tunnel()
-        if not tunnel or (not tunnel.service_exists and not tunnel.wintun_up and not tunnel.official_conf_path and not tunnel.conf_path):
+        if not self.op_lock.acquire(blocking=False, op_name="watchdog"):
             return
+        try:
+            tunnel = self.get_selected_tunnel()
+            if not tunnel or (not tunnel.service_exists and not tunnel.wintun_up and not tunnel.official_conf_path and not tunnel.conf_path):
+                return
+            if self.is_tunnel_external_unmanaged(tunnel.name):
+                self._warn_external_tunnel_once(tunnel.name, "Watchdog")
+                return
 
-        ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
-        service_running = is_tunnel_active(tunnel)
-        if service_running:
-            self.sync_external_tunnel_tweaks(tunnel)
-        ping_ok, latency = icmp_ping(ping_target, timeout_ms=1500) if service_running else (False, None)
-        self.state.ping_ms = latency
+            ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
+            service_running = is_tunnel_active(tunnel)
+            if service_running:
+                self.sync_external_tunnel_tweaks(tunnel)
+            ping_ok, latency = icmp_ping(ping_target, timeout_ms=1500) if service_running else (False, None)
+            self.state.ping_ms = latency
 
-        if service_running and ping_ok:
-            self._watchdog_failures = 0
-            mtu_tag = f" · MTU {tunnel.live_mtu}" if tunnel.live_mtu else ""
-            self.state.wg_status = "OK"
-            self.state.wg_label = f"Sync aktiv ({tunnel.name} · {latency} ms{mtu_tag})"
+            if service_running and ping_ok:
+                self._watchdog_failures = 0
+                mtu_tag = f" · MTU {tunnel.live_mtu}" if tunnel.live_mtu else ""
+                self.state.wg_status = "OK"
+                self.state.wg_label = f"Sync aktiv ({tunnel.name} · {latency} ms{mtu_tag})"
+                self.event_horizon.sync_wireguard_state(
+                    tunnel_active=True,
+                    tunnel_name=tunnel.name,
+                    tunnel_dns=tunnel.dns or "",
+                )
+                return
+
             self.event_horizon.sync_wireguard_state(
-                tunnel_active=True,
+                tunnel_active=False,
                 tunnel_name=tunnel.name,
                 tunnel_dns=tunnel.dns or "",
             )
-            return
+            self._watchdog_failures += 1
+            self.logger.warn(
+                f"[Watchdog] Verbindungsprüfung fehlgeschlagen ({self._watchdog_failures}/2) für '{tunnel.name}'."
+            )
+            if self._watchdog_failures < 2:
+                return
 
-        self.event_horizon.sync_wireguard_state(
-            tunnel_active=False,
-            tunnel_name=tunnel.name,
-            tunnel_dns=tunnel.dns or "",
-        )
-        self._watchdog_failures += 1
-        self.logger.warn(
-            f"[Watchdog] Verbindungsprüfung fehlgeschlagen ({self._watchdog_failures}/2) für '{tunnel.name}'."
-        )
-        if self._watchdog_failures < 2:
-            return
+            now = time.monotonic()
+            if now - self._last_watchdog_restart < 45.0:
+                self.logger.info("[Watchdog] Cooldown aktiv (45s) – warte vor nächstem Reconnect.")
+                return
 
-        now = time.monotonic()
-        if now - self._last_watchdog_restart < 45.0:
-            self.logger.info("[Watchdog] Cooldown aktiv (45s) – warte vor nächstem Reconnect.")
-            return
-
-        if not self.op_lock.acquire(blocking=False):
-            return
-        try:
             self._last_watchdog_restart = now
             self._watchdog_failures = 0
-            self.logger.warn(f"[Watchdog] Starte Auto-Reconnect für WireGuard-Tunnel '{tunnel.name}'...")
-            gw_ok, _ = self.run_stage4_gateway_test()
-            if gw_ok:
-                self.start_or_restart_tunnel(tunnel.name, force_restart=True)
-            else:
-                self.logger.warn("[Watchdog] Physisches Gateway offline – warte auf nächsten Zyklus.")
+            with self.event_horizon.maintenance_lock(f"Watchdog-Reconnect ({tunnel.name})"):
+                self.logger.warn(f"[Watchdog] Starte Auto-Reconnect für WireGuard-Tunnel '{tunnel.name}'...")
+                gw_ok, _ = self.run_stage4_gateway_test()
+                if gw_ok:
+                    self.start_or_restart_tunnel(tunnel.name, force_restart=True)
+                else:
+                    self.logger.warn("[Watchdog] Physisches Gateway offline – warte auf nächsten Zyklus.")
         finally:
             self.op_lock.release()
 
@@ -6581,6 +6999,8 @@ class NetMaxDashboardApp(ctk.CTk):
                 self.lbl_eh_status_badge.configure(
                     text=f"AKTIV ({stats.bind_address})", text_color=C_SUCCESS
                 )
+        elif stats.port_conflict_reason:
+            self.lbl_eh_status_badge.configure(text="PAUSIERT (Port-Konflikt)", text_color=C_WARN)
         else:
             self.lbl_eh_status_badge.configure(text="BEREIT (AUS)", text_color=C_MUTED)
 
@@ -6625,7 +7045,7 @@ class NetMaxDashboardApp(ctk.CTk):
                 if tunnel and is_tunnel_active(tunnel):
                     adapters.append(tunnel.name)
             ok, msg = self.engine.event_horizon.start(bind_adapters=adapters or None)
-            if not ok:
+            if not ok and not msg.startswith("Pausiert (Port-Konflikt)"):
                 self.logger.error(f"[Event Horizon] {msg}")
             self._schedule_ui(self._update_event_horizon_ui)
 
@@ -6944,6 +7364,7 @@ class NetMaxDashboardApp(ctk.CTk):
 
     def _on_tunnel_selected(self, choice: str) -> None:
         if choice and choice not in ("Suche...", "Kein Tunnel gefunden"):
+            self.engine.mark_tunnel_managed(choice)
             self.config.set("selected_tunnel", choice)
             self.logger.info(f"Aktiver WireGuard-Tunnel gewählt: {choice}")
             self._run_async(lambda: None)

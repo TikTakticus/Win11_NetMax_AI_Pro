@@ -363,6 +363,92 @@ class TestReleaseArtifactsAndCompliance(unittest.TestCase):
             self.assertIn("Adminrechte", msg)
             self.assertFalse(mgr.has_active_backup())
 
+    def test_port_conflict_enters_paused_failsafe_without_mutating_dns_and_deduplicates_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _FakeLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("INFO", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("WARN", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("ERROR", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("OK", msg))
+
+            def fake_ps(script: str, timeout: int = 15):
+                if "Get-NetUDPEndpoint" in script:
+                    return 0, "PID 4120 (svchost.exe / Dienst: SharedAccess) [UDP]", ""
+                return 0, "", ""
+
+            svc = eh.EventHorizonDnsService(
+                state_dir=Path(tmp),
+                logger=_FakeLogger(),
+                run_ps_fn=fake_ps,
+            )
+
+            # Simuliere WinError 10013 / Port-53-Konflikt direkt beim Bind-Check
+            with (
+                mock.patch.object(
+                    eh,
+                    "check_port_conflict",
+                    return_value=(
+                        True,
+                        "Port 127.0.0.1:53 ist bereits belegt oder blockiert "
+                        "(WinError 10013) — belegt durch PID 4120 (svchost.exe / Dienst: SharedAccess) [UDP].",
+                    ),
+                ),
+                mock.patch.object(svc.recovery, "backup_and_apply_localhost_dns") as mock_apply_dns,
+            ):
+                ok1, msg1 = svc.start(bind_adapters=["Ethernet"])
+                ok2, msg2 = svc.start(bind_adapters=["Ethernet"])
+
+            self.assertFalse(ok1)
+            self.assertFalse(ok2)
+            self.assertIn("Pausiert (Port-Konflikt)", msg1)
+            self.assertIn("SharedAccess", msg1)
+            self.assertEqual(msg1, msg2)
+            self.assertFalse(svc.get_stats().running)
+            self.assertEqual(svc.mode, eh.BlackholeMode.PAUSED)
+            self.assertEqual(svc.get_stats().status_label, "Pausiert (Port-Konflikt)")
+            self.assertIn("SharedAccess", svc.get_stats().port_conflict_reason)
+            # Fail-Safe: Adapter-DNS darf bei Port-53-Konflikt NIEMALS auf 127.0.0.1 umgebogen werden!
+            mock_apply_dns.assert_not_called()
+            self.assertFalse(svc.recovery.has_active_backup())
+            # Deduplizierung: identischer Port-53-Hinweis wird nur genau 1x ins Log geschrieben
+            conflict_logs = [m for _lvl, m in logs if "Pausiert (Port-Konflikt)" in m]
+            self.assertEqual(len(conflict_logs), 1)
+
+    def test_maintenance_lock_suppresses_kill_switch_false_alarms_and_lifts_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            svc._running = True
+            svc.set_auto_kill_switch(True)
+            svc.set_mode(eh.BlackholeMode.SCIENTIFIC)
+
+            # Simuliere aktiven Tunnel -> dann Wartungsfenster (z.B. 5-Stufen-Neustart)
+            svc.sync_wireguard_state(tunnel_active=True, tunnel_name="wg_home")
+            with svc.maintenance_lock("5-Stufen-Test"):
+                self.assertTrue(svc.is_in_maintenance())
+                svc.sync_wireguard_state(tunnel_active=False, tunnel_name="wg_home")
+                # Waehrend Wartung KEIN Fehlalarm-Kill-Switch!
+                self.assertNotEqual(svc.mode, eh.BlackholeMode.KILL_SWITCH)
+            self.assertFalse(svc.is_in_maintenance())
+
+            # Ausserhalb des Wartungsfensters darf ein echter Drop den Kill-Switch ausloesen
+            svc.sync_wireguard_state(tunnel_active=True, tunnel_name="wg_home")
+            svc.sync_wireguard_state(tunnel_active=False, tunnel_name="wg_home")
+            self.assertEqual(svc.mode, eh.BlackholeMode.KILL_SWITCH)
+
+            # Ein neues Wartungsfenster hebt einen automatisch ausgeloesten Kill-Switch sauber auf
+            with svc.maintenance_lock("Geplanter Reconnect"):
+                self.assertEqual(svc.mode, eh.BlackholeMode.SCIENTIFIC)
+
 
 if __name__ == "__main__":
     unittest.main()
+

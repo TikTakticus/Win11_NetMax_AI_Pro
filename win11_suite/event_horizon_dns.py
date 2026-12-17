@@ -21,6 +21,7 @@ Kernprinzipien:
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime
 import ipaddress
 import json
@@ -30,13 +31,15 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 # ==============================================================================
 # KONSTANTEN, ENUMS & STANDARD-LISTEN (ZERO-BREAKAGE)
@@ -361,6 +364,9 @@ class BlackholeStats:
     wireguard_dns_active: bool = False
     kill_switch_auto_armed: bool = False
     backup_active: bool = False
+    port_conflict_reason: str = ""
+    in_maintenance: bool = False
+    status_label: str = ""
 
 
 # ==============================================================================
@@ -1112,21 +1118,116 @@ class WindowsDnsRecoveryManager:
 # PORT-53-KONFLIKTPRÜFUNG & LOKALER DNS-BLACKHOLE-SERVICE (DROP-IN ENGINE)
 # ==============================================================================
 
-def check_port_conflict(host: str = DNS_BIND_HOST, port: int = DNS_PORT_DEFAULT) -> Tuple[bool, str]:
-    """Prüft sicher, ob host:port (UDP) frei ist oder bereits von einem Dienst belegt wird."""
-    sock: Optional[socket.socket] = None
+def inspect_port_owner(
+    port: int = DNS_PORT_DEFAULT,
+    run_ps_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+) -> str:
+    """
+    Ermittelt unter Windows den Prozess/Dienst (PID + Prozessname + ggf. Dienstname),
+    der aktuell Port 53 (UDP oder TCP) belegt – fuer eine klare Konfliktmeldung ohne Error-Spam.
+    """
+    if port <= 0:
+        return ""
+    if run_ps_fn is None and sys.platform != "win32":
+        return ""
+
+    if run_ps_fn is not None:
+        ps_script = f"""
+$p = {int(port)}
+$pids = New-Object System.Collections.Generic.HashSet[int]
+try {{
+    Get-NetUDPEndpoint -LocalPort $p -ErrorAction SilentlyContinue | ForEach-Object {{
+        if ($_.OwningProcess -gt 0) {{ [void]$pids.Add([int]$_.OwningProcess) }}
+    }}
+}} catch {{}}
+try {{
+    Get-NetTCPConnection -LocalPort $p -ErrorAction SilentlyContinue | ForEach-Object {{
+        if ($_.OwningProcess -gt 0) {{ [void]$pids.Add([int]$_.OwningProcess) }}
+    }}
+}} catch {{}}
+$res = @()
+foreach ($procId in $pids) {{
+    $procName = 'Unbekannt'
+    try {{
+        $pr = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($pr -and $pr.ProcessName) {{ $procName = $pr.ProcessName + '.exe' }}
+    }} catch {{}}
+    $svcs = @()
+    try {{
+        $svcs = @(Get-CimInstance Win32_Service -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    }} catch {{}}
+    $svcTag = if ($svcs.Count -gt 0) {{ ' / Dienst: ' + ($svcs -join ',') }} else {{ '' }}
+    $res += ("PID " + $procId + " (" + $procName + $svcTag + ")")
+}}
+($res | Select-Object -Unique) -join '; '
+"""
+        try:
+            rc, out, _ = run_ps_fn(ps_script, 10)
+            if rc == 0 and out and out.strip():
+                return out.strip().splitlines()[0].strip()
+        except Exception:
+            pass
+
+    if sys.platform == "win32":
+        try:
+            kwargs: Dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 8,
+            }
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.run(["netstat.exe", "-ano"], **kwargs)
+            if proc.returncode == 0 and proc.stdout:
+                found_pids: List[str] = []
+                pat = re.compile(rf"^\s*(?:UDP|TCP)\s+\S+:{int(port)}\s+.*?(\d+)\s*$", re.IGNORECASE)
+                for line in proc.stdout.splitlines():
+                    m = pat.match(line)
+                    if m and m.group(1) not in found_pids and m.group(1) != "0":
+                        found_pids.append(m.group(1))
+                if found_pids:
+                    return ", ".join(f"PID {pid}" for pid in found_pids[:3])
+        except Exception:
+            pass
+    return ""
+
+
+def check_port_conflict(
+    host: str = DNS_BIND_HOST,
+    port: int = DNS_PORT_DEFAULT,
+    run_ps_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+) -> Tuple[bool, str]:
+    """
+    Prüft sicher vor dem Start, ob host:port (UDP & TCP) frei ist.
+    Identifiziert bei Belegung (WinError 10013/10048) nach Möglichkeit PID & Prozess-/Dienstname.
+    """
+    udp_sock: Optional[socket.socket] = None
+    tcp_sock: Optional[socket.socket] = None
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.bind((host, port))
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_sock.bind((host, port))
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_sock.bind((host, port))
         return False, f"{host}:{port} ist frei."
     except OSError as exc:
-        return True, f"Port {host}:{port} bereits belegt ({exc})."
+        owner = inspect_port_owner(port, run_ps_fn=run_ps_fn)
+        winerr = getattr(exc, "winerror", None)
+        code_hint = f"WinError {winerr}" if winerr else str(exc)
+        if owner:
+            return True, f"Port {host}:{port} belegt durch {owner} ({code_hint})."
+        return (
+            True,
+            f"Port {host}:{port} blockiert oder belegt ({code_hint} – z. B. Windows ICS/SharedAccess, Hyper-V, DNS-Client oder Firewall).",
+        )
     finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        for sock in (udp_sock, tcp_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
 
 class EventHorizonDnsService:
@@ -1135,8 +1236,8 @@ class EventHorizonDnsService:
     - Lokaler UDP + TCP DNS-Stub-Resolver (127.0.0.1:53)
     - Reversed-Domain-Trie (< 1 ms), CNAME-Cloaking-Erkennung & Zero-Breakage-Whitelist
     - 100 % lokale Offline-KI-Analyse-Engine + adaptives Anti-Breakage-Lernen
-    - WireGuard-Bridge (Tunnel-DNS-Routing & automatischer Tunnel-Drop Kill-Switch)
-    - Crash-Safe DNS-Recovery
+    - WireGuard-Bridge (Tunnel-DNS-Routing & automatischer Tunnel-Drop Kill-Switch mit Maintenance-Grace)
+    - Crash-Safe DNS-Recovery & Port-53 Fail-Safe
     """
 
     def __init__(
@@ -1153,6 +1254,7 @@ class EventHorizonDnsService:
         self.state_path = state_dir / "event_horizon_state.json"
         self.backup_path = state_dir / "event_horizon_dns_backup.json"
         self.logger = logger
+        self._run_ps_fn = run_ps_fn
         self.bind_host = bind_host
         self.bind_port = bind_port
 
@@ -1170,6 +1272,12 @@ class EventHorizonDnsService:
         self.use_nxdomain = False
         self.auto_kill_switch_on_vpn_drop = False
         self._kill_switch_auto_triggered = False
+
+        # Port-53-Konflikt-Status (Anti-Spam) & Kill-Switch-Wartungsmodus (Grace Period)
+        self._port_conflict_reason: str = ""
+        self._port_conflict_last_logged: str = ""
+        self._maintenance_depth: int = 0
+        self._maintenance_reason: str = ""
 
         self.blocklist = ReversedDomainTrie()
         self.whitelist = ReversedDomainTrie()
@@ -1415,13 +1523,54 @@ class EventHorizonDnsService:
         return False
 
     # ------------------------------------------------------------------
-    # WIREGUARD-BRIDGE (ZERO-LEAK DNS & AUTO-KILL-SWITCH)
+    # WIREGUARD-BRIDGE (ZERO-LEAK DNS & AUTO-KILL-SWITCH MIT GRACE-PERIOD)
     # ------------------------------------------------------------------
+
+    def begin_maintenance(self, reason: str = "Geplante Netzwerkaenderung") -> None:
+        """
+        Schaltet den Auto-Kill-Switch waehrend geplanter Operationen (5-Stufen-Sequenz,
+        Tunnel-Neustart, Optimizer, Safe Rollback) reentrant stumm, damit keine Falsch-Alarme
+        oder Selbstblockaden beim Gateway-Check entstehen.
+        """
+        lifted_kill_switch = False
+        with self._lock:
+            self._maintenance_depth += 1
+            if reason:
+                self._maintenance_reason = reason
+            if self._kill_switch_auto_triggered and self.mode == BlackholeMode.KILL_SWITCH:
+                self.mode = self._mode_before_pause
+                self._kill_switch_auto_triggered = False
+                lifted_kill_switch = True
+        if lifted_kill_switch:
+            self._log("info", f"Auto-Kill-Switch fuer Wartungsvorgang ({reason}) voruebergehend aufgehoben.")
+            self._emit_kill_switch(False, f"Wartung aktiv: {reason}")
+
+    def end_maintenance(self) -> None:
+        """Beendet einen zuvor gestarteten Wartungsabschnitt (reentrant)."""
+        with self._lock:
+            if self._maintenance_depth > 0:
+                self._maintenance_depth -= 1
+            if self._maintenance_depth == 0:
+                self._maintenance_reason = ""
+
+    def is_in_maintenance(self) -> bool:
+        with self._lock:
+            return self._maintenance_depth > 0
+
+    @contextlib.contextmanager
+    def maintenance_lock(self, reason: str = "Geplante Netzwerkaenderung") -> Iterator[None]:
+        """Context-Manager fuer die Kill-Switch-Grace-Period bei geplanten Operationen."""
+        self.begin_maintenance(reason)
+        try:
+            yield
+        finally:
+            self.end_maintenance()
 
     def sync_wireguard_state(self, tunnel_active: bool, tunnel_name: str = "", tunnel_dns: str = "") -> None:
         """
         Wird von der WireGuard-Engine aufgerufen: Synchronisiert Tunnel-DNS
-        und löst bei unerwartetem Tunnel-Abbruch optional den Notfall-Kill-Switch aus.
+        und löst bei unerwartetem Tunnel-Abbruch optional den Notfall-Kill-Switch aus
+        (waehrend aktiver maintenance_lock-Wartung automatisch stummgeschaltet).
         """
         first_dns = ""
         if tunnel_dns:
@@ -1441,6 +1590,10 @@ class EventHorizonDnsService:
 
             was_active = self._wg_was_active
             self._wg_was_active = bool(tunnel_active)
+
+            if self._maintenance_depth > 0:
+                # Geplanter Neustart / 5-Stufen / Rollback: niemals Falsch-Alarm ausloesen
+                return
 
             if tunnel_active and self._kill_switch_auto_triggered and self.mode == BlackholeMode.KILL_SWITCH:
                 self.mode = self._mode_before_pause
@@ -1692,6 +1845,31 @@ class EventHorizonDnsService:
     # LOKALER UDP + TCP SERVER-LEBENSZYKLUS
     # ------------------------------------------------------------------
 
+    def _enter_port_conflict_failsafe(self, detail: str) -> Tuple[bool, str]:
+        """
+        Fail-Safe bei Port-53-Konflikt (WinError 10013 / 10048):
+        - Leitet Adapter-DNS NIEMALS auf 127.0.0.1 um.
+        - Setzt Event Horizon sauber in den Status 'Pausiert (Port-Konflikt)'.
+        - Loggt jede eindeutige Konfliktursache nur 1x (Anti-Spam).
+        """
+        should_log = False
+        with self._lock:
+            self._running = False
+            if self.mode != BlackholeMode.PAUSED:
+                self._mode_before_pause = self.mode
+            self.mode = BlackholeMode.PAUSED
+            self._paused_until_ts = 0.0
+            self._port_conflict_reason = detail
+            if self._port_conflict_last_logged != detail:
+                self._port_conflict_last_logged = detail
+                should_log = True
+        if should_log:
+            self._log(
+                "warn",
+                f"Pausiert (Port-Konflikt): {detail} Adapter-DNS bleibt zum Schutz unveraendert.",
+            )
+        return False, f"Pausiert (Port-Konflikt): {detail}"
+
     def start(self, bind_adapters: Optional[Sequence[str]] = None) -> Tuple[bool, str]:
         """Startet den lokalen DNS-Blackhole-Server (UDP + TCP) und leitet optional Adapter-DNS um."""
         with self._lock:
@@ -1699,12 +1877,17 @@ class EventHorizonDnsService:
                 return True, f"Event Horizon läuft bereits auf {self.bind_host}:{self.bind_port}."
 
         if self.bind_port != 0:
-            conflict, msg = check_port_conflict(self.bind_host, self.bind_port)
+            conflict, msg = check_port_conflict(
+                self.bind_host,
+                self.bind_port,
+                run_ps_fn=self._run_ps_fn,
+            )
             if conflict:
-                self._log("error", f"Start abgebrochen – {msg}")
-                return False, f"Port-53-Konflikt: {msg} (prüfe z. B. ICS / anderen lokalen DNS-Dienst)."
+                return self._enter_port_conflict_failsafe(msg)
 
         self._stop_event.clear()
+        udp_sock: Optional[socket.socket] = None
+        tcp_sock: Optional[socket.socket] = None
         try:
             udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1718,20 +1901,31 @@ class EventHorizonDnsService:
             tcp_sock.listen(16)
             tcp_sock.settimeout(0.4)
         except OSError as exc:
-            for s in (locals().get("udp_sock"), locals().get("tcp_sock")):
+            for s in (udp_sock, tcp_sock):
                 if s is not None:
                     try:
                         s.close()
                     except Exception:
                         pass
-            self._log("error", f"DNS-Socket-Bind fehlgeschlagen: {exc}")
-            return False, f"Konnte lokalen DNS-Server auf {self.bind_host}:{self.bind_port} nicht starten: {exc}"
+            owner = inspect_port_owner(self.bind_port, run_ps_fn=self._run_ps_fn) if self.bind_port else ""
+            winerr = getattr(exc, "winerror", None)
+            code_hint = f"WinError {winerr}" if winerr else str(exc)
+            detail = (
+                f"Port {self.bind_host}:{self.bind_port} belegt durch {owner} ({code_hint})."
+                if owner
+                else f"DNS-Socket-Bind auf {self.bind_host}:{self.bind_port} blockiert ({code_hint})."
+            )
+            return self._enter_port_conflict_failsafe(detail)
 
         with self._lock:
             self.bind_port = actual_port
             self._udp_sock = udp_sock
             self._tcp_sock = tcp_sock
             self._running = True
+            self._port_conflict_reason = ""
+            self._port_conflict_last_logged = ""
+            if self.mode == BlackholeMode.PAUSED and self._paused_until_ts == 0.0:
+                self.mode = self._mode_before_pause
 
         self._udp_thread = threading.Thread(target=self._udp_loop, daemon=True, name="EventHorizonUDP")
         self._tcp_thread = threading.Thread(target=self._tcp_loop, daemon=True, name="EventHorizonTCP")
@@ -1872,4 +2066,11 @@ class EventHorizonDnsService:
                 wireguard_dns_active=bool(self._wg_tunnel_dns),
                 kill_switch_auto_armed=self.auto_kill_switch_on_vpn_drop,
                 backup_active=self.recovery.has_active_backup(),
+                port_conflict_reason=self._port_conflict_reason,
+                in_maintenance=self._maintenance_depth > 0,
+                status_label=(
+                    "Pausiert (Port-Konflikt)"
+                    if (not self._running and self._port_conflict_reason)
+                    else ("Aktiv" if self._running else "Gestoppt")
+                ),
             )

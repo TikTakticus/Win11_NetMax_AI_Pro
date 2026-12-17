@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -897,5 +898,214 @@ class TestScientificWireGuardOptimizer(unittest.TestCase):
         self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [INFO] Normal"), "log_info")
 
 
+class TestConflictResolutionV23(unittest.TestCase):
+    """Prueft alle 4 Konfliktbereinigungen aus Win11 NetMax Pro v2.3."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "v23_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_external_third_party_vpn_mbvpn_not_hijacked_or_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            mbvpn = app.TunnelInfo(
+                name="mbvpn",
+                service_name="WireGuardTunnel$mbvpn",
+                service_exists=True,
+                service_status="Running",
+                is_official=False,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            mbvpn_1 = app.TunnelInfo(
+                name="mbvpn 1",
+                service_name="WireGuardTunnel$mbvpn 1",
+                service_exists=True,
+                service_status="Running",
+                is_official=False,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            wg_home = app.TunnelInfo(
+                name="wg_home",
+                service_name="WireGuardTunnel$wg_home",
+                service_exists=True,
+                service_status="Stopped",
+                is_official=True,
+            )
+
+            self.assertTrue(app.is_external_third_party_vpn("mbvpn"))
+            self.assertTrue(app.is_external_third_party_vpn("mbvpn 1"))
+            self.assertFalse(app.is_external_third_party_vpn("wg_home"))
+
+            # Fremder laufender VPN-Client darf NICHT automatisch vor dem verwalteten Profil gekapert werden
+            chosen = app.select_active_or_preferred_tunnel([mbvpn, mbvpn_1, wg_home], saved_name="wg_home")
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen.name, "wg_home")
+
+            # stop_conflicting_tunnels darf fremde Drittanbieter-VPNs nicht gewaltsam beenden
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(engine, "discover_tunnels", return_value=[mbvpn, mbvpn_1, wg_home]),
+                mock.patch.object(app, "run_cmd") as mock_cmd,
+                mock.patch.object(app, "run_powershell") as mock_ps,
+            ):
+                stopped = engine.stop_conflicting_tunnels("wg_home")
+                self.assertEqual(stopped, [])
+                mock_cmd.assert_not_called()
+                mock_ps.assert_not_called()
+
+            # Auto-Sync darf fremde Drittanbieter-VPNs nicht still umschreiben
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(app, "is_admin", return_value=True),
+                mock.patch.object(engine, "apply_live_interface_mtu") as mock_mtu,
+            ):
+                self.assertFalse(engine.sync_external_tunnel_tweaks(mbvpn))
+                mock_mtu.assert_not_called()
+
+    def test_missing_service_and_conf_aborts_cleanly_without_object_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            missing_tunnel = app.TunnelInfo(
+                name="ghost_vpn",
+                service_name="WireGuardTunnel$ghost_vpn",
+                service_exists=False,
+                service_status="Unknown",
+                conf_path=None,
+                official_conf_path=None,
+                is_official=False,
+            )
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(engine, "discover_tunnels", return_value=[missing_tunnel]),
+                mock.patch.object(engine, "find_wireguard_exe", return_value=None),
+                mock.patch.object(app, "run_powershell") as mock_ps,
+            ):
+                ok = engine.start_or_restart_tunnel("ghost_vpn", force_restart=True)
+            self.assertFalse(ok)
+            mock_ps.assert_not_called()
+            log_text = (Path(tmpdir) / "v23_test.log").read_text(encoding="utf-8")
+            self.assertIn("existiert nicht", log_text)
+            self.assertNotIn("#< CLIXML", log_text)
+            self.assertNotIn("ObjectNotFound", log_text)
+
+    def test_stage4_gateway_test_switches_to_arp_tcp_fallback_after_5_icmp_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            nic = {
+                "Name": "Ethernet",
+                "InterfaceDescription": "Realtek PCIe GbE Family Controller",
+                "Gateway": "192.168.178.1",
+                "IsUp": True,
+                "Ipv4": True,
+                "Ipv4Address": "192.168.178.42",
+            }
+            icmp_calls: list[str] = []
+
+            def fake_ping(host: str, timeout_ms: int = 1000):
+                icmp_calls.append(host)
+                return False, None
+
+            with (
+                mock.patch.object(app, "icmp_ping", side_effect=fake_ping),
+                mock.patch.object(app.time, "sleep", return_value=None),
+                mock.patch.object(engine, "_has_active_full_tunnel_or_killswitch", return_value=(False, "")),
+                mock.patch.object(
+                    engine,
+                    "_run_gateway_fallback_check",
+                    return_value=(True, "ARP-Nachbareintrag fuer 192.168.178.1 aktiv (Reachable)"),
+                ) as mock_fb,
+            ):
+                ok, gw = engine.run_stage4_gateway_test(nic=nic)
+
+            self.assertTrue(ok)
+            self.assertEqual(gw, "192.168.178.1")
+            # Nach maximal 5 ICMP-Fehlversuchen (nicht 30s!) auf ARP/TCP-Fallback wechseln
+            self.assertEqual(len(icmp_calls), 5)
+            mock_fb.assert_called_once_with("192.168.178.1", nic)
+
+    def test_pmtud_prevents_downward_spiral_and_enforces_rfc_1280_floor_and_strips_clixml(self) -> None:
+        # 1. Harte RFC-8200 / IPv6-Untergrenze >= 1280 B
+        mtu_low, _oh, _prof, _formula = app.calculate_optimal_wg_mtu(1280, ipv6_outer=True, dual_stack_inside=True)
+        self.assertGreaterEqual(mtu_low, 1280)
+
+        # 2. Anti-Abwaertsspirale: Messung durch aktiven Tunnel (active_tunnel_mtu=1360 -> Payload 1332 B)
+        # darf NICHT ein zweites Mal 80 B abziehen (kein Abfall auf 1280 oder 1200)!
+        res = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            ipv6_outer=False,
+            dual_stack_inside=True,
+            probe_fn=lambda _h, sz: sz <= 1332,
+            tunnel_active=True,
+            active_tunnel_mtu=1360,
+        )
+        self.assertEqual(res.path_mtu, 1360)
+        self.assertEqual(res.optimal_tunnel_mtu, 1360)
+        self.assertIn("kein doppelter 80-B-Abzug", res.formula_text)
+        self.assertIn("RFC-Minimum >= 1280 B", res.formula_text)
+
+        # 3. Zero-CLIXML-Garantie im AppLogger
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "clixml_test.log"
+            logger = app.AppLogger(log_path)
+            try:
+                logger.log(
+                    "#< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">Get-Service : ObjectNotFound</S></Objs>",
+                    "WARN",
+                )
+            finally:
+                logger.close()
+            content = log_path.read_text(encoding="utf-8")
+            self.assertNotIn("#< CLIXML", content)
+            self.assertNotIn("<Objs", content)
+
+    def test_global_operation_lock_blocks_watchdog_and_autosync_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            acquired = threading.Event()
+            release = threading.Event()
+
+            def holder() -> None:
+                engine.op_lock.acquire(blocking=True, op_name="5-Stufen-Test")
+                acquired.set()
+                release.wait(timeout=3.0)
+                engine.op_lock.release()
+
+            t = threading.Thread(target=holder, daemon=True)
+            t.start()
+            self.assertTrue(acquired.wait(timeout=2.0))
+            try:
+                self.assertTrue(engine.op_lock.is_locked_by_other_thread())
+                # Waehrend der andere Thread den globalen Mutex haelt, darf weder Watchdog noch Auto-Sync eingreifen
+                with mock.patch.object(engine, "discover_tunnels") as mock_discover:
+                    engine.watchdog_tick()
+                    mock_discover.assert_not_called()
+
+                sample = app.TunnelInfo(
+                    name="wg_home",
+                    service_name="WireGuardTunnel$wg_home",
+                    service_exists=True,
+                    service_status="Running",
+                    wintun_up=True,
+                    live_mtu=1420,
+                )
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(engine, "apply_live_interface_mtu") as mock_mtu,
+                ):
+                    self.assertFalse(engine.sync_external_tunnel_tweaks(sample))
+                    mock_mtu.assert_not_called()
+            finally:
+                release.set()
+                t.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()
+
