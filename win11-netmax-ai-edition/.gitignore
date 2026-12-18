@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+# Strict .gitignore for Win11 NetMax AI Edition (v2.4.0)
+
+# Python & Virtual Environments
+.venv/
+.venv_build/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Build, Packaging & Executables
+build/
+dist/
+*.spec
+*.exe
+*.msi
+*.tmp
+pyinstaller_ver.tmp
+build-exe/app_icon.ico
+
+# Logs, Backups & Sensitive WireGuard / Runtime Artifacts
+*.log
+build_log.txt
+*.bak
+*.conf
+*.conf.bak
+*.conf.dpapi
+!wireguard.example.conf
+!win11_suite/wireguard.example.conf
+user_config.json
+event_horizon_state.json
+event_horizon_ai_model.json
+event_horizon_dns_backup.json
+backups/
+SHA256SUMS.txt
+sbom.cdx.json
+sbom.spdx.json
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

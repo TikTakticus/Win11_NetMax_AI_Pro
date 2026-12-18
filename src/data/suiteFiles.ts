@@ -10,6 +10,7 @@ import setupIssRaw from '../../win11_suite/setup.iss?raw';
 import buildBatRaw from '../../win11_suite/1_KLICK_BUILD_EXE.bat?raw';
 import startDirectBatRaw from '../../win11_suite/Start_Direct_Admin.bat?raw';
 import readmeRaw from '../../win11_suite/README.md?raw';
+import completeCodeReadmeRaw from '../../win11_suite/README_COMPLETE_CODE.md?raw';
 import licenseRaw from '../../win11_suite/LICENSE?raw';
 import securityRaw from '../../win11_suite/SECURITY.md?raw';
 import thirdPartyRaw from '../../win11_suite/THIRD_PARTY_NOTICES.md?raw';
@@ -62,6 +63,7 @@ export interface SuiteFile {
     | 'build'
     | 'direct'
     | 'readme'
+    | 'complete_code_readme'
     | 'license'
     | 'security'
     | 'third_party'
@@ -145,6 +147,13 @@ export function buildSuiteFiles(config: NetMaxConfig): SuiteFile[] {
       language: 'markdown',
       summary: 'GitHub-Dokumentation inkl. Funktionsübersicht, UAC-Matrix, Datenschutz, Lizenzen & Haftungsausschluss.',
       content: readmeRaw.trimEnd() + '\n',
+    },
+    {
+      id: 'complete_code_readme',
+      filename: 'README_COMPLETE_CODE.md',
+      language: 'markdown',
+      summary: 'Vollständiger Programmcode aller 16 Dateien der Windows-11-Suite (Python-App, Event Horizon DNS, Tests, Build- & Installer-Skripte) in einer README-Datei.',
+      content: completeCodeReadmeRaw.trimEnd() + '\n',
     },
     {
       id: 'license',

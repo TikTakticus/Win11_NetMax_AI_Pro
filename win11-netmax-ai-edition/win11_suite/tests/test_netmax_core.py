@@ -1,0 +1,1167 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+"""
+Automatisierte Kernlogik-Tests fuer WIN11 NETMAX PRO // WIREGUARD UNIFIED EDITION.
+Nutzt ausschliesslich die Python-Standardbibliothek (unittest, unittest.mock, tempfile)
+und funktioniert sowohl unter Windows 11 als auch in Headless-CI-Umgebungen ohne GUI.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SUITE_DIR = Path(__file__).resolve().parent.parent
+if str(SUITE_DIR) not in sys.path:
+    sys.path.insert(0, str(SUITE_DIR))
+
+
+def _install_headless_stubs_if_needed() -> None:
+    """Installiert minimale Stubs nur fuer fehlende optionale GUI-/Drittmodule."""
+    class _DummyBase:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+    if "tkinter" not in sys.modules:
+        try:
+            import tkinter  # noqa: F401
+        except Exception:
+            tk_mod = types.ModuleType("tkinter")
+            fd_mod = types.ModuleType("tkinter.filedialog")
+            mb_mod = types.ModuleType("tkinter.messagebox")
+            tk_mod.filedialog = fd_mod
+            tk_mod.messagebox = mb_mod
+            sys.modules["tkinter"] = tk_mod
+            sys.modules["tkinter.filedialog"] = fd_mod
+            sys.modules["tkinter.messagebox"] = mb_mod
+
+    if "customtkinter" not in sys.modules:
+        try:
+            import customtkinter  # noqa: F401
+        except Exception:
+            ctk_mod = types.ModuleType("customtkinter")
+            for cls_name in (
+                "CTk",
+                "CTkToplevel",
+                "CTkFrame",
+                "CTkScrollableFrame",
+                "CTkLabel",
+                "CTkButton",
+                "CTkSwitch",
+                "CTkCheckBox",
+                "CTkOptionMenu",
+                "CTkTextbox",
+                "CTkTabview",
+                "CTkProgressBar",
+                "CTkEntry",
+                "CTkFont",
+                "StringVar",
+                "BooleanVar",
+            ):
+                setattr(ctk_mod, cls_name, _DummyBase)
+            ctk_mod.set_appearance_mode = lambda *a, **kw: None
+            ctk_mod.set_default_color_theme = lambda *a, **kw: None
+            sys.modules["customtkinter"] = ctk_mod
+
+    if "psutil" not in sys.modules:
+        try:
+            import psutil  # noqa: F401
+        except Exception:
+            ps_mod = types.ModuleType("psutil")
+            ps_mod.net_if_stats = lambda: {}
+            ps_mod.net_if_addrs = lambda: {}
+            sys.modules["psutil"] = ps_mod
+
+    if "pystray" not in sys.modules:
+        try:
+            import pystray  # noqa: F401
+        except Exception:
+            tray_mod = types.ModuleType("pystray")
+            tray_mod.Icon = _DummyBase
+            tray_mod.Menu = _DummyBase
+            tray_mod.MenuItem = _DummyBase
+            sys.modules["pystray"] = tray_mod
+
+    if "PIL" not in sys.modules:
+        try:
+            from PIL import Image, ImageDraw  # noqa: F401
+        except Exception:
+            pil_mod = types.ModuleType("PIL")
+            img_mod = types.ModuleType("PIL.Image")
+            draw_mod = types.ModuleType("PIL.ImageDraw")
+            img_mod.new = lambda *a, **kw: object()
+            draw_mod.Draw = lambda *a, **kw: object()
+            pil_mod.Image = img_mod
+            pil_mod.ImageDraw = draw_mod
+            sys.modules["PIL"] = pil_mod
+            sys.modules["PIL.Image"] = img_mod
+            sys.modules["PIL.ImageDraw"] = draw_mod
+
+
+_install_headless_stubs_if_needed()
+
+import netmax_wireguard_app as app  # noqa: E402
+
+
+class TestSelectPrimaryAdapter(unittest.TestCase):
+    """Prueft die deterministische Hauptadapter-Auswahl (inkl. Umlaute & virtuelle Adapter)."""
+
+    def test_ignores_virtual_vpn_and_disconnected_and_picks_lowest_metric(self) -> None:
+        adapters = [
+            app.AdapterSummary(
+                name="vEthernet (WSL)",
+                description="Hyper-V Virtual Ethernet Adapter",
+                conn_type="LAN",
+                gateway="192.0.2.1",
+                is_up=True,
+                route_metric=1,
+            ),
+            app.AdapterSummary(
+                name="WireGuard Tunnel",
+                description="Wintun Userspace Tunnel",
+                conn_type="LAN",
+                gateway="192.0.2.2",
+                is_up=True,
+                route_metric=2,
+            ),
+            app.AdapterSummary(
+                name="Ethernet (Getrennt)",
+                description="Realtek PCIe 2.5GbE Family Controller",
+                conn_type="LAN",
+                gateway="192.0.2.1",
+                is_up=False,
+                route_metric=5,
+            ),
+            app.AdapterSummary(
+                name="Drahtlosnetzwerkverbindung",
+                description="Intel Wi-Fi 6E AX211",
+                conn_type="WLAN",
+                gateway="198.51.100.1",
+                is_up=True,
+                route_metric=35,
+            ),
+            app.AdapterSummary(
+                name="Büro-LAN",
+                description="Intel I225-V Gigabit Network Connection",
+                conn_type="LAN",
+                gateway="203.0.113.1",
+                is_up=True,
+                route_metric=15,
+            ),
+        ]
+
+        chosen = app.select_primary_adapter(adapters)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.name, "Büro-LAN")
+        self.assertTrue(chosen.is_primary)
+        self.assertFalse(chosen.is_virtual)
+        self.assertTrue(adapters[0].is_virtual)
+        self.assertTrue(adapters[1].is_virtual)
+
+    def test_german_umlaut_wlan_chosen_when_only_active_physical(self) -> None:
+        adapters = [
+            app.AdapterSummary(
+                name="Hyper-V Default Switch",
+                description="Hyper-V Virtual Ethernet Adapter #2",
+                conn_type="LAN",
+                gateway="192.0.2.1",
+                is_up=True,
+                route_metric=5,
+            ),
+            app.AdapterSummary(
+                name="Öffentliches WLAN (Büro)",
+                description="Qualcomm FastConnect Wi-Fi",
+                conn_type="WLAN",
+                gateway="198.51.100.1",
+                is_up=True,
+                route_metric=25,
+            ),
+        ]
+        chosen = app.select_primary_adapter(adapters)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.name, "Öffentliches WLAN (Büro)")
+
+    def test_fallback_when_no_adapter_has_valid_gateway(self) -> None:
+        adapters = [
+            app.AdapterSummary(
+                name="Tailscale",
+                description="Tailscale Tunnel",
+                conn_type="LAN",
+                gateway="192.0.2.99",
+                is_up=True,
+                route_metric=1,
+            ),
+            app.AdapterSummary(
+                name="WLAN-Gast",
+                description="Intel Wireless-AC",
+                conn_type="WLAN",
+                gateway="0.0.0.0",
+                is_up=True,
+                route_metric=40,
+            ),
+            app.AdapterSummary(
+                name="Ethernet-Hauptanschluss",
+                description="Realtek Gaming 2.5GbE",
+                conn_type="LAN",
+                gateway="::",
+                is_up=True,
+                route_metric=20,
+            ),
+        ]
+        chosen = app.select_primary_adapter(adapters)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.name, "Ethernet-Hauptanschluss")
+        self.assertFalse(app.has_valid_gateway(chosen.gateway))
+
+    def test_returns_none_when_only_virtual_or_disconnected(self) -> None:
+        adapters = [
+            app.AdapterSummary(
+                name="vEthernet (Default Switch)",
+                description="Hyper-V",
+                gateway="192.0.2.1",
+                is_up=True,
+                route_metric=1,
+            ),
+            app.AdapterSummary(
+                name="Ethernet",
+                description="Realtek PCIe",
+                gateway="192.0.2.1",
+                is_up=False,
+                route_metric=10,
+            ),
+        ]
+        self.assertIsNone(app.select_primary_adapter(adapters))
+        self.assertIsNone(app.select_primary_adapter([]))
+
+
+class TestWireGuardParsingAndSanitization(unittest.TestCase):
+    """Prueft parse_wg_conf sowie vollstaendige Schluessel-Maskierung in Logs."""
+
+    def test_parse_example_conf(self) -> None:
+        example_conf = SUITE_DIR / "wireguard.example.conf"
+        self.assertTrue(example_conf.exists())
+        mtu, dns, endpoint = app.NetMaxEngine.parse_wg_conf(example_conf)
+        self.assertEqual(mtu, 1360)
+        self.assertEqual(dns, "1.1.1.1")
+        self.assertEqual(endpoint, "vpn.example.com:51820")
+
+    def test_parse_missing_or_invalid_conf_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = Path(tmpdir) / "does_not_exist.conf"
+            self.assertEqual(app.NetMaxEngine.parse_wg_conf(missing), (None, "", ""))
+
+            broken = Path(tmpdir) / "broken.conf"
+            broken.write_text(
+                "# Kommentar ohne Werte\nMTU = ungültig\nDNS = \nKeinGleichheitszeichen\n",
+                encoding="utf-8",
+            )
+            mtu, dns, endpoint = app.NetMaxEngine.parse_wg_conf(broken)
+            self.assertIsNone(mtu)
+            self.assertEqual(dns, "")
+            self.assertEqual(endpoint, "")
+
+            out_of_range = Path(tmpdir) / "mtu_low.conf"
+            out_of_range.write_text("MTU = 12\nEndpoint = vpn.example.com:51820\n", encoding="utf-8")
+            mtu2, dns2, endpoint2 = app.NetMaxEngine.parse_wg_conf(out_of_range)
+            self.assertIsNone(mtu2)
+            self.assertEqual(dns2, "")
+            self.assertEqual(endpoint2, "vpn.example.com:51820")
+
+    def test_sanitize_log_text_masks_keys_and_base64_wireguard_keys(self) -> None:
+        # Synthetische 44-Zeichen-Base64-Testschluessel (dynamisch erzeugt)
+        synth_priv = "A" * 10 + "B" * 10 + "C" * 10 + "D" * 13 + "="
+        synth_psk = "E" * 10 + "F" * 10 + "g" * 10 + "h" * 13 + "="
+        synth_standalone = "x" * 11 + "y" * 11 + "z" * 11 + "9" * 10 + "="
+
+        raw_log = (
+            f"PrivateKey = {synth_priv}\n"
+            f"PresharedKey={synth_psk}\n"
+            f"Peer-Handshake fuer {synth_standalone} fehlgeschlagen"
+        )
+        sanitized = app.sanitize_log_text(raw_log)
+
+        self.assertNotIn(synth_priv, sanitized)
+        self.assertNotIn(synth_psk, sanitized)
+        self.assertNotIn(synth_standalone, sanitized)
+        self.assertIn("PrivateKey=[REDACTED]", sanitized.replace(" ", ""))
+        self.assertIn("PresharedKey=[REDACTED]", sanitized.replace(" ", ""))
+        self.assertIn("[REDACTED_KEY]", sanitized)
+
+    def test_sanitize_log_text_anonymizes_windows_and_unix_user_paths(self) -> None:
+        raw_log = (
+            r"Log gespeichert unter C:\Users\MaxMustermann\AppData\Local\Win11NetMaxPro\netmax_wg.log"
+            + "\n"
+            + "Importpfad: C:/Users/Alice.Smith/Desktop/vpn.conf\n"
+            + "Traceback File '/home/bob_dev/.win11_netmax_pro/crash_startup.log'\n"
+            + r"Bereits anonym: C:\Users\[USER]\AppData\Local\Win11NetMaxPro"
+        )
+        sanitized = app.sanitize_log_text(raw_log)
+
+        self.assertNotIn("MaxMustermann", sanitized)
+        self.assertNotIn("Alice.Smith", sanitized)
+        self.assertNotIn("bob_dev", sanitized)
+        self.assertIn(r"C:\Users\[USER]\AppData\Local\Win11NetMaxPro\netmax_wg.log", sanitized)
+        self.assertIn("C:/Users/[USER]/Desktop/vpn.conf", sanitized)
+        self.assertIn("/home/[USER]/.win11_netmax_pro/crash_startup.log", sanitized)
+        self.assertIn(r"C:\Users\[USER]\AppData\Local\Win11NetMaxPro", sanitized)
+
+    def test_initial_load_does_not_call_external_ip_automatically(self) -> None:
+        import inspect
+        src = inspect.getsource(app.NetMaxDashboardApp._initial_load)
+        self.assertNotIn("refresh_external_ip(", src)
+
+    def test_strip_powershell_clixml_progress_filters_progress_but_keeps_real_errors(self) -> None:
+        clixml_progress = (
+            '#< CLIXML\n'
+            '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            '<Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T></TN>'
+            '<MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Module werden fuer erstmalige Verwendung vorbereitet.</AV>'
+            '<AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj></Objs>'
+        )
+        self.assertEqual(app.strip_powershell_clixml_progress(clixml_progress), "")
+
+        clixml_with_err = (
+            '#< CLIXML\n'
+            '<Objs Version="1.1.0.1"><S S="Error">Zugriff verweigert._x000D__x000A_</S></Objs>'
+        )
+        self.assertEqual(app.strip_powershell_clixml_progress(clixml_with_err), "Zugriff verweigert.")
+
+    def test_run_powershell_sets_progress_preference_silently_continue(self) -> None:
+        captured: dict[str, list[str]] = {}
+
+        def fake_run_cmd(args, timeout=30):
+            captured["args"] = list(args)
+            return 0, "ok", "#< CLIXML\n<Objs><Obj S=\"progress\"><PR><T>Completed</T></PR></Obj></Objs>"
+
+        with mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd):
+            rc, out, err = app.run_powershell("Write-Output 'ok'")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "ok")
+        self.assertEqual(err, "")
+        enc_idx = captured["args"].index("-EncodedCommand") + 1
+        import base64
+        decoded = base64.b64decode(captured["args"][enc_idx]).decode("utf-16-le")
+        self.assertTrue(decoded.startswith("$ProgressPreference = 'SilentlyContinue';"))
+
+    def test_get_handshake_age_parses_unix_timestamp_and_returns_kein_handshake_on_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+            logger = app.AppLogger(Path(tmpdir) / "test.log")
+            engine = app.NetMaxEngine(config=cfg, logger=logger)
+            synth_peer = "P" * 43 + "="
+            try:
+                now_ts = 1_750_000_000
+                with mock.patch.object(engine, "find_wg_cli", return_value=Path(r"C:\Program Files\WireGuard\wg.exe")):
+                    # Fall 1: Aktiver Handshake vor 14 Sekunden
+                    with mock.patch.object(app, "run_cmd", return_value=(0, f"{synth_peer}\t{now_ts - 14}\n", "")):
+                        with mock.patch.object(app.time, "time", return_value=float(now_ts)):
+                            self.assertEqual(engine.get_handshake_age("wg0"), "vor 14 s")
+
+                    # Fall 2: Timestamp 0 -> klar 'Kein Handshake' (nicht 'Ausstehend')
+                    with mock.patch.object(app, "run_cmd", return_value=(0, f"{synth_peer}\t0\n", "")):
+                        self.assertEqual(engine.get_handshake_age("wg0"), "Kein Handshake")
+
+                    # Fall 3: Fallback ueber 'wg show all latest-handshakes' bei Case-Differenz
+                    def fake_cmd(args, timeout=8):
+                        if "all" in args:
+                            return 0, f"WG0\t{synth_peer}\t{now_ts - 75}\n", ""
+                        return 1, "", "Unable to access interface"
+
+                    with mock.patch.object(app, "run_cmd", side_effect=fake_cmd):
+                        with mock.patch.object(app.time, "time", return_value=float(now_ts)):
+                            self.assertEqual(engine.get_handshake_age("wg0"), "vor 1 m 15 s")
+            finally:
+                logger.close()
+
+
+class TestConfigManager(unittest.TestCase):
+    """Prueft Speichern, Laden, Korruptions-Recovery und Schreibfehler-Resilienz."""
+
+    def test_save_and_load_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "user_config.json"
+            mgr = app.ConfigManager(cfg_path)
+            self.assertTrue(mgr.last_save_ok)
+            self.assertFalse(mgr.last_load_recovered_corrupt)
+
+            mgr.set("selected_adapter", "Büro-LAN")
+            mgr.set("mtu_optimize_1360", False)
+
+            mgr_reloaded = app.ConfigManager(cfg_path)
+            self.assertEqual(mgr_reloaded.get("selected_adapter"), "Büro-LAN")
+            self.assertFalse(mgr_reloaded.get("mtu_optimize_1360"))
+
+    def test_recovers_from_corrupt_json_and_creates_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "user_config.json"
+            cfg_path.write_text("{ kaputtes json !!!", encoding="utf-8")
+
+            mgr = app.ConfigManager(cfg_path)
+            self.assertTrue(mgr.last_load_recovered_corrupt)
+            self.assertEqual(mgr.get("ping_target"), app.DEFAULT_CONFIG["ping_target"])
+
+            backup_path = cfg_path.with_name("user_config.json.corrupt.bak")
+            self.assertTrue(backup_path.exists())
+            self.assertIn("kaputtes json", backup_path.read_text(encoding="utf-8"))
+
+            # Neu gespeicherte Datei muss jetzt valides JSON sein
+            reloaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertIsInstance(reloaded, dict)
+            self.assertEqual(reloaded["ping_target"], app.DEFAULT_CONFIG["ping_target"])
+
+    def test_handles_non_writable_directory_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "user_config.json"
+            with mock.patch.object(Path, "write_text", side_effect=PermissionError("read-only")):
+                mgr = app.ConfigManager(cfg_path)
+                self.assertFalse(mgr.last_save_ok)
+                self.assertEqual(mgr.get("ping_target"), app.DEFAULT_CONFIG["ping_target"])
+                mgr.set("selected_adapter", "Test-LAN")
+                self.assertFalse(mgr.last_save_ok)
+                self.assertEqual(mgr.get("selected_adapter"), "Test-LAN")
+
+
+class TestReadonlySystemScan(unittest.TestCase):
+    """Prueft run_readonly_system_scan mit gemockten Subprozessen (ohne Admin & ohne WireGuard)."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_scan_succeeds_without_wireguard_and_without_admin(self) -> None:
+        ps_adapters_json = json.dumps(
+            [
+                {
+                    "Name": "vEthernet (WSL)",
+                    "Description": "Hyper-V Virtual Ethernet Adapter",
+                    "ConnType": "LAN",
+                    "LinkSpeed": "10 Gbps",
+                    "Gateway": "192.0.2.1",
+                    "DnsServers": "Auto",
+                    "Mtu": "1500",
+                    "Ipv4": True,
+                    "Ipv6": False,
+                    "IsUp": True,
+                    "Metric": 5,
+                    "IsHardware": False,
+                },
+                {
+                    "Name": "Büro-LAN",
+                    "Description": "Intel Ethernet Controller",
+                    "ConnType": "LAN",
+                    "LinkSpeed": "1 Gbps",
+                    "Gateway": "198.51.100.1",
+                    "DnsServers": "1.1.1.1",
+                    "Mtu": "1500",
+                    "Ipv4": True,
+                    "Ipv6": True,
+                    "IsUp": True,
+                    "Metric": 25,
+                    "IsHardware": True,
+                },
+            ]
+        )
+
+        def fake_run_powershell(script: str, timeout: int = 45):
+            if "Get-NetAdapter" in script:
+                return 0, ps_adapters_json, ""
+            if "Win32_Service" in script:
+                return 0, "[]", ""
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=False),
+                    mock.patch.object(app, "get_program_files_dirs", return_value=[Path(tmpdir) / "pf"]),
+                    mock.patch.object(app.shutil, "which", return_value=None),
+                    mock.patch.object(app, "find_system_tool", side_effect=lambda name: Path(f"C:/Windows/System32/{name}")),
+                    mock.patch.object(app, "run_powershell", side_effect=fake_run_powershell),
+                ):
+                    res = engine.run_readonly_system_scan()
+            finally:
+                engine.logger.close()
+
+            self.assertFalse(res.is_admin)
+            self.assertEqual(res.wireguard_status, "not_installed")
+            self.assertIsNone(res.wireguard_exe)
+            self.assertIsNotNone(res.primary_adapter)
+            assert res.primary_adapter is not None
+            self.assertEqual(res.primary_adapter.name, "Büro-LAN")
+            self.assertEqual(len(res.virtual_adapters), 1)
+            self.assertEqual(res.virtual_adapters[0].name, "vEthernet (WSL)")
+            self.assertTrue(res.backup_dir_ok)
+
+            check_keys = {c.key for c in res.checks}
+            self.assertTrue({"os", "admin", "tools", "network", "virtual_adapters", "wireguard", "backup"}.issubset(check_keys))
+
+    def test_scan_isolates_subcheck_exceptions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=False),
+                    mock.patch.object(engine, "_scan_adapters_readonly", side_effect=RuntimeError("Simulierter PS-Fehler")),
+                    mock.patch.object(engine, "find_wireguard_exe", side_effect=OSError("Simulierter Zugriffsfehler")),
+                ):
+                    res = engine.run_readonly_system_scan()
+            finally:
+                engine.logger.close()
+
+            self.assertIsNone(res.primary_adapter)
+            self.assertEqual(res.wireguard_status, "not_installed")
+            self.assertTrue(res.backup_dir_ok)
+            by_key = {c.key: c for c in res.checks}
+            self.assertEqual(by_key["network"].status, "HINWEIS")
+            self.assertEqual(by_key["wireguard"].status, "HINWEIS")
+            self.assertEqual(by_key["backup"].status, "OK")
+
+    def test_run_cmd_sets_utf8_and_platform_creationflags(self) -> None:
+        fake_completed = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch.object(app.subprocess, "run", return_value=fake_completed) as mock_run:
+            rc, out, err = app.run_cmd(["dummy_tool", "--version"], timeout=5)
+            self.assertEqual((rc, out, err), (0, "ok", ""))
+            _, kwargs = mock_run.call_args
+            self.assertEqual(kwargs["encoding"], "utf-8")
+            self.assertEqual(kwargs["errors"], "replace")
+            self.assertEqual(kwargs["timeout"], 5)
+            if sys.platform == "win32":
+                self.assertIn("creationflags", kwargs)
+            else:
+                self.assertNotIn("creationflags", kwargs)
+
+
+class TestWireGuardOfficialServiceSync(unittest.TestCase):
+    """Prueft Official Service Sync, Konflikt-Uebernahme und Auto-Re-Apply der Live-MTU."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "sync_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_select_active_or_preferred_tunnel_prioritizes_running_official(self) -> None:
+        tunnels = [
+            app.TunnelInfo(
+                name="alpha_stopped",
+                service_name="WireGuardTunnel$alpha_stopped",
+                service_exists=True,
+                service_status="Stopped",
+                is_official=False,
+            ),
+            app.TunnelInfo(
+                name="office_wg",
+                service_name="WireGuardTunnel$office_wg",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+            ),
+        ]
+        chosen = app.select_active_or_preferred_tunnel(tunnels, saved_name="alpha_stopped")
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.name, "office_wg")
+
+        # Ohne laufenden Dienst bleibt das gespeicherte Profil erhalten
+        tunnels[1].service_status = "Stopped"
+        chosen_stopped = app.select_active_or_preferred_tunnel(tunnels, saved_name="alpha_stopped")
+        self.assertIsNotNone(chosen_stopped)
+        assert chosen_stopped is not None
+        self.assertEqual(chosen_stopped.name, "alpha_stopped")
+
+    def test_start_or_restart_adopts_running_tunnel_without_disconnect_and_applies_mtu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            running_official = app.TunnelInfo(
+                name="home_wg",
+                service_name="WireGuardTunnel$home_wg",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+                is_dpapi=True,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(engine, "discover_tunnels", return_value=[running_official]),
+                    mock.patch.object(engine, "find_wireguard_exe", return_value=None),
+                    mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "MTU 1360")) as mock_mtu,
+                    mock.patch.object(engine, "ensure_tunnel_manual_startup", return_value=True),
+                    mock.patch.object(engine, "verify_tunnel_connectivity", return_value=True),
+                    mock.patch.object(app, "run_powershell") as mock_ps,
+                ):
+                    ok = engine.start_or_restart_tunnel("home_wg", force_restart=False)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(ok)
+            mock_mtu.assert_called_once_with("home_wg", 1360)
+            mock_ps.assert_not_called()
+
+    def test_start_or_restart_stops_conflicting_tunnel_and_uses_official_dpapi_for_tray_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            wg_exe = Path(tmpdir) / "wireguard.exe"
+            wg_exe.write_text("", encoding="utf-8")
+            official_dpapi = Path(tmpdir) / "home_wg.conf.dpapi"
+            official_dpapi.write_text("encrypted", encoding="utf-8")
+
+            other_running = app.TunnelInfo(
+                name="other_vpn",
+                service_name="WireGuardTunnel$other_vpn",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+            )
+            target_stopped = app.TunnelInfo(
+                name="home_wg",
+                service_name="WireGuardTunnel$home_wg",
+                service_exists=False,
+                service_status="Unknown",
+                conf_path=official_dpapi,
+                official_conf_path=official_dpapi,
+                is_official=True,
+                is_dpapi=True,
+            )
+            recorded_cmds: list = []
+
+            def fake_run_cmd(args, timeout=30):
+                recorded_cmds.append(list(args))
+                return 0, "", ""
+
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app.time, "sleep", return_value=None),
+                    mock.patch.object(engine, "discover_tunnels", return_value=[other_running, target_stopped]),
+                    mock.patch.object(engine, "find_wireguard_exe", return_value=wg_exe),
+                    mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd),
+                    mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "MTU 1360")) as mock_mtu,
+                    mock.patch.object(engine, "verify_tunnel_connectivity", return_value=True),
+                ):
+                    ok = engine.start_or_restart_tunnel("home_wg", force_restart=True)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(ok)
+            self.assertIn([str(wg_exe), "/uninstalltunnelservice", "other_vpn"], recorded_cmds)
+            self.assertIn([str(wg_exe), "/installtunnelservice", str(official_dpapi)], recorded_cmds)
+            mock_mtu.assert_called_once_with("home_wg", 1360)
+
+    def test_sync_external_tunnel_tweaks_reapplies_mtu_after_external_wireguard_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            restarted_externally = app.TunnelInfo(
+                name="home_wg",
+                service_name="WireGuardTunnel$home_wg",
+                service_exists=True,
+                service_status="Running",
+                is_official=True,
+                is_dpapi=True,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "MTU 1360")) as mock_mtu,
+                ):
+                    reapplied = engine.sync_external_tunnel_tweaks(restarted_externally)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(reapplied)
+            self.assertEqual(restarted_externally.live_mtu, 1360)
+            mock_mtu.assert_called_once_with("home_wg", 1360)
+
+
+class TestScientificWireGuardOptimizer(unittest.TestCase):
+    """Prueft PMTUD-Binaersuche, MTU/Overhead-Mathematik, Audit, Key-Maskierung und Backup-Apply."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "sci_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_calculate_optimal_wg_mtu_ipv4_and_ipv6_reserve(self) -> None:
+        # 1500 B Ethernet: pure IPv4 = 60 B Overhead -> 1440 B; Dual-Stack/IPv6-Reserve = 80 B -> 1420 B
+        mtu_v4, oh_v4, _, formula_v4 = app.calculate_optimal_wg_mtu(1500, ipv6_outer=False, dual_stack_inside=False)
+        self.assertEqual((mtu_v4, oh_v4), (1440, 60))
+        self.assertIn("1500 B", formula_v4)
+        self.assertIn("1440 B", formula_v4)
+
+        mtu_pppoe, oh_pppoe, _, formula_pppoe = app.calculate_optimal_wg_mtu(
+            1492, ipv6_outer=False, dual_stack_inside=True
+        )
+        self.assertEqual((mtu_pppoe, oh_pppoe), (1412, 80))
+        self.assertIn("PPPoE", formula_pppoe)
+        self.assertIn("1412 B", formula_pppoe)
+
+        mtu_dslite, oh_dslite, _, formula_dslite = app.calculate_optimal_wg_mtu(
+            1452, ipv6_outer=True, dual_stack_inside=True
+        )
+        self.assertEqual((mtu_dslite, oh_dslite), (1372, 80))
+        self.assertIn("DS-Lite", formula_dslite)
+        self.assertIn("1372 B", formula_dslite)
+
+    def test_pmtud_binary_search_exact_convergence_and_fallback(self) -> None:
+        # Simuliert PPPoE (1492 B Pfad-MTU -> max ICMP Payload = 1464 B) mit blockiertem Endpoint-ICMP
+        def fake_probe(host: str, payload: int) -> bool:
+            if host == "vpn.example.com":
+                return False  # Endpoint blockiert ICMP -> Fallback auf 1.1.1.1
+            return payload <= 1464
+
+        res = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            ipv6_outer=False,
+            dual_stack_inside=True,
+            probe_fn=fake_probe,
+        )
+        self.assertTrue(res.measured_live)
+        self.assertTrue(res.used_fallback)
+        self.assertEqual(res.target_host, "1.1.1.1")
+        self.assertEqual(res.max_payload, 1464)
+        self.assertEqual(res.path_mtu, 1492)
+        self.assertEqual(res.optimal_tunnel_mtu, 1412)
+        self.assertLessEqual(res.probes_count, 15)
+
+        # Alle ICMP-Sonden blockiert -> sicherer konservativer Fallback ohne Absturz
+        res_blocked = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            probe_fn=lambda _h, _sz: False,
+        )
+        self.assertFalse(res_blocked.measured_live)
+        self.assertEqual(res_blocked.optimal_tunnel_mtu, 1360)
+
+    def test_scientific_report_redacts_private_and_preshared_keys_strictly(self) -> None:
+        synth_priv = "P" * 10 + "r" * 10 + "i" * 10 + "v" * 13 + "="
+        synth_psk = "Q" * 10 + "s" * 10 + "k" * 10 + "9" * 13 + "="
+        raw_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {synth_priv}\n"
+            "Address = 198.51.100.2/32\n"
+            "DNS = 1.1.1.1, 2001:db8::53\n"
+            "MTU = 1420\n\n"
+            "[Peer]\n"
+            "PublicKey = " + ("K" * 43 + "=") + "\n"
+            f"PresharedKey = {synth_psk}\n"
+            "Endpoint = vpn.example.com:51820\n"
+            "AllowedIPs = 0.0.0.0/0, ::/0\n"
+        )
+        pmtud = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            dual_stack_inside=True,
+            probe_fn=lambda _h, sz: sz <= 1464,
+        )
+        ep_lat = app.measure_latency_and_jitter(
+            "vpn.example.com",
+            count=4,
+            ping_fn=lambda _h: (True, 18),
+        )
+        dns_checks, dns_warn = app.evaluate_dns_and_leaks(
+            ["1.1.1.1", "2001:db8::53"],
+            "Full-Tunnel (IPv4 + IPv6)",
+            ping_fn=lambda srv: (srv == "1.1.1.1", 12 if srv == "1.1.1.1" else None),
+        )
+        report = app.build_scientific_report(
+            source_label="test_wg.conf",
+            conf_text=raw_conf,
+            conf_path=None,
+            tunnel_name="test_wg",
+            is_dpapi_only=False,
+            live_mtu=1420,
+            pmtud=pmtud,
+            endpoint_latency=ep_lat,
+            dns_checks=dns_checks,
+            dns_leak_warning=dns_warn,
+        )
+
+        # Geheime Schluessel duerfen NIEMALS in Vorschau oder Diffs auftauchen
+        self.assertNotIn(synth_priv, report.before_preview_redacted)
+        self.assertNotIn(synth_psk, report.before_preview_redacted)
+        self.assertNotIn(synth_priv, report.after_preview_redacted)
+        self.assertNotIn(synth_psk, report.after_preview_redacted)
+        self.assertIn("PrivateKey = [REDACTED]", report.after_preview_redacted)
+        self.assertIn("PresharedKey = [REDACTED]", report.after_preview_redacted)
+        for d in report.diffs:
+            self.assertNotIn(synth_priv, d.before + d.after + d.reason)
+            self.assertNotIn(synth_psk, d.before + d.after + d.reason)
+
+        # Optimierte Roh-Config muss echte Keys erhalten, aber MTU=1412, Keepalive=25 & bereinigten DNS setzen
+        self.assertIn(f"PrivateKey = {synth_priv}", report.raw_optimized_conf)
+        self.assertIn(f"PresharedKey = {synth_psk}", report.raw_optimized_conf)
+        self.assertIn("MTU = 1412", report.raw_optimized_conf)
+        self.assertIn("PersistentKeepalive = 25", report.raw_optimized_conf)
+        self.assertIn("DNS = 1.1.1.1", report.raw_optimized_conf)
+        self.assertNotIn("2001:db8::53", report.raw_optimized_conf)
+
+    def test_apply_scientific_optimization_creates_bak_and_updates_target_mtu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            conf_path = Path(tmpdir) / "home_wg.conf"
+            synth_priv = "Z" * 43 + "="
+            original_text = (
+                "[Interface]\n"
+                f"PrivateKey = {synth_priv}\n"
+                "Address = 198.51.100.2/32\n"
+                "DNS = 1.1.1.1\n\n"
+                "[Peer]\n"
+                "PublicKey = " + ("M" * 43 + "=") + "\n"
+                "Endpoint = vpn.example.com:51820\n"
+                "AllowedIPs = 0.0.0.0/0\n"
+            )
+            conf_path.write_text(original_text, encoding="utf-8")
+
+            pmtud = app.measure_path_mtu_binary_search(
+                target_host="vpn.example.com",
+                dual_stack_inside=True,
+                probe_fn=lambda _h, sz: sz <= 1464,
+            )
+            report = app.build_scientific_report(
+                source_label="home_wg.conf",
+                conf_text=original_text,
+                conf_path=conf_path,
+                tunnel_name="home_wg",
+                is_dpapi_only=False,
+                live_mtu=1420,
+                pmtud=pmtud,
+                endpoint_latency=app.LatencyStats(host="vpn.example.com", sent=4, received=4, loss_pct=0.0, avg_ms=15.0, jitter_ms=1.2),
+                dns_checks=[app.DnsCheckItem(server="1.1.1.1", is_ipv6=False, reachable=True, latency_ms=10, note="OK")],
+                dns_leak_warning="OK",
+            )
+
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(
+                        engine,
+                        "discover_tunnels",
+                        return_value=[
+                            app.TunnelInfo(
+                                name="home_wg",
+                                service_name="WireGuardTunnel$home_wg",
+                                service_exists=True,
+                                service_status="Running",
+                                conf_path=conf_path,
+                            )
+                        ],
+                    ),
+                    mock.patch.object(engine, "start_or_restart_tunnel", return_value=True) as mock_restart,
+                ):
+                    ok, msg = engine.apply_scientific_optimization(report)
+            finally:
+                engine.logger.close()
+
+            self.assertTrue(ok)
+            self.assertIn("1412", msg)
+            bak_path = conf_path.with_name("home_wg.conf.bak")
+            self.assertTrue(bak_path.exists())
+            self.assertEqual(bak_path.read_text(encoding="utf-8"), original_text)
+
+            updated_text = conf_path.read_text(encoding="utf-8")
+            self.assertIn("MTU = 1412", updated_text)
+            self.assertIn("PersistentKeepalive = 25", updated_text)
+            self.assertIn(f"PrivateKey = {synth_priv}", updated_text)
+            self.assertEqual(engine.get_target_mtu(), 1412)
+            mock_restart.assert_called_once_with("home_wg", force_restart=True)
+
+    def test_log_line_color_classification(self) -> None:
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [OK] Verbunden"), "log_ok")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [WARN] Hinweis"), "log_warn")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [ERROR] Abbruch"), "log_error")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [INFO] [PMTUD] 1492 B"), "log_header")
+        self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [INFO] Normal"), "log_info")
+
+
+class TestConflictResolutionV23(unittest.TestCase):
+    """Prueft alle 4 Konfliktbereinigungen aus Win11 NetMax Pro v2.3."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "v23_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_external_third_party_vpn_mbvpn_not_hijacked_or_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            mbvpn = app.TunnelInfo(
+                name="mbvpn",
+                service_name="WireGuardTunnel$mbvpn",
+                service_exists=True,
+                service_status="Running",
+                is_official=False,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            mbvpn_1 = app.TunnelInfo(
+                name="mbvpn 1",
+                service_name="WireGuardTunnel$mbvpn 1",
+                service_exists=True,
+                service_status="Running",
+                is_official=False,
+                wintun_up=True,
+                live_mtu=1420,
+            )
+            wg_home = app.TunnelInfo(
+                name="wg_home",
+                service_name="WireGuardTunnel$wg_home",
+                service_exists=True,
+                service_status="Stopped",
+                is_official=True,
+            )
+
+            self.assertTrue(app.is_external_third_party_vpn("mbvpn"))
+            self.assertTrue(app.is_external_third_party_vpn("mbvpn 1"))
+            self.assertFalse(app.is_external_third_party_vpn("wg_home"))
+
+            # Fremder laufender VPN-Client darf NICHT automatisch vor dem verwalteten Profil gekapert werden
+            chosen = app.select_active_or_preferred_tunnel([mbvpn, mbvpn_1, wg_home], saved_name="wg_home")
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen.name, "wg_home")
+
+            # stop_conflicting_tunnels darf fremde Drittanbieter-VPNs nicht gewaltsam beenden
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(engine, "discover_tunnels", return_value=[mbvpn, mbvpn_1, wg_home]),
+                mock.patch.object(app, "run_cmd") as mock_cmd,
+                mock.patch.object(app, "run_powershell") as mock_ps,
+            ):
+                stopped = engine.stop_conflicting_tunnels("wg_home")
+                self.assertEqual(stopped, [])
+                mock_cmd.assert_not_called()
+                mock_ps.assert_not_called()
+
+            # Auto-Sync darf fremde Drittanbieter-VPNs nicht still umschreiben
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(app, "is_admin", return_value=True),
+                mock.patch.object(engine, "apply_live_interface_mtu") as mock_mtu,
+            ):
+                self.assertFalse(engine.sync_external_tunnel_tweaks(mbvpn))
+                mock_mtu.assert_not_called()
+
+    def test_missing_service_and_conf_aborts_cleanly_without_object_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            missing_tunnel = app.TunnelInfo(
+                name="ghost_vpn",
+                service_name="WireGuardTunnel$ghost_vpn",
+                service_exists=False,
+                service_status="Unknown",
+                conf_path=None,
+                official_conf_path=None,
+                is_official=False,
+            )
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(engine, "discover_tunnels", return_value=[missing_tunnel]),
+                mock.patch.object(engine, "find_wireguard_exe", return_value=None),
+                mock.patch.object(app, "run_powershell") as mock_ps,
+            ):
+                ok = engine.start_or_restart_tunnel("ghost_vpn", force_restart=True)
+            self.assertFalse(ok)
+            mock_ps.assert_not_called()
+            log_text = (Path(tmpdir) / "v23_test.log").read_text(encoding="utf-8")
+            self.assertIn("existiert nicht", log_text)
+            self.assertNotIn("#< CLIXML", log_text)
+            self.assertNotIn("ObjectNotFound", log_text)
+
+    def test_stage4_gateway_test_switches_to_arp_tcp_fallback_after_5_icmp_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            nic = {
+                "Name": "Ethernet",
+                "InterfaceDescription": "Realtek PCIe GbE Family Controller",
+                "Gateway": "192.168.178.1",
+                "IsUp": True,
+                "Ipv4": True,
+                "Ipv4Address": "192.168.178.42",
+            }
+            icmp_calls: list[str] = []
+
+            def fake_ping(host: str, timeout_ms: int = 1000):
+                icmp_calls.append(host)
+                return False, None
+
+            with (
+                mock.patch.object(app, "icmp_ping", side_effect=fake_ping),
+                mock.patch.object(app.time, "sleep", return_value=None),
+                mock.patch.object(engine, "_has_active_full_tunnel_or_killswitch", return_value=(False, "")),
+                mock.patch.object(
+                    engine,
+                    "_run_gateway_fallback_check",
+                    return_value=(True, "ARP-Nachbareintrag fuer 192.168.178.1 aktiv (Reachable)"),
+                ) as mock_fb,
+            ):
+                ok, gw = engine.run_stage4_gateway_test(nic=nic)
+
+            self.assertTrue(ok)
+            self.assertEqual(gw, "192.168.178.1")
+            # Nach maximal 5 ICMP-Fehlversuchen (nicht 30s!) auf ARP/TCP-Fallback wechseln
+            self.assertEqual(len(icmp_calls), 5)
+            mock_fb.assert_called_once_with("192.168.178.1", nic)
+
+    def test_pmtud_prevents_downward_spiral_and_enforces_rfc_1280_floor_and_strips_clixml(self) -> None:
+        # 1. Harte RFC-8200 / IPv6-Untergrenze >= 1280 B
+        mtu_low, _oh, _prof, _formula = app.calculate_optimal_wg_mtu(1280, ipv6_outer=True, dual_stack_inside=True)
+        self.assertGreaterEqual(mtu_low, 1280)
+
+        # 2. Anti-Abwaertsspirale: Messung durch aktiven Tunnel (active_tunnel_mtu=1360 -> Payload 1332 B)
+        # darf NICHT ein zweites Mal 80 B abziehen (kein Abfall auf 1280 oder 1200)!
+        res = app.measure_path_mtu_binary_search(
+            target_host="vpn.example.com",
+            ipv6_outer=False,
+            dual_stack_inside=True,
+            probe_fn=lambda _h, sz: sz <= 1332,
+            tunnel_active=True,
+            active_tunnel_mtu=1360,
+        )
+        self.assertEqual(res.path_mtu, 1360)
+        self.assertEqual(res.optimal_tunnel_mtu, 1360)
+        self.assertIn("kein doppelter 80-B-Abzug", res.formula_text)
+        self.assertIn("RFC-Minimum >= 1280 B", res.formula_text)
+
+        # 3. Zero-CLIXML-Garantie im AppLogger
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "clixml_test.log"
+            logger = app.AppLogger(log_path)
+            try:
+                logger.log(
+                    "#< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">Get-Service : ObjectNotFound</S></Objs>",
+                    "WARN",
+                )
+            finally:
+                logger.close()
+            content = log_path.read_text(encoding="utf-8")
+            self.assertNotIn("#< CLIXML", content)
+            self.assertNotIn("<Objs", content)
+
+    def test_global_operation_lock_blocks_watchdog_and_autosync_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            acquired = threading.Event()
+            release = threading.Event()
+
+            def holder() -> None:
+                engine.op_lock.acquire(blocking=True, op_name="5-Stufen-Test")
+                acquired.set()
+                release.wait(timeout=3.0)
+                engine.op_lock.release()
+
+            t = threading.Thread(target=holder, daemon=True)
+            t.start()
+            self.assertTrue(acquired.wait(timeout=2.0))
+            try:
+                self.assertTrue(engine.op_lock.is_locked_by_other_thread())
+                # Waehrend der andere Thread den globalen Mutex haelt, darf weder Watchdog noch Auto-Sync eingreifen
+                with mock.patch.object(engine, "discover_tunnels") as mock_discover:
+                    engine.watchdog_tick()
+                    mock_discover.assert_not_called()
+
+                sample = app.TunnelInfo(
+                    name="wg_home",
+                    service_name="WireGuardTunnel$wg_home",
+                    service_exists=True,
+                    service_status="Running",
+                    wintun_up=True,
+                    live_mtu=1420,
+                )
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(engine, "apply_live_interface_mtu") as mock_mtu,
+                ):
+                    self.assertFalse(engine.sync_external_tunnel_tweaks(sample))
+                    mock_mtu.assert_not_called()
+            finally:
+                release.set()
+                t.join(timeout=2.0)
+
+    def test_runtime_isolation_identifiers(self) -> None:
+        # Strikt isolierte Kennungen gegenueber der Altversion (Win11NetMaxPro)
+        self.assertEqual(app.APP_VERSION, "2.4.0")
+        self.assertEqual(app.APP_TITLE, "WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON")
+        self.assertEqual(app.APP_REPO_URL, "https://github.com/Tiktakticus/win11-netmax-ai-edition")
+        self.assertEqual(app.MUTEX_NAME, "Global\\Win11NetMaxAiEditionUnifiedMutex")
+        self.assertEqual(app.TASK_NAME, "Win11_NetMax_AI_Edition_Autostart")
+        self.assertEqual(app.FW_RULE_NAME, "Win11NetMaxAI_WireGuard_Out_UDP")
+
+        user_dir_str = str(app.USER_DATA_DIR)
+        self.assertNotIn("Win11NetMaxPro", user_dir_str)
+        self.assertNotIn("win11_netmax_pro", user_dir_str)
+        self.assertTrue(
+            user_dir_str.endswith("Win11NetMaxAI") or user_dir_str.endswith(".win11_netmax_ai"),
+            f"Unexpected USER_DATA_DIR: {user_dir_str}",
+        )
+        self.assertNotIn("Win11NetMaxPro", app.MUTEX_NAME)
+        self.assertNotIn("Win11NetMaxPro", app.TASK_NAME)
+        self.assertNotIn("Win11NetMaxPro", app.FW_RULE_NAME)
+
+    def test_exe_build_script_includes_required_hidden_imports_and_startup_smoke_flag(self) -> None:
+        build_dir = Path(__file__).resolve().parents[2] / "build-exe"
+        ps1_path = build_dir / "build_exe.ps1"
+        bat_path = build_dir / "BUILD_EXE.bat"
+        ps1_text = ps1_path.read_text(encoding="utf-8")
+        bat_text = bat_path.read_text(encoding="utf-8")
+
+        # Strikte ASCII-Kompatibilitaet fuer Windows PowerShell 5.1 / cmd.exe
+        self.assertTrue(ps1_text.isascii(), "build_exe.ps1 must remain strict ASCII")
+        self.assertTrue(bat_text.isascii(), "BUILD_EXE.bat must remain strict ASCII")
+
+        # Kein unescaped '&' in title/echo-Zeilen von BUILD_EXE.bat (verhindert 'Der Befehl Setup...')
+        for line in bat_text.splitlines():
+            stripped = line.strip().lower()
+            if stripped.startswith(("title ", "echo ")):
+                self.assertNotIn(" & ", line, f"Unescaped '&' in BUILD_EXE.bat line: {line}")
+
+        for token in (
+            "pystray._win32",
+            "darkdetect",
+            "PIL._tkinter_finder",
+            "event_horizon_dns",
+            "customtkinter",
+            "--check-startup",
+            "Clear-TargetExeLock",
+            "Stop-Process",
+            "build_stage_",
+        ):
+            self.assertIn(token, ps1_text, f"Missing critical EXE build token: {token}")
+
+        parsed = app.parse_args(["--check-startup"])
+        self.assertTrue(parsed.check_startup)
+        with mock.patch.object(app.sys, "argv", ["netmax_wireguard_app.py", "--check-startup"]):
+            self.assertEqual(app.main(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+

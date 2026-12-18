@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+
+name: Win11 NetMax AI Edition CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-ai-and-core:
+    name: Python 3.12 Selftest & Unit Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile Python modules (syntax check)
+        run: |
+          python -m py_compile \
+            win11_suite/event_horizon_dns.py \
+            win11_suite/netmax_wireguard_app.py \
+            win11_suite/generate_release_artifacts.py \
+            win11_suite/tests/test_event_horizon_dns.py \
+            win11_suite/tests/test_netmax_core.py
+
+      - name: Run Event Horizon Self-Learning AI & QiML Selftest
+        run: python win11_suite/event_horizon_dns.py --selftest
+
+      - name: Run full unittest suite (warnings as errors)
+        run: python -W error -m unittest discover -s win11_suite/tests -v
