@@ -1744,6 +1744,101 @@ class TestLogAuditElevenFixes(unittest.TestCase):
         self.assertNotIn("KI-Samples", joined)
 
 
+class TestLog4RegressionFixes(unittest.TestCase):
+    """Regressionstests fuer netmax_wg_4.log: Watchdog-String, RSS-null & einzeilige PS-Fehler."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "log4_test.log")
+        self.addCleanup(logger.close)
+        return app.NetMaxEngine(cfg, logger)
+
+    def test_watchdog_skip_separates_tunnel_name_and_reason_without_colon_concat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            log_path = engine.logger.log_path
+            conf_path = Path(tmpdir) / "wg_config.conf"
+            conf_path.write_text(
+                "[Interface]\n"
+                "PrivateKey = " + ("A" * 43 + "=") + "\n"
+                "Address = 10.66.0.2/32\n\n"
+                "[Peer]\n"
+                "PublicKey = " + ("B" * 43 + "=") + "\n"
+                "AllowedIPs = 10.66.0.2/32\n",
+                encoding="utf-8",
+            )
+            tunnel = app.TunnelInfo(
+                name="wg_config",
+                service_name="WireGuardTunnel$wg_config",
+                service_exists=True,
+                service_status="Running",
+                conf_path=conf_path,
+            )
+            try:
+                skip = engine._get_watchdog_reconnect_skip_reason(tunnel)
+                self.assertIsNotNone(skip)
+                assert skip is not None
+                skip_name, skip_reason = skip
+                self.assertEqual(skip_name, "wg_config")
+                self.assertNotIn(":", skip_name)
+                self.assertIn("Endpoint", skip_reason)
+
+                with (
+                    mock.patch.object(engine, "get_selected_tunnel", return_value=tunnel),
+                    mock.patch.object(engine, "start_or_restart_tunnel") as mock_restart,
+                ):
+                    engine.watchdog_tick()
+                    engine.watchdog_tick()
+                mock_restart.assert_not_called()
+            finally:
+                engine.logger.close()
+
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("[Watchdog-Schutz] Tunnel 'wg_config' übersprungen", log_text)
+            self.assertNotIn("Fremd-VPN-Dienst 'wg_config:", log_text)
+            self.assertEqual(log_text.count("[Watchdog-Schutz] Tunnel 'wg_config' übersprungen"), 1)
+
+    def test_rss_null_maps_to_unsupported_without_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            log_path = engine.logger.log_path
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(
+                        app,
+                        "run_powershell",
+                        return_value=(0, '{"RssEnabled":null,"AutoTuning":"Normal"}', ""),
+                    ),
+                ):
+                    diag = engine.run_readonly_tcp_rss_diagnostics("Ethernet")
+                self.assertEqual(diag["rss"], "nicht unterstützt / deaktiviert")
+                self.assertEqual(diag["tcp_autotuning"], "Normal")
+            finally:
+                engine.logger.close()
+
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertNotIn("[WARN]", log_text)
+            self.assertNotIn("[WARNING]", log_text)
+
+    def test_format_single_line_ps_error_shortens_multiline_start_service_stacktrace(self) -> None:
+        raw_ps_err = (
+            "Start-Service : Der Dienst \"WireGuardTunnel$wg_config\" kann nicht gestartet werden.\r\n"
+            "In Zeile:1 Zeichen:1\r\n"
+            "+ Start-Service -Name 'WireGuardTunnel$wg_config' -ErrorAction Stop\r\n"
+            "+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n"
+            "    + CategoryInfo          : OpenError: (System.ServiceProcess.ServiceController:ServiceController) [Start-Service], ServiceCommandException\r\n"
+            "    + FullyQualifiedErrorId : ServiceStartFailed,Microsoft.PowerShell.Commands.StartServiceCommand\r\n"
+        )
+        formatted = app.NetMaxEngine._format_single_line_ps_error(raw_ps_err)
+        self.assertNotIn("\n", formatted)
+        self.assertNotIn("\r", formatted)
+        self.assertIn("kann nicht gestartet werden", formatted)
+        self.assertIn("ServiceStartFailed", formatted)
+        self.assertNotIn("In Zeile:1", formatted)
+
+
 if __name__ == "__main__":
     unittest.main()
 

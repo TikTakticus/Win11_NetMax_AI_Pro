@@ -968,6 +968,154 @@ class TestForensicDnsHardening(unittest.TestCase):
             self.assertIn("-ServerAddresses @('2620:fe::fe')", joined)
 
 
+class TestLog4DoHBootstrapAndPreflightFixes(unittest.TestCase):
+    """Regressionstests fuer netmax_wg_4.log: DoH-Bootstrap-IP, SERVFAIL-Logging & Pre-Flight-Gate."""
+
+    @staticmethod
+    def _build_a_response(query_packet: bytes, ipv4: str = "93.184.216.34", ttl: int = 120) -> bytes:
+        parsed = eh.parse_dns_query(query_packet)
+        assert parsed is not None
+        tx_id, req_flags, _qname, _qtype, qclass, q_end = parsed
+        question = query_packet[12:q_end]
+        header = struct.pack("!HHHHHH", tx_id, 0x8180 | (req_flags & 0x0100), 1, 1, 0, 0)
+        rdata = socket.inet_aton(ipv4)
+        answer = struct.pack("!HHHIH", 0xC00C, 1, qclass, ttl, len(rdata)) + rdata
+        return header + question + answer
+
+    def test_doh_pinned_bootstrap_never_calls_system_dns(self) -> None:
+        resolver = eh.EncryptedUpstreamResolver(eh.UpstreamProvider.QUAD9_DOH)
+        q = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x2468)
+        fake_resp = self._build_a_response(q)
+        captured: list[tuple[str, str, str]] = []
+
+        def fake_h2(connect_ip: str, sni_host: str, query_packet: bytes, path: str = "/dns-query", **_kw):
+            captured.append((connect_ip, sni_host, path))
+            return fake_resp, ""
+
+        try:
+            with (
+                mock.patch.object(
+                    socket,
+                    "getaddrinfo",
+                    side_effect=AssertionError("System-DNS darf beim DoH-Bootstrap niemals aufgerufen werden!"),
+                ),
+                mock.patch.object(eh, "post_doh_http2_pinned", side_effect=fake_h2),
+            ):
+                resp = resolver.resolve(q)
+            self.assertIsNotNone(resp)
+            assert resp is not None
+            self.assertEqual(struct.unpack("!H", resp[2:4])[0] & 0x000F, 0)
+            self.assertEqual(captured, [("9.9.9.9", "dns.quad9.net", "/dns-query")])
+        finally:
+            resolver.close()
+
+        # Zusaetzlich pruefen: _PinnedIpHttpsConnection verbindet direkt per IP + TLS-SNI ohne getaddrinfo
+        fake_raw = mock.MagicMock()
+        fake_tls = mock.MagicMock()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_tls
+        conn = eh._PinnedIpHttpsConnection(
+            connect_ip="9.9.9.9",
+            sni_host="dns.quad9.net",
+            port=443,
+            timeout=2.0,
+            context=fake_ctx,
+        )
+        with (
+            mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("Kein getaddrinfo!")),
+            mock.patch.object(socket, "create_connection", return_value=fake_raw) as mock_create,
+        ):
+            conn.connect()
+        mock_create.assert_called_once_with(("9.9.9.9", 443), 2.0)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_raw, server_hostname="dns.quad9.net")
+
+    def test_servfail_rcode2_logs_explicit_upstream_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _MemLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("INFO", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("WARN", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("ERROR", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("OK", msg))
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_MemLogger())
+            q = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x3579)
+            err_msg = "HTTP 505 HTTP Version Not Supported von 9.9.9.9:443 (dns.quad9.net)"
+            with mock.patch.object(svc.upstream._https_pool, "post_doh_pinned", return_value=(None, err_msg)):
+                # post_doh_pinned setzt last_error im echten Pfad -> hier per side_effect nachbilden
+                def _fail_pinned(*_a, **_kw):
+                    svc.upstream._https_pool.last_error = err_msg
+                    return None, err_msg
+
+                with mock.patch.object(svc.upstream._https_pool, "post_doh_pinned", side_effect=_fail_pinned):
+                    resp = svc.handle_dns_packet(q)
+
+            self.assertEqual(struct.unpack("!H", resp[2:4])[0] & 0x000F, 2)  # SERVFAIL
+            joined = "\n".join(m for _lvl, m in logs)
+            self.assertIn("SERVFAIL (RCODE=2)", joined)
+            self.assertIn("HTTP 505", joined)
+
+    def test_start_aborts_before_switching_adapter_dns_when_upstream_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+
+            def _always_fail(_pkt: bytes) -> None:
+                svc.upstream.last_error = "Simulierter DoH-Timeout zu 9.9.9.9:443"
+                return None
+
+            with (
+                mock.patch.object(svc.upstream, "resolve", side_effect=_always_fail),
+                mock.patch.object(svc.recovery, "backup_and_apply_localhost_dns") as mock_apply_dns,
+            ):
+                ok, msg = svc.start(bind_adapters=["Ethernet"])
+
+            self.assertFalse(ok)
+            self.assertIn("RCODE=2", msg)
+            self.assertIn("Simulierter DoH-Timeout", msg)
+            mock_apply_dns.assert_not_called()
+            self.assertFalse(svc.get_stats().running)
+
+    def test_start_switches_adapter_dns_only_after_preflight_example_com_rcode0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+            with (
+                mock.patch.object(
+                    svc.upstream,
+                    "resolve",
+                    side_effect=lambda pkt: self._build_a_response(pkt),
+                ),
+                mock.patch.object(
+                    svc.recovery,
+                    "backup_and_apply_localhost_dns",
+                    return_value=(True, "Adapter-DNS auf 127.0.0.1 gesetzt"),
+                ) as mock_apply_dns,
+            ):
+                ok, msg = svc.start(bind_adapters=["Ethernet"])
+            try:
+                self.assertTrue(ok, msg)
+                mock_apply_dns.assert_called_once_with(["Ethernet"])
+            finally:
+                svc.stop(restore_dns=False)
+
+    def test_example_com_allowed_in_strict_mode_and_labels_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            svc.set_mode(eh.BlackholeMode.STRICT)
+            action, source, _reason, _ai = svc.evaluate_domain("example.com")
+            self.assertEqual(action, "ALLOWED")
+            self.assertEqual(source, "whitelist")
+            self.assertEqual(eh.MODE_LABELS[eh.BlackholeMode.STRICT], "Strikt (Aggressiv)")
+            self.assertNotIn("KI-Strikt", eh.MODE_LABELS[eh.BlackholeMode.STRICT])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -2028,6 +2028,7 @@ class NetMaxEngine:
         self._last_synced_active_tunnel: str = ""
         self._handshake_hint_logged: bool = False
         self._warned_external_tunnels: Set[str] = set()
+        self._warned_watchdog_skips: Set[Tuple[str, str]] = set()
         self.tx_rollback = TransactionalRollbackEngine(
             snapshots_dir=self.config.path.parent / "snapshots",
             app_dir=APP_DIR,
@@ -2935,15 +2936,19 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
         try:
             data = json.loads(raw)
             if isinstance(data, dict):
+                rss_missing_key = "RssEnabled" not in data
                 rss_val = data.get("RssEnabled")
                 if isinstance(rss_val, bool):
                     info["rss"] = "Enabled" if rss_val else "Disabled"
+                elif rss_val is None and not rss_missing_key:
+                    # Normalfall bei vielen Consumer-Realtek-GbE-Treibern ohne RSS-Unterstuetzung
+                    info["rss"] = "nicht unterstützt / deaktiviert"
                 elif rss_val is not None and str(rss_val).strip():
                     info["rss"] = str(rss_val).strip()
                 auto_val = str(data.get("AutoTuning") or "").strip()
                 if auto_val:
                     info["tcp_autotuning"] = auto_val
-                if info["rss"] == "unbekannt" or info["tcp_autotuning"] == "unbekannt":
+                if rss_missing_key or info["tcp_autotuning"] == "unbekannt":
                     self.logger.warn(
                         f"[Diagnose] Unvollstaendige RSS/TCP-JSON-Daten fuer '{nic_name}': {raw}"
                     )
@@ -3461,6 +3466,34 @@ foreach ($n in $nics) {
                 f"[{context}] Fremd-VPN-Dienst '{tunnel_name}' erkannt – wird von Win11 NetMax AI NICHT automatisch beendet "
                 "oder umgeschrieben (zum manuellen Verwalten bitte explizit im Dropdown auswaehlen)."
             )
+
+    def _warn_watchdog_skip_once(self, tunnel_name: str, reason: str) -> None:
+        """Protokolliert Watchdog-Schutz-Hinweise mit sauber getrenntem Tunnelnamen und Grund."""
+        clean_name = (tunnel_name or "").strip()
+        clean_reason = (reason or "").strip()
+        key = (clean_name.casefold(), clean_reason)
+        if key not in self._warned_watchdog_skips:
+            self._warned_watchdog_skips.add(key)
+            self.logger.warn(
+                f"[Watchdog-Schutz] Tunnel '{clean_name}' übersprungen – {clean_reason}"
+            )
+
+    @staticmethod
+    def _format_single_line_ps_error(err: str) -> str:
+        """Kuerzt mehrzeilige PowerShell-Service-Stacktraces auf Erste-Zeile + FullyQualifiedErrorId."""
+        lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
+        if not lines:
+            return "Unbekannter Dienstfehler"
+        first_line = lines[0]
+        fqid = ""
+        for ln in lines[1:]:
+            if "FullyQualifiedErrorId" in ln:
+                parts = ln.split(":", 1)
+                fqid = parts[1].strip() if len(parts) == 2 else ln
+                break
+        if fqid and fqid not in first_line:
+            return f"{first_line} ({fqid})"
+        return first_line
 
     def get_selected_tunnel(self) -> Optional[TunnelInfo]:
         tunnels = self.discover_tunnels()
@@ -4431,7 +4464,8 @@ Write-Output 'SERVICE_STARTED'
                         self.state.wg_label = f"Dienst fehlt ({tunnel_name})"
                         return False
                     if rc != 0:
-                        self.logger.error(f"Start/Neustart von '{svc}' fehlgeschlagen: {err}")
+                        short_err = self._format_single_line_ps_error(err)
+                        self.logger.error(f"Start/Neustart von '{svc}' fehlgeschlagen: {short_err}")
                         self.state.wg_status = "ERR"
                         self.state.wg_label = f"Fehler ({tunnel_name})"
                         return False
@@ -4962,11 +4996,12 @@ Register-ScheduledTask `
 
         return self.state
 
-    def _get_watchdog_reconnect_skip_reason(self, tunnel: TunnelInfo) -> Optional[str]:
+    def _get_watchdog_reconnect_skip_reason(self, tunnel: TunnelInfo) -> Optional[Tuple[str, str]]:
         """
         Prüft vor einem Watchdog-Reconnect, ob der Tunnel mangels gültigem [Peer]-Endpoint
         (Server-Config) oder wegen erkanntem NAT-Loopback (Endpoint == lokales Gateway)
         gar nicht sinnvoll per Auto-Reconnect wiederhergestellt werden kann.
+        Liefert sauber getrenntes Tuple (tunnel_name, reason) oder None.
         """
         local_gw = (self.state.nic_gateway or "").strip() or (self.detect_default_gateway() or "")
         endpoint_host = ""
@@ -4976,7 +5011,7 @@ Register-ScheduledTask `
                 conf_text = tunnel.conf_path.read_text(encoding="utf-8", errors="replace")
                 valid_cfg, valid_reason = validate_client_config(conf_text, local_gateway=local_gw or None)
                 if not valid_cfg:
-                    return valid_reason
+                    return (tunnel.name, valid_reason)
                 model = parse_wg_conf_full(conf_text, tunnel.conf_path)
                 endpoint_host = (model.endpoint_host or "").strip()
             except Exception:
@@ -4990,7 +5025,10 @@ Register-ScheduledTask `
 
         if endpoint_host and local_gw:
             if endpoint_host == local_gw:
-                return f"NAT-Loopback erkannt (Endpoint {endpoint_host} == lokales Gateway {local_gw})"
+                return (
+                    tunnel.name,
+                    f"NAT-Loopback erkannt (Endpoint {endpoint_host} == lokales Gateway {local_gw})",
+                )
             try:
                 ipaddress.ip_address(endpoint_host)
             except ValueError:
@@ -4998,7 +5036,8 @@ Register-ScheduledTask `
                     resolved = socket.gethostbyname(endpoint_host)
                     if resolved == local_gw:
                         return (
-                            f"NAT-Loopback erkannt (Endpoint '{endpoint_host}' löst auf lokales Gateway {local_gw} auf)"
+                            tunnel.name,
+                            f"NAT-Loopback erkannt (Endpoint '{endpoint_host}' löst auf lokales Gateway {local_gw} auf)",
                         )
                 except Exception:
                     pass
@@ -5025,10 +5064,10 @@ Register-ScheduledTask `
                 return
 
             # Schutz vor sinnlosen Reconnects bei Server-Config, fehlendem Endpoint oder NAT-Loopback
-            skip_reason = self._get_watchdog_reconnect_skip_reason(tunnel)
-            if skip_reason:
-                self._warn_external_tunnel_once(f"{tunnel.name}:{skip_reason}", "Watchdog-Schutz")
-                self.logger.info(f"[Watchdog] Reconnect für '{tunnel.name}' übersprungen: {skip_reason}")
+            skip_info = self._get_watchdog_reconnect_skip_reason(tunnel)
+            if skip_info:
+                skip_tunnel_name, skip_reason = skip_info
+                self._warn_watchdog_skip_once(skip_tunnel_name, skip_reason)
                 return
 
             ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
@@ -5469,7 +5508,7 @@ LEXICON_ENTRIES: List[Tuple[str, str, str, str]] = [
         "Rein lesend (gefahrlos). Ändert keine Windows-Einstellungen.",
     ),
     (
-        "Event Horizon AI DNS-Blackhole (127.0.0.1:53 & Port-53-Fail-Safe)",
+        "Event Horizon DNS-Filter (127.0.0.1:53 & Port-53-Fail-Safe)",
         "100 % lokaler UDP/TCP-DNS-Resolver ohne Root-Zertifikat (Zero-MITM). Blockiert Werbung, Tracker, CNAME-Cloaking "
         "und DGA-Malware, unterstützt DoH-Upstreams (Quad9, Mullvad, Cloudflare, WireGuard-DNS) und erkennt Port-53-Konflikte automatisch.",
         "Adminrechte: Ja (für Port 53 & Windows-DNS-Umleitung) | WireGuard: Optional",
@@ -6544,7 +6583,7 @@ class NetMaxDashboardApp(ctk.CTk):
         for i in range(4):
             ctrl_row.grid_columnconfigure(i, weight=1, uniform="wg_ctrl")
 
-        ctk.CTkButton(
+        self.btn_wg_start = ctk.CTkButton(
             ctrl_row,
             text="Start",
             fg_color=C_SUCCESS,
@@ -6553,9 +6592,10 @@ class NetMaxDashboardApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             height=36,
             command=lambda: self._on_wg_action("start"),
-        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        )
+        self.btn_wg_start.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
-        ctk.CTkButton(
+        self.btn_wg_stop = ctk.CTkButton(
             ctrl_row,
             text="Stop",
             fg_color=C_DANGER,
@@ -6564,9 +6604,10 @@ class NetMaxDashboardApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             height=36,
             command=lambda: self._on_wg_action("stop"),
-        ).grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        )
+        self.btn_wg_stop.grid(row=0, column=1, sticky="ew", padx=(0, 6))
 
-        ctk.CTkButton(
+        self.btn_wg_restart = ctk.CTkButton(
             ctrl_row,
             text="Neustart",
             fg_color=C_ACCENT,
@@ -6575,7 +6616,8 @@ class NetMaxDashboardApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             height=36,
             command=lambda: self._on_wg_action("restart"),
-        ).grid(row=0, column=2, sticky="ew", padx=(0, 6))
+        )
+        self.btn_wg_restart.grid(row=0, column=2, sticky="ew", padx=(0, 6))
 
         ctk.CTkButton(
             ctrl_row,
@@ -8538,13 +8580,45 @@ class NetMaxDashboardApp(ctk.CTk):
             self.txt_eh_feed.insert("1.0", "\n".join(lines) + "\n")
             self.txt_eh_feed.configure(state="disabled")
 
+    def _set_eh_buttons_busy(self, busy: bool) -> None:
+        """Sperrt/entsperrt Event-Horizon-Aktionsbuttons auf dem UI-Thread gegen Doppelklick-Spam."""
+        state = "disabled" if busy else "normal"
+        for attr in ("btn_eh_start", "btn_eh_stop", "btn_eh_pause"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                try:
+                    btn.configure(state=state)
+                except Exception:
+                    pass
+
+    def _set_wg_buttons_busy(self, busy: bool) -> None:
+        """Sperrt/entsperrt WireGuard- und Transaktions-Buttons auf dem UI-Thread gegen Doppelklick-Spam."""
+        state = "disabled" if busy else "normal"
+        for attr in (
+            "btn_wg_start",
+            "btn_wg_stop",
+            "btn_wg_restart",
+            "btn_master_start",
+            "btn_apply_mtu_now",
+            "btn_rollback",
+        ):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                try:
+                    btn.configure(state=state)
+                except Exception:
+                    pass
+
     def _on_eh_start(self) -> None:
-        if not self._require_admin_guard("Event Horizon AI DNS-Blackhole starten (Port 53 & lokales DNS-Backup)"):
+        if not self._require_admin_guard("Event Horizon DNS-Filter starten (Port 53 & lokales DNS-Backup)"):
             return
+        self._set_eh_buttons_busy(True)
 
         def job() -> None:
-            if not self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_start"):
+            acquired = self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_start")
+            if not acquired:
                 self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Start übersprungen.")
+                self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
                 return
             try:
                 adapters: List[str] = []
@@ -8651,19 +8725,25 @@ class NetMaxDashboardApp(ctk.CTk):
                 self._schedule_ui(self._update_event_horizon_ui)
             finally:
                 self.engine.op_lock.release()
+                self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
 
         self._run_async(job)
 
     def _on_eh_stop(self) -> None:
+        self._set_eh_buttons_busy(True)
+
         def job() -> None:
-            if not self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_stop"):
+            acquired = self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_stop")
+            if not acquired:
                 self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Stop übersprungen.")
+                self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
                 return
             try:
                 self.engine.event_horizon.stop(restore_dns=True)
                 self._schedule_ui(self._update_event_horizon_ui)
             finally:
                 self.engine.op_lock.release()
+                self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
 
         self._run_async(job)
 
@@ -8989,7 +9069,15 @@ class NetMaxDashboardApp(ctk.CTk):
         if not self._require_admin_guard("Alles jetzt starten (Diagnose + VPN)"):
             return
         self._save_toggles()
-        self._run_async(lambda: self.engine.run_full_boot_sequence(force_restart_vpn=True))
+        self._set_wg_buttons_busy(True)
+
+        def job() -> None:
+            try:
+                self.engine.run_full_boot_sequence(force_restart_vpn=True)
+            finally:
+                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
+
+        self._run_async(job)
 
     def _on_safe_rollback(self) -> None:
         if not self._require_admin_guard("Transaktionales Rollback"):
@@ -9003,7 +9091,15 @@ class NetMaxDashboardApp(ctk.CTk):
         )
         if not confirm:
             return
-        self._run_async(self.engine.run_safe_rollback)
+        self._set_wg_buttons_busy(True)
+
+        def job() -> None:
+            try:
+                self.engine.run_safe_rollback()
+            finally:
+                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
+
+        self._run_async(job)
 
     def _on_export_emergency_script(self) -> None:
         def job() -> None:
@@ -9037,10 +9133,12 @@ class NetMaxDashboardApp(ctk.CTk):
         if not tunnel or tunnel in ("Suche...", "Kein Tunnel gefunden"):
             self.logger.warn("Kein gültiger WireGuard-Tunnel ausgewählt.")
             return
+        self._set_wg_buttons_busy(True)
 
         def job() -> None:
             if not self.engine.op_lock.acquire(blocking=False):
                 self.logger.warn("Ein Vorgang läuft bereits – bitte kurz warten.")
+                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
                 return
             try:
                 if action == "stop":
@@ -9057,6 +9155,7 @@ class NetMaxDashboardApp(ctk.CTk):
                         self.engine.refresh_external_ip()
             finally:
                 self.engine.op_lock.release()
+                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
 
         self._run_async(job)
 
@@ -9080,9 +9179,12 @@ class NetMaxDashboardApp(ctk.CTk):
         self._run_async(job)
 
     def _on_apply_mtu_now(self) -> None:
+        self._set_wg_buttons_busy(True)
+
         def job() -> None:
             if not self.engine.op_lock.acquire(blocking=False, op_name="apply_mtu_now"):
                 self.logger.warn("Ein anderer Vorgang läuft bereits – MTU-Anpassung übersprungen.")
+                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
                 return
             try:
                 tunnel = self.engine.get_selected_tunnel()
@@ -9096,6 +9198,7 @@ class NetMaxDashboardApp(ctk.CTk):
                     self.logger.warn(f"[{tunnel.name}] {msg}")
             finally:
                 self.engine.op_lock.release()
+                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
 
         self._run_async(job)
 
