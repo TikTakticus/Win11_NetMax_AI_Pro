@@ -7,6 +7,16 @@
 !README.md
 !LICENSE
 
+# AI Studio Web-Vorschau (ohne node_modules / dist)
+!package.json
+!index.html
+!vite.config.ts
+!tsconfig.json
+!src/
+!src/main.tsx
+!src/App.tsx
+!src/index.css
+
 !win11-netmax-ai-edition/
 !win11-netmax-ai-edition/.gitignore
 !win11-netmax-ai-edition/README.md

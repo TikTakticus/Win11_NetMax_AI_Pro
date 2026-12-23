@@ -2726,8 +2726,8 @@ class EventHorizonDnsService:
 
     def reset_ai_model(self) -> Tuple[bool, str]:
         self.ai.online_model.reset()
-        self._log("warn", "Selbstlernendes Online-KI-Modell auf Werkskalibrierung zurückgesetzt.")
-        return True, "KI-Modell auf Werkskalibrierung zurückgesetzt."
+        self._log("info", "Lokale Event-Horizon-Filterbewertung auf Standardwerte zurückgesetzt.")
+        return True, "Lokale Filterbewertung auf Standardwerte zurückgesetzt."
 
     def optimize_model_qubo(self) -> Tuple[List[int], float]:
         return self.ai.online_model.optimize_qubo_sync()
@@ -3256,9 +3256,8 @@ class EventHorizonDnsService:
 
         self._log(
             "ok",
-            f"Event Horizon Self-Learning AI DNS-Blackhole aktiv auf {self.bind_host}:{self.bind_port} "
-            f"(Modus: {MODE_LABELS[self.mode]}, Upstream: {UPSTREAM_LABELS[self.upstream.provider]}, "
-            f"KI-Samples: {self.ai.online_model.samples_learned}){adapter_note}",
+            f"Event Horizon DNS-Filter aktiv auf {self.bind_host}:{self.bind_port} "
+            f"(Modus: {MODE_LABELS[self.mode]}, Upstream: {UPSTREAM_LABELS[self.upstream.provider]}){adapter_note}",
         )
         return True, f"Event Horizon aktiv auf {self.bind_host}:{self.bind_port}{adapter_note}"
 
@@ -3467,7 +3466,7 @@ class EventHorizonDnsService:
 
 
 def run_self_test() -> int:
-    print(f"=== Event Horizon Self-Learning AI Selbsttest (v{EVENT_HORIZON_VERSION}) ===")
+    print(f"=== Event Horizon DNS-Filter Selbsttest (v{EVENT_HORIZON_VERSION}) ===")
     with tempfile.TemporaryDirectory() as tmp:
         svc = EventHorizonDnsService(state_dir=Path(tmp))
 
@@ -3522,7 +3521,7 @@ def run_self_test() -> int:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Event Horizon Self-Learning AI DNS-Blackhole")
+    parser = argparse.ArgumentParser(description="Event Horizon Lokaler DNS-Filter")
     parser.add_argument("--selftest", action="store_true", help="Fuehrt den lokalen Online-ML-/QiML-Selbsttest aus.")
     args = parser.parse_args()
     if args.selftest:

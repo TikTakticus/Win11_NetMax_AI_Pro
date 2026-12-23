@@ -1698,9 +1698,10 @@ def build_scientific_report(
     endpoint_latency: Optional[LatencyStats],
     dns_checks: List[DnsCheckItem],
     dns_leak_warning: str,
+    live_model: Optional[WgConfigModel] = None,
 ) -> ScientificAnalysisReport:
     """Erstellt die vollständige wissenschaftliche Vorher/Nachher-Auswertung inkl. Score & Maskierung."""
-    model = parse_wg_conf_full(conf_text, conf_path) if conf_text and not is_dpapi_only else None
+    model = parse_wg_conf_full(conf_text, conf_path) if conf_text and not is_dpapi_only else live_model
     recommended_mtu = pmtud.optimal_tunnel_mtu
     recommended_ka = OPTIMAL_KEEPALIVE_SEC
     diffs: List[OptimizationDiffItem] = []
@@ -2901,31 +2902,59 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
         if not is_windows():
             return info
         ps_diag = (
-            f"$r = Get-NetAdapterRss -Name {ps_quote(nic_name)} -ErrorAction SilentlyContinue; "
-            "$t = Get-NetTCPSetting -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            f"$nic = Get-NetAdapter -Name {ps_quote(nic_name)} -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "$r = $null; "
+            "if ($nic) { "
+            "  $r = Get-NetAdapterRss -ErrorAction SilentlyContinue | "
+            "    Where-Object { $_.ifIndex -eq $nic.ifIndex -or $_.Name -eq $nic.Name } | Select-Object -First 1 "
+            "} else { "
+            f"  $r = Get-NetAdapterRss -Name {ps_quote(nic_name)} -ErrorAction SilentlyContinue | Select-Object -First 1 "
+            "}; "
+            "$t = Get-NetTCPSetting -SettingName Internet -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if (-not $t) { "
+            "  $t = Get-NetTCPSetting -ErrorAction SilentlyContinue | "
+            "    Where-Object { $_.AutoTuningLevelLocal } | Select-Object -First 1 "
+            "}; "
             "[PSCustomObject]@{ "
-            "RssEnabled = if ($r) { [bool]$r.Enabled } else { $null }; "
-            "AutoTuning = if ($t -and $t.AutoTuningLevelLocal) { [string]$t.AutoTuningLevelLocal } else { '' } "
+            "RssEnabled = if ($r -and $null -ne $r.Enabled) { [bool]$r.Enabled } else { $null }; "
+            "AutoTuning = if ($t -and $null -ne $t.AutoTuningLevelLocal) { [string]$t.AutoTuningLevelLocal } else { '' } "
             "} | ConvertTo-Json -Compress"
         )
-        rc, out, _ = run_powershell(ps_diag, timeout=10)
-        if rc == 0 and out.strip():
-            raw = out.strip()
-            try:
-                data = json.loads(raw)
-                if isinstance(data, dict):
-                    rss_val = data.get("RssEnabled")
-                    if isinstance(rss_val, bool):
-                        info["rss"] = "Enabled" if rss_val else "Disabled"
-                    auto_val = str(data.get("AutoTuning") or "").strip()
-                    if auto_val:
-                        info["tcp_autotuning"] = auto_val
-                    return info
-            except Exception:
-                # Fallback falls gemocktes/vereinfachtes PowerShell-Output nur Enabled/Disabled liefert
-                first_line = raw.splitlines()[0].strip()
-                if first_line in ("Enabled", "Disabled"):
-                    info["rss"] = first_line
+        rc, out, err = run_powershell(ps_diag, timeout=10)
+        if rc != 0:
+            self.logger.warn(
+                f"[Diagnose] RSS/TCP-Abfrage fehlgeschlagen (rc={rc}): {(err or out or 'Keine Ausgabe').strip()}"
+            )
+            return info
+        raw = (out or "").strip()
+        if not raw:
+            self.logger.warn(
+                f"[Diagnose] RSS/TCP-Abfrage lieferte leere Ausgabe (stderr={(err or '').strip()!r})."
+            )
+            return info
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                rss_val = data.get("RssEnabled")
+                if isinstance(rss_val, bool):
+                    info["rss"] = "Enabled" if rss_val else "Disabled"
+                elif rss_val is not None and str(rss_val).strip():
+                    info["rss"] = str(rss_val).strip()
+                auto_val = str(data.get("AutoTuning") or "").strip()
+                if auto_val:
+                    info["tcp_autotuning"] = auto_val
+                if info["rss"] == "unbekannt" or info["tcp_autotuning"] == "unbekannt":
+                    self.logger.warn(
+                        f"[Diagnose] Unvollstaendige RSS/TCP-JSON-Daten fuer '{nic_name}': {raw}"
+                    )
+                return info
+            self.logger.warn(f"[Diagnose] Unerwartetes RSS/TCP-JSON-Format: {raw}")
+        except Exception as exc:
+            first_line = raw.splitlines()[0].strip()
+            if first_line in ("Enabled", "Disabled"):
+                info["rss"] = first_line
+            else:
+                self.logger.warn(f"[Diagnose] RSS/TCP-JSON-Parsing fehlgeschlagen ({type(exc).__name__}: {exc}): {raw!r}")
         return info
 
     def run_stage2_nic_tuning(self) -> Optional[Dict[str, Any]]:
@@ -3452,12 +3481,13 @@ foreach ($n in $nics) {
                 )
         return chosen
 
-    def get_interface_mtu(self, tunnel_name: str) -> Optional[int]:
-        """Liest die aktuelle Live-IPv4-MTU des aktiven WireGuard-/Wintun-Interfaces."""
+    def get_interface_mtu(self, tunnel_name: str, address_family: str = "IPv4") -> Optional[int]:
+        """Liest die aktuelle Live-MTU (IPv4 oder IPv6) des aktiven WireGuard-/Wintun-Interfaces."""
         if not is_windows():
             return None
+        af = "IPv6" if str(address_family).upper() == "IPV6" else "IPv4"
         ps = f"""
-$if = Get-NetIPInterface -InterfaceAlias {ps_quote(tunnel_name)} -AddressFamily IPv4 -ErrorAction SilentlyContinue
+$if = Get-NetIPInterface -InterfaceAlias {ps_quote(tunnel_name)} -AddressFamily {af} -ErrorAction SilentlyContinue
 if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
 """
         rc, out, _ = run_powershell(ps, timeout=10)
@@ -3489,6 +3519,7 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         Setzt MTU unterbrechungsfrei (Hot-Apply) direkt am aktiven WireGuardNT-/Wintun-Interface
         via netsh (mit Set-NetIPInterface-Fallback) fuer IPv4 und – falls aktiv – IPv6.
         Erfordert Administratorrechte; stoppt oder startet den Tunnel NIEMALS neu.
+        Ueberspringt alle Schreibbefehle (No-Op), wenn IPv4 und IPv6 bereits optimal sind.
         """
         mtu_val = self.get_target_mtu() if target_mtu is None else max(WG_MTU_MIN_FLOOR, min(1440, int(target_mtu)))
         if not is_windows():
@@ -3496,11 +3527,24 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         if not is_admin():
             return False, "Administratorrechte erforderlich für Live-MTU-Anpassung auf Adapter-Ebene."
 
-        current = self.get_interface_mtu(tunnel_name)
-        ipv4_ok = current == mtu_val
-        ipv4_err = ""
+        current_v4 = self.get_interface_mtu(tunnel_name)
+        current_v6 = self.get_interface_mtu(tunnel_name, address_family="IPv6") if include_ipv6 else None
 
-        if not ipv4_ok:
+        v4_needs_set = current_v4 != mtu_val
+        v6_needs_set = bool(
+            include_ipv6
+            and (
+                (current_v6 is not None and current_v6 != mtu_val)
+                or (current_v4 is None and current_v6 is None)
+            )
+        )
+
+        if not v4_needs_set and not v6_needs_set:
+            return True, f"Live-Interface-MTU für '{tunnel_name}' ist bereits optimal ({mtu_val})."
+
+        ipv4_ok = not v4_needs_set
+        ipv4_err = ""
+        if v4_needs_set:
             netsh_exe = find_system_tool("netsh.exe")
             cmd_v4 = [
                 str(netsh_exe) if netsh_exe else "netsh.exe",
@@ -3516,7 +3560,6 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             if rc == 0:
                 ipv4_ok = True
             else:
-                # Fallback ueber PowerShell Set-NetIPInterface (IP Helper API)
                 ps_v4 = (
                     f"Set-NetIPInterface -InterfaceAlias {ps_quote(tunnel_name)} "
                     f"-AddressFamily IPv4 -NlMtuBytes {mtu_val} -ErrorAction Stop"
@@ -3530,8 +3573,8 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         if not ipv4_ok:
             return False, f"Live-MTU-Anpassung für '{tunnel_name}' fehlgeschlagen: {ipv4_err}"
 
-        ipv6_note = ""
-        if include_ipv6:
+        ipv6_changed = False
+        if v6_needs_set:
             netsh_exe = find_system_tool("netsh.exe")
             cmd_v6 = [
                 str(netsh_exe) if netsh_exe else "netsh.exe",
@@ -3545,7 +3588,7 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             ]
             rc6, _, _ = run_cmd(cmd_v6, timeout=10)
             if rc6 == 0:
-                ipv6_note = " + IPv6"
+                ipv6_changed = True
             else:
                 ps_v6 = (
                     f"$if6 = Get-NetIPInterface -InterfaceAlias {ps_quote(tunnel_name)} "
@@ -3555,14 +3598,25 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 )
                 rc6_ps, _, _ = run_powershell(ps_v6, timeout=10)
                 if rc6_ps == 0:
-                    ipv6_note = " + IPv6"
+                    ipv6_changed = True
 
-        if current == mtu_val and not ipv6_note:
+        if not v4_needs_set and not ipv6_changed:
             return True, f"Live-Interface-MTU für '{tunnel_name}' ist bereits optimal ({mtu_val})."
+
+        family_lbl = (
+            "IPv4 + IPv6"
+            if (v4_needs_set and ipv6_changed)
+            else ("IPv6" if ipv6_changed else "IPv4")
+        )
+        prev_lbl = (
+            f"{current_v6 or 'Standard'}"
+            if (not v4_needs_set and ipv6_changed)
+            else f"{current_v4 or 'Standard'}"
+        )
         return (
             True,
-            f"Live-Interface-MTU (IPv4{ipv6_note}) für '{tunnel_name}' unterbrechungsfrei auf {mtu_val} gesetzt "
-            f"(vorher: {current or 'Standard'}).",
+            f"Live-Interface-MTU ({family_lbl}) für '{tunnel_name}' unterbrechungsfrei auf {mtu_val} gesetzt "
+            f"(vorher: {prev_lbl}).",
         )
 
     def _tunnel_uses_ipv6(
@@ -3613,7 +3667,6 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             local_gw = (self.state.nic_gateway or "").strip() or self.detect_default_gateway()
             valid_cfg, valid_reason = validate_client_config(original, local_gateway=local_gw)
             if not valid_cfg:
-                self.logger.warn(f"[MTU-Optimizer/{tunnel.name}] {valid_reason}")
                 return False, valid_reason
 
             use_ipv6 = self._tunnel_uses_ipv6(tunnel, conf_text=original)
@@ -3673,6 +3726,89 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         except Exception as exc:
             return False, f"MTU-Optimierung fehlgeschlagen: {exc}"
 
+    def read_live_wg_dump(self, tunnel_name: str) -> Optional[Dict[str, Any]]:
+        """
+        Liest Live-Peer-Daten (Endpoint, AllowedIPs, latest-handshake, Keepalive) fuer laufende
+        WireGuard-Tunnel (inkl. verschluesselter .conf.dpapi-Profile) direkt via 'wg.exe show <tunnel> dump'.
+        """
+        if not tunnel_name:
+            return None
+        wg_cli = self.find_wg_cli()
+        if not wg_cli:
+            return None
+
+        out = ""
+        is_all = False
+        rc, out_one, _ = run_cmd([str(wg_cli), "show", tunnel_name, "dump"], timeout=8)
+        if rc == 0 and out_one.strip():
+            out = out_one
+        else:
+            rc_all, out_all, _ = run_cmd([str(wg_cli), "show", "all", "dump"], timeout=8)
+            if rc_all == 0 and out_all.strip():
+                out = out_all
+                is_all = True
+        if not out:
+            return None
+
+        endpoint_raw = ""
+        endpoint_host = ""
+        endpoint_port: Optional[int] = None
+        endpoint_is_ipv6 = False
+        allowed_ips: List[str] = []
+        latest_handshake = 0
+        persistent_keepalive: Optional[int] = None
+        has_preshared_key = False
+        peer_seen = False
+
+        for line in out.splitlines():
+            cols = line.split("\t")
+            if is_all:
+                if len(cols) < 9 or cols[0].casefold() != tunnel_name.casefold():
+                    continue
+                peer_cols = cols[1:]
+            else:
+                if len(cols) < 8:
+                    continue
+                peer_cols = cols
+            peer_seen = True
+            psk = peer_cols[1].strip()
+            if psk and psk != "(none)":
+                has_preshared_key = True
+            ep = peer_cols[2].strip()
+            if ep and ep != "(none)" and not endpoint_host:
+                endpoint_raw = ep
+                endpoint_host, endpoint_port, endpoint_is_ipv6 = split_endpoint_host_port(ep)
+            aips = peer_cols[3].strip()
+            if aips and aips != "(none)":
+                for item in aips.split(","):
+                    c = item.strip()
+                    if c and c not in allowed_ips:
+                        allowed_ips.append(c)
+            try:
+                hs = int(peer_cols[4].strip())
+                if hs > latest_handshake:
+                    latest_handshake = hs
+            except ValueError:
+                pass
+            ka_raw = peer_cols[7].strip()
+            if ka_raw.isdigit():
+                persistent_keepalive = int(ka_raw)
+
+        if not peer_seen:
+            return None
+
+        return {
+            "endpoint": endpoint_raw,
+            "endpoint_host": endpoint_host,
+            "endpoint_port": endpoint_port,
+            "endpoint_is_ipv6": endpoint_is_ipv6,
+            "allowed_ips": allowed_ips,
+            "has_ipv6_inside": any(is_ipv6_literal_or_cidr(c) for c in allowed_ips),
+            "latest_handshake": latest_handshake,
+            "persistent_keepalive": persistent_keepalive,
+            "has_preshared_key": has_preshared_key,
+        }
+
     def analyze_wireguard_config(
         self,
         conf_path: Optional[Path] = None,
@@ -3708,6 +3844,26 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             is_dpapi_only = True
 
         model = parse_wg_conf_full(conf_text, active_conf_path) if conf_text else None
+        live_dump: Optional[Dict[str, Any]] = None
+        if (is_dpapi_only or model is None or not model.endpoint_host) and tunnel_name:
+            live_dump = self.read_live_wg_dump(tunnel_name)
+            if live_dump:
+                if model is None:
+                    model = WgConfigModel(path=active_conf_path)
+                if not model.endpoint_host and live_dump.get("endpoint_host"):
+                    model.endpoint = str(live_dump["endpoint"])
+                    model.endpoint_host = str(live_dump["endpoint_host"])
+                    model.endpoint_port = live_dump.get("endpoint_port")
+                    model.endpoint_is_ipv6 = bool(live_dump.get("endpoint_is_ipv6"))
+                if not model.allowed_ips and live_dump.get("allowed_ips"):
+                    model.allowed_ips = list(live_dump["allowed_ips"])
+                if live_dump.get("has_ipv6_inside"):
+                    model.has_ipv6_inside = True
+                if model.persistent_keepalive is None and live_dump.get("persistent_keepalive") is not None:
+                    model.persistent_keepalive = live_dump.get("persistent_keepalive")
+                if live_dump.get("has_preshared_key"):
+                    model.has_preshared_key = True
+
         source_label = (
             active_conf_path.name
             if active_conf_path
@@ -3726,6 +3882,10 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         used_fallback_target = False
         if model and model.endpoint_host:
             target_host = model.endpoint_host
+            if is_dpapi_only and live_dump:
+                self.logger.info(
+                    f"[PMTUD] Live-Endpoint aus wg.exe show dump für '{tunnel_name}' gelesen: {model.endpoint}"
+                )
         elif selected_tunnel and selected_tunnel.endpoint:
             target_host, _, _ = split_endpoint_host_port(selected_tunnel.endpoint)
         if not target_host:
@@ -3736,10 +3896,16 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         dual_stack_inside = bool(force_ipv6_reserve or (model and model.has_ipv6_inside))
         if used_fallback_target:
             oh_bytes = WG_OVERHEAD_IPV6 if (ipv6_outer or dual_stack_inside) else WG_OVERHEAD_IPV4
-            self.logger.info(
-                f"[PMTUD] Kein gültiger [Peer]-Endpoint in der Config – verwende Fallback-Referenzziel "
-                f"'{target_host}' ({oh_bytes} B Protokoll-Overhead-Reserve für IPv4/IPv6)."
-            )
+            if is_dpapi_only and tunnel_name:
+                self.logger.info(
+                    f"[PMTUD] Kein Endpoint im laufenden Tunnel '{tunnel_name}' (wg.exe show dump) – "
+                    f"verwende Fallback-Referenzziel '{target_host}' ({oh_bytes} B Protokoll-Overhead-Reserve)."
+                )
+            else:
+                self.logger.info(
+                    f"[PMTUD] Kein gültiger [Peer]-Endpoint in der Config – verwende Fallback-Referenzziel "
+                    f"'{target_host}' ({oh_bytes} B Protokoll-Overhead-Reserve für IPv4/IPv6)."
+                )
 
         # Pruefen, ob aktuell ein WireGuard-Tunnel aktiv ist (Anti-Abwaertsspirale)
         active_tunnels = [t for t in (self.state.tunnels or []) if is_tunnel_active(t)]
@@ -3813,6 +3979,7 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             endpoint_latency=ep_latency,
             dns_checks=dns_checks,
             dns_leak_warning=dns_leak_warning,
+            live_model=model,
         )
         self.logger.ok(
             f"[Audit] Qualitäts-Score: {report.quality_score}/100 | "
@@ -3843,7 +4010,6 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                     existing_conf_text = report.conf_path.read_text(encoding="utf-8", errors="replace")
                     valid_cfg, valid_reason = validate_client_config(existing_conf_text, local_gateway=local_gw)
                     if not valid_cfg:
-                        self.logger.warn(f"[Optimizer] {valid_reason}")
                         return False, valid_reason
 
                 target_tunnel = report.tunnel_name or str(self.config.get("selected_tunnel") or "").strip()
@@ -3972,7 +4138,6 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             local_gw = (self.state.nic_gateway or "").strip() or self.detect_default_gateway()
             valid_cfg, valid_reason = validate_client_config(raw_conf, local_gateway=local_gw)
             if not valid_cfg:
-                self.logger.warn(f"[Profil-Import] {valid_reason}")
                 return False, valid_reason
 
             LOCAL_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
@@ -4818,6 +4983,10 @@ Register-ScheduledTask `
                 pass
         elif tunnel.endpoint:
             endpoint_host, _, _ = split_endpoint_host_port(tunnel.endpoint)
+        elif tunnel.is_dpapi and is_tunnel_active(tunnel):
+            live_dump = self.read_live_wg_dump(tunnel.name)
+            if live_dump:
+                endpoint_host = str(live_dump.get("endpoint_host") or "").strip()
 
         if endpoint_host and local_gw:
             if endpoint_host == local_gw:
@@ -6096,7 +6265,7 @@ class NetMaxDashboardApp(ctk.CTk):
             title_wrap,
             text=(
                 f"v{APP_VERSION}  |  Modus: {'ADMINISTRATOR' if is_admin() else 'LESEMODUS'}  |  "
-                f"Official WireGuard Sync & Self-Learning AI/QiML"
+                f"Official WireGuard Sync & Lokaler DNS-Filter"
             ),
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color=C_MUTED,
@@ -8418,11 +8587,27 @@ class NetMaxDashboardApp(ctk.CTk):
                 # 3-Stufen-Gesundheitstest + 25s Totmannschalter nach scharfer DNS-Umschaltung
                 if is_windows() and adapters and snap_path is not None:
                     bind_port = int(getattr(self.engine.event_horizon, "bind_port", 53) or 53)
+
+                    def _eh_dns_probe() -> Tuple[bool, str]:
+                        ok_d, det_d = probe_uncached_udp_dns(
+                            "127.0.0.1", "example.com", timeout_sec=3.2, port=bind_port
+                        )
+                        if ok_d:
+                            return True, det_d
+                        if bind_port == 53 and "RCODE=" not in det_d:
+                            try:
+                                infos = socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
+                                if infos:
+                                    return True, f"System-Resolver-Fallback OK (example.com -> {infos[0][4][0]})"
+                            except OSError:
+                                pass
+                        return False, det_d
+
                     hc = run_three_stage_health_check(
                         gateway_ip=gw_ip,
-                        check_dns_fn=lambda: probe_uncached_udp_dns(
-                            "127.0.0.1", "example.com", timeout_sec=2.0, port=bind_port
-                        ),
+                        check_dns_fn=_eh_dns_probe,
+                        run_ps_fn=run_powershell,
+                        max_total_sec=10.0,
                     )
                     if not hc.overall_ok:
                         self.logger.error(

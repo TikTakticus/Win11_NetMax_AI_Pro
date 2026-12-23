@@ -41,6 +41,8 @@ import re
 import shutil
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -636,6 +638,102 @@ def probe_tcp_socket(host: str, port: int, timeout_sec: float = 1.8) -> Tuple[bo
         return False, f"TCP {host}:{port} fehlgeschlagen ({exc})"
 
 
+def _no_window_flags() -> int:
+    if sys.platform == "win32":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
+def probe_gateway_reachable(
+    gateway_ip: str,
+    timeout_sec: float = 3.0,
+    run_ps_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+) -> Tuple[bool, str]:
+    """
+    Prueft die Erreichbarkeit des Standard-Gateways ohne TCP/53-Fehlalarme (FRITZ!Box & Heimrouter):
+      1. ICMP-Echo (ping.exe / ping, shell=False)
+      2. ARP / Windows-Neighbor-Cache (Get-NetNeighbor via run_ps_fn oder arp.exe -a)
+      3. Optionaler Fallback auf TCP 80 / 443 (niemals TCP/53 als Abbruchkriterium)
+    """
+    gw = (gateway_ip or "").strip()
+    if not is_valid_host_or_ip(gw):
+        return False, f"Ungueltiges Gateway: {gw}"
+
+    is_win = sys.platform == "win32"
+
+    # 1) ICMP-Echo
+    try:
+        t0 = time.perf_counter()
+        if is_win:
+            ping_exe = shutil.which("ping.exe") or os.path.join(
+                os.environ.get("SystemRoot", r"C:\Windows"), "System32", "ping.exe"
+            )
+            ms_timeout = max(500, min(2500, int(timeout_sec * 600)))
+            cmd = [ping_exe, "-n", "1", "-w", str(ms_timeout), gw]
+        else:
+            sec_timeout = max(1, min(3, int(round(timeout_sec * 0.6))))
+            cmd = [shutil.which("ping") or "ping", "-c", "1", "-W", str(sec_timeout), gw]
+        run_kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": max(1.5, min(4.0, timeout_sec)),
+            "shell": False,
+        }
+        if is_win:
+            run_kwargs["creationflags"] = _no_window_flags()
+        proc = subprocess.run(cmd, **run_kwargs)
+        if proc.returncode == 0:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return True, f"Gateway ICMP {gw} OK ({ms} ms)"
+    except Exception:
+        pass
+
+    # 2) ARP / Neighbor-Cache (erkennt Router auch wenn ICMP temporaer gefiltert wird)
+    if run_ps_fn is not None:
+        try:
+            ps_nbr = (
+                f"$n = Get-NetNeighbor -IPAddress {ps_quote(gw)} -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.State -in @('Reachable','Stale','Delay','Probe','Permanent') } | "
+                "Select-Object -First 1; "
+                "if ($n -and $n.LinkLayerAddress) { Write-Output ($n.State.ToString() + ' ' + $n.LinkLayerAddress) }"
+            )
+            rc_n, out_n, _ = run_ps_fn(ps_nbr, 3)
+            if rc_n == 0 and out_n.strip():
+                return True, f"Gateway ARP/Neighbor {gw} OK ({out_n.strip().splitlines()[0].strip()})"
+        except Exception:
+            pass
+    elif is_win:
+        try:
+            arp_exe = shutil.which("arp.exe") or os.path.join(
+                os.environ.get("SystemRoot", r"C:\Windows"), "System32", "arp.exe"
+            )
+            proc_arp = subprocess.run(
+                [arp_exe, "-a", gw],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.5,
+                shell=False,
+                creationflags=_no_window_flags(),
+            )
+            if proc_arp.returncode == 0 and gw in (proc_arp.stdout or ""):
+                if re.search(r"([0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}", proc_arp.stdout or ""):
+                    return True, f"Gateway ARP-Cache {gw} OK"
+        except Exception:
+            pass
+
+    # 3) Optionaler TCP-80/443-Fallback (niemals TCP/53)
+    for port in (80, 443):
+        ok_tcp, det_tcp = probe_tcp_socket(gw, port, timeout_sec=min(1.2, max(0.5, timeout_sec * 0.4)))
+        if ok_tcp:
+            return True, f"Gateway {det_tcp}"
+
+    return False, f"Gateway {gw} weder per ICMP, ARP/Neighbor noch TCP 80/443 erreichbar"
+
+
 def run_three_stage_health_check(
     gateway_ip: str = "",
     dns_server_to_test: str = "",
@@ -644,12 +742,13 @@ def run_three_stage_health_check(
     check_dns_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     check_external_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
     check_wg_handshake_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+    run_ps_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
     max_total_sec: float = HEALTH_CHECK_MAX_SEC,
 ) -> HealthCheckReport:
     """
-    3-stufiger Konnektivitaets-Selbsttest mit hartem Gesamt-Timeout (5-8 s):
-      Stufe 1: Default-Gateway erreichbar?
-      Stufe 2: Echte uncached DNS-Aufloesung funktionsfaehig?
+    3-stufiger Konnektivitaets-Selbsttest mit hartem Gesamt-Timeout (5-10 s):
+      Stufe 1: Default-Gateway erreichbar? (ICMP -> ARP/Neighbor -> optional TCP 80/443)
+      Stufe 2: Echte uncached UDP-DNS-Aufloesung funktionsfaehig? (mit 1 Retry + System-Fallback)
       Stufe 3: Externe Verbindung (+ aktiver WireGuard-Handshake) funktionsfaehig?
     """
     t_start = time.monotonic()
@@ -659,16 +758,16 @@ def run_three_stage_health_check(
     def _remaining() -> float:
         return max(0.5, deadline - time.monotonic())
 
-    # --- Stufe 1: Gateway ---
+    # --- Stufe 1: Gateway (ICMP -> ARP/Neighbor -> optional TCP 80/443, niemals TCP/53) ---
     s1_t0 = time.perf_counter()
     if check_gateway_fn is not None:
         ok1, det1 = check_gateway_fn()
     elif gateway_ip and is_valid_host_or_ip(gateway_ip):
-        ok1, det1 = probe_tcp_socket(gateway_ip, 80, timeout_sec=min(1.5, _remaining()))
-        if not ok1:
-            ok1, det1 = probe_tcp_socket(gateway_ip, 443, timeout_sec=min(1.5, _remaining()))
-        if not ok1:
-            ok1, det1 = probe_tcp_socket(gateway_ip, 53, timeout_sec=min(1.2, _remaining()))
+        ok1, det1 = probe_gateway_reachable(
+            gateway_ip,
+            timeout_sec=min(3.0, _remaining()),
+            run_ps_fn=run_ps_fn,
+        )
     else:
         ok1, det1 = True, "Kein physisches Gateway angegeben (Stufe 1 uebersprungen)"
     stages.append(HealthCheckStageResult("1_Gateway", bool(ok1), det1, round((time.perf_counter() - s1_t0) * 1000.0, 1)))
@@ -676,22 +775,34 @@ def run_three_stage_health_check(
         total_ms = round((time.monotonic() - t_start) * 1000.0, 1)
         return HealthCheckReport(False, stages, total_ms, f"Gesundheitstest Stufe 1 fehlgeschlagen: {det1}")
 
-    # --- Stufe 2: Uncached DNS ---
+    # --- Stufe 2: Echte UDP-DNS-Anfrage (mit 1 Wiederholung + System-Resolver-Fallback) ---
     s2_t0 = time.perf_counter()
     if check_dns_fn is not None:
         ok2, det2 = check_dns_fn()
-    elif dns_server_to_test:
-        ok2, det2 = probe_uncached_udp_dns(
-            dns_server_to_test,
-            test_domain="example.com",
-            timeout_sec=min(2.2, _remaining()),
-        )
+        if not ok2 and _remaining() > 1.2:
+            ok2_retry, det2_retry = check_dns_fn()
+            if ok2_retry:
+                ok2, det2 = ok2_retry, det2_retry
     else:
+        target_dns = dns_server_to_test or "1.1.1.1"
         ok2, det2 = probe_uncached_udp_dns(
-            "1.1.1.1",
+            target_dns,
             test_domain="example.com",
-            timeout_sec=min(2.2, _remaining()),
+            timeout_sec=min(3.5, _remaining()),
         )
+        if not ok2 and _remaining() > 1.2:
+            ok2, det2 = probe_uncached_udp_dns(
+                target_dns,
+                test_domain="example.com",
+                timeout_sec=min(3.5, _remaining()),
+            )
+        if not ok2 and _remaining() > 0.8:
+            try:
+                infos = socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
+                if infos:
+                    ok2, det2 = True, f"System-Resolver-Fallback OK (example.com -> {infos[0][4][0]})"
+            except OSError:
+                pass
     stages.append(HealthCheckStageResult("2_DNS_Uncached", bool(ok2), det2, round((time.perf_counter() - s2_t0) * 1000.0, 1)))
     if not ok2 or time.monotonic() >= deadline:
         total_ms = round((time.monotonic() - t_start) * 1000.0, 1)

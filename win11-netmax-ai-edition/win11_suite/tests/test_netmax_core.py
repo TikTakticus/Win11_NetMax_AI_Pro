@@ -1623,9 +1623,130 @@ class TestLogAuditElevenFixes(unittest.TestCase):
             finally:
                 engine.logger.close()
 
+    def test_dpapi_tunnel_reads_live_endpoint_and_allowed_ips_via_wg_dump(self) -> None:
+        """Nachfix #2: Fuer .conf.dpapi-Tunnel werden Endpoint & AllowedIPs per wg.exe show <name> dump gelesen."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            dpapi_path = Path(tmpdir) / "wg_config.conf.dpapi"
+            dpapi_path.write_bytes(b"DPAPI_ENCRYPTED_BLOB")
+            tunnel = app.TunnelInfo(
+                name="wg_config",
+                service_name="WireGuardTunnel$wg_config",
+                service_exists=True,
+                service_status="Running",
+                conf_path=dpapi_path,
+                official_conf_path=dpapi_path,
+                is_official=True,
+                is_dpapi=True,
+                wintun_up=True,
+                live_mtu=1360,
+            )
+            pub_a = "A" * 43 + "="
+            pub_b = "B" * 43 + "="
+            psk_val = "C" * 43 + "="
+            wg_dump_out = (
+                f"(hidden)\t{pub_a}\t51820\toff\n"
+                f"{pub_b}\t{psk_val}\t203.0.113.45:51820\t0.0.0.0/0,::/0\t1750000100\t12345\t67890\t25\n"
+            )
+            captured_targets: list[str] = []
+
+            real_pmtud = app.measure_path_mtu_binary_search
+
+            def fake_pmtud(target_host: str, **_kw):
+                captured_targets.append(target_host)
+                return real_pmtud(
+                    target_host=target_host,
+                    dual_stack_inside=True,
+                    probe_fn=lambda _h, sz: sz <= 1464,
+                )
+
+            try:
+                with (
+                    mock.patch.object(engine, "find_wg_cli", return_value=Path(r"C:\Program Files\WireGuard\wg.exe")),
+                    mock.patch.object(app, "run_cmd", return_value=(0, wg_dump_out, "")),
+                    mock.patch.object(engine, "get_selected_tunnel", return_value=tunnel),
+                    mock.patch.object(app, "measure_path_mtu_binary_search", side_effect=fake_pmtud),
+                    mock.patch.object(
+                        app,
+                        "measure_latency_and_jitter",
+                        return_value=app.LatencyStats(host="203.0.113.45", sent=4, received=4, loss_pct=0.0, avg_ms=14.0, jitter_ms=0.8),
+                    ),
+                ):
+                    report = engine.analyze_wireguard_config(tunnel=tunnel)
+                self.assertEqual(captured_targets, ["203.0.113.45"])
+                self.assertIsNotNone(report.config_model)
+                assert report.config_model is not None
+                self.assertEqual(report.config_model.endpoint_host, "203.0.113.45")
+                self.assertEqual(report.config_model.endpoint_port, 51820)
+                self.assertEqual(report.config_model.persistent_keepalive, 25)
+                self.assertTrue(report.config_model.has_preshared_key)
+                self.assertIn("Full-Tunnel", report.tunnel_mode)
+            finally:
+                engine.logger.close()
+
+    def test_apply_live_interface_mtu_skips_set_commands_when_already_optimal(self) -> None:
+        """Nachfix #4: Wenn IPv4 & IPv6 bereits Ziel-MTU haben, werden 0 Set-Befehle ausgefuehrt."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "is_admin", return_value=True),
+                    mock.patch.object(engine, "get_interface_mtu", return_value=1360) as mock_get,
+                    mock.patch.object(app, "run_cmd") as mock_cmd,
+                    mock.patch.object(app, "run_powershell") as mock_ps,
+                ):
+                    ok, msg = engine.apply_live_interface_mtu("wg_config", 1360, include_ipv6=True)
+                self.assertTrue(ok)
+                self.assertIn("ist bereits optimal (1360)", msg)
+                self.assertEqual(mock_get.call_count, 2)
+                mock_cmd.assert_not_called()
+                mock_ps.assert_not_called()
+            finally:
+                engine.logger.close()
+
+    def test_run_readonly_tcp_rss_diagnostics_logs_explicit_error_on_nonzero_rc(self) -> None:
+        """Nachfix #3: Nicht-Null-Exitcode bei RSS/TCP-Diagnose wird explizit ins Log geschrieben."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            log_path = engine.logger.log_path
+            try:
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(app, "run_powershell", return_value=(1, "", "Get-NetAdapterRss failed")),
+                ):
+                    diag = engine.run_readonly_tcp_rss_diagnostics("Ethernet")
+                self.assertEqual(diag["rss"], "unbekannt")
+                self.assertEqual(diag["tcp_autotuning"], "unbekannt")
+            finally:
+                engine.logger.close()
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("rc=1", log_text)
+            self.assertIn("Get-NetAdapterRss failed", log_text)
+
+    def test_event_horizon_logs_no_dead_ai_labels_on_reset(self) -> None:
+        """Nachfix #5: Event Horizon protokolliert keine alten 'Self-Learning AI' / 'KI-Samples'-Labels mehr."""
+        import event_horizon_dns as eh_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logger = app.AppLogger(Path(tmpdir) / "eh_test.log")
+            try:
+                eh = eh_mod.EventHorizonDnsService(
+                    state_dir=Path(tmpdir),
+                    logger=logger,
+                )
+                eh.reset_ai_model()
+            finally:
+                logger.close()
+            joined = (Path(tmpdir) / "eh_test.log").read_text(encoding="utf-8")
+        self.assertNotIn("Online-KI-Modell", joined)
+        self.assertNotIn("Self-Learning AI", joined)
+        self.assertNotIn("KI-Samples", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

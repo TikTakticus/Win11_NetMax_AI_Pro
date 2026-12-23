@@ -382,6 +382,64 @@ class TestHealthCheckDeadMansSwitchAndEmergencyScript(unittest.TestCase):
             self.assertTrue((desktop_dir / "EMERGENCY_ROLLBACK.ps1").exists())
             self.assertTrue((desktop_dir / "Win11NetMaxAI_EMERGENCY_ROLLBACK.bat").exists())
 
+    def test_probe_gateway_reachable_uses_icmp_arp_tcp80_443_and_never_tcp53(self) -> None:
+        # 1) Erfolg ueber ICMP
+        fake_ok = mock.Mock(returncode=0, stdout="Reply", stderr="")
+        with mock.patch.object(tr.subprocess, "run", return_value=fake_ok):
+            ok, det = tr.probe_gateway_reachable("192.168.178.1", timeout_sec=2.0)
+        self.assertTrue(ok)
+        self.assertIn("ICMP", det)
+
+        # 2) ICMP schlaegt fehl -> Fallback auf ARP/Neighbor via run_ps_fn
+        fake_fail = mock.Mock(returncode=1, stdout="", stderr="")
+        with mock.patch.object(tr.subprocess, "run", return_value=fake_fail):
+            ok_arp, det_arp = tr.probe_gateway_reachable(
+                "192.168.178.1",
+                timeout_sec=2.0,
+                run_ps_fn=lambda _ps, _t: (0, "Reachable AA-BB-CC-DD-EE-FF", ""),
+            )
+        self.assertTrue(ok_arp)
+        self.assertIn("ARP/Neighbor", det_arp)
+
+        # 3) ICMP & ARP schlagen fehl -> TCP nur auf 80 & 443, NIEMALS Port 53
+        probed_ports: list[int] = []
+
+        def fake_tcp(host: str, port: int, timeout_sec: float = 1.8):
+            probed_ports.append(port)
+            return False, f"TCP {host}:{port} timeout"
+
+        with (
+            mock.patch.object(tr.subprocess, "run", return_value=fake_fail),
+            mock.patch.object(tr, "probe_tcp_socket", side_effect=fake_tcp),
+        ):
+            ok_none, _det_none = tr.probe_gateway_reachable(
+                "192.168.178.1",
+                timeout_sec=2.0,
+                run_ps_fn=lambda _ps, _t: (0, "", ""),
+            )
+        self.assertFalse(ok_none)
+        self.assertEqual(probed_ports, [80, 443])
+        self.assertNotIn(53, probed_ports)
+
+    def test_three_stage_health_check_stage2_retries_once_and_passes(self) -> None:
+        attempts = {"n": 0}
+
+        def flaky_dns():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return False, "UDP DNS Timeout"
+            return True, "DNS example.com OK (14.2 ms)"
+
+        report = tr.run_three_stage_health_check(
+            check_gateway_fn=lambda: (True, "Gateway ICMP 192.168.178.1 OK (1.0 ms)"),
+            check_dns_fn=flaky_dns,
+            check_external_fn=lambda: (True, "TCP 1.1.1.1:443 OK (12.0 ms)"),
+            max_total_sec=8.0,
+        )
+        self.assertTrue(report.overall_ok)
+        self.assertEqual(attempts["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
+
