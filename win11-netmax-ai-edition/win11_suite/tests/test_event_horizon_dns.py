@@ -789,7 +789,187 @@ class TestScientificHardeningAudit(unittest.TestCase):
             self.assertEqual(sorted(ran), [1, 2])
 
 
+class TestForensicDnsHardening(unittest.TestCase):
+    """Forensik-Audit Regressionstests fuer DNS-Cache, Coalescing, Loopback-Guard, Rate-Limit & DHCP-Restore."""
+
+    @staticmethod
+    def _build_a_response_packet(query_packet: bytes, ipv4: str = "93.184.216.34", ttl: int = 120) -> bytes:
+        parsed = eh.parse_dns_query(query_packet)
+        assert parsed is not None
+        tx_id, req_flags, _qname, _qtype, qclass, q_end = parsed
+        question = query_packet[12:q_end]
+        header = struct.pack("!HHHHHH", tx_id, 0x8180 | (req_flags & 0x0100), 1, 1, 0, 0)
+        rdata = socket.inet_aton(ipv4)
+        answer = struct.pack("!HHHIH", 0xC00C, 1, qclass, ttl, len(rdata)) + rdata
+        return header + question + answer
+
+    def test_dns_response_cache_hit_and_txid_rewrite_and_no_servfail_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            q1 = eh.build_dns_query_packet("example.org", qtype=1, tx_id=0x1111)
+            q2 = eh.build_dns_query_packet("example.org", qtype=1, tx_id=0x2222)
+            resp1 = self._build_a_response_packet(q1, ttl=180)
+
+            upstream_calls = 0
+
+            def fake_resolve(pkt: bytes) -> bytes:
+                nonlocal upstream_calls
+                upstream_calls += 1
+                return resp1
+
+            with mock.patch.object(svc.upstream, "resolve", side_effect=fake_resolve):
+                r1 = svc.handle_dns_packet(q1)
+                r2 = svc.handle_dns_packet(q2)
+
+            self.assertEqual(upstream_calls, 1, "Zweite Query haette aus dem RFC-1035-Cache kommen muessen!")
+            self.assertEqual(struct.unpack("!H", r1[:2])[0], 0x1111)
+            self.assertEqual(struct.unpack("!H", r2[:2])[0], 0x2222)
+            self.assertEqual(svc.get_stats().cache_hits, 1)
+
+            # SERVFAIL darf NICHT gecacht werden
+            q_sf = eh.build_dns_query_packet("broken-upstream.example", qtype=1, tx_id=0x3333)
+            servfail_resp = eh.build_servfail_response(q_sf)
+            svc.response_cache.put("broken-upstream.example", 1, 1, servfail_resp)
+            q_sf2 = eh.build_dns_query_packet("broken-upstream.example", qtype=1, tx_id=0x4444)
+            self.assertIsNone(svc.response_cache.get("broken-upstream.example", 1, 1, q_sf2))
+
+    def test_inflight_query_coalescing_deduplicates_concurrent_upstream_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            q_a = eh.build_dns_query_packet("coalesce-test.example", qtype=1, tx_id=0x0101)
+            q_b = eh.build_dns_query_packet("coalesce-test.example", qtype=1, tx_id=0x0202)
+            entered = eh.threading.Event()
+            release = eh.threading.Event()
+            call_count = 0
+
+            def slow_upstream(pkt: bytes) -> bytes:
+                nonlocal call_count
+                call_count += 1
+                entered.set()
+                release.wait(timeout=2.0)
+                return self._build_a_response_packet(pkt, ttl=90)
+
+            results: list[bytes] = []
+
+            def worker(pkt: bytes) -> None:
+                res = svc._resolve_cached_and_coalesced("coalesce-test.example", 1, 1, pkt)
+                if res is not None:
+                    results.append(res)
+
+            with mock.patch.object(svc.upstream, "resolve", side_effect=slow_upstream):
+                t1 = eh.threading.Thread(target=worker, args=(q_a,))
+                t2 = eh.threading.Thread(target=worker, args=(q_b,))
+                t1.start()
+                self.assertTrue(entered.wait(timeout=1.5))
+                t2.start()
+                eh.time.sleep(0.08)
+                release.set()
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
+
+            self.assertEqual(call_count, 1, "Parallele Queries muessen auf 1 Upstream-Request zusammengefuehrt werden!")
+            self.assertEqual(len(results), 2)
+            tx_ids = {struct.unpack("!H", r[:2])[0] for r in results}
+            self.assertEqual(tx_ids, {0x0101, 0x0202})
+            self.assertGreaterEqual(svc.get_stats().coalesced_queries, 1)
+
+    def test_loopback_guard_and_fritzbox_lan_isolation_never_hit_public_doh(self) -> None:
+        self.assertTrue(eh.is_loopback_or_self_ip("127.0.0.1"))
+        self.assertTrue(eh.is_loopback_or_self_ip("127.0.0.53"))
+        self.assertTrue(eh.is_loopback_or_self_ip("::1"))
+        self.assertTrue(eh.is_loopback_or_self_ip("0.0.0.0"))
+        self.assertTrue(eh.is_loopback_or_self_ip("192.168.178.42", local_ips={"192.168.178.42"}))
+        self.assertFalse(eh.is_loopback_or_self_ip("192.168.178.1", local_ips={"192.168.178.42"}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            # Loopback-IP darf niemals als LAN-DNS akzeptiert werden
+            svc.upstream.set_lan_dns_ip("127.0.0.1")
+            self.assertEqual(svc.upstream.lan_dns_ip, "")
+
+            # Ohne LAN-DNS: fritz.box bekommt sauberes NXDOMAIN und geht NIEMALS an Public DoH!
+            q_fritz = eh.build_dns_query_packet("fritz.box", qtype=1, tx_id=0x5555)
+            with mock.patch.object(
+                svc.upstream, "_resolve_doh", side_effect=AssertionError("LAN-Domain darf niemals an Public DoH gehen!")
+            ):
+                resp_nx = svc.handle_dns_packet(q_fritz)
+            self.assertEqual(struct.unpack("!H", resp_nx[2:4])[0] & 0x000F, 3)  # NXDOMAIN
+
+            # Mit gueltigem FRITZ!Box-Gateway: wird ausschliesslich an LAN-Gateway geschickt
+            svc.upstream.set_lan_dns_ip("192.168.178.1", local_ips={"192.168.178.42"})
+            self.assertEqual(svc.upstream.lan_dns_ip, "192.168.178.1")
+            fake_lan_reply = self._build_a_response_packet(q_fritz, ipv4="192.168.178.1", ttl=60)
+            with (
+                mock.patch.object(svc.upstream, "_resolve_udp", return_value=fake_lan_reply) as mock_udp,
+                mock.patch.object(
+                    svc.upstream, "_resolve_doh", side_effect=AssertionError("LAN-Domain darf niemals an Public DoH gehen!")
+                ),
+            ):
+                resp_lan = svc.handle_dns_packet(q_fritz)
+            self.assertEqual(resp_lan, fake_lan_reply)
+            mock_udp.assert_called_once()
+
+    def test_upstream_rate_limiter_and_circuit_breaker(self) -> None:
+        limiter = eh.TokenBucketLimiter(rate_per_sec=1.0, burst=2.0)
+        self.assertTrue(limiter.allow())
+        self.assertTrue(limiter.allow())
+        self.assertFalse(limiter.allow())
+
+        resolver = eh.EncryptedUpstreamResolver(eh.UpstreamProvider.QUAD9_DOH)
+        q = eh.build_dns_query_packet("cb-test.example", qtype=1, tx_id=0x7777)
+        with mock.patch.object(resolver, "_resolve_doh", return_value=None):
+            for _ in range(5):
+                resolver.resolve(q)
+        self.assertTrue(resolver.is_circuit_open())
+        # Bei offenem Circuit-Breaker sofort None ohne weiteren DoH-Versuch
+        with mock.patch.object(resolver, "_resolve_doh", side_effect=AssertionError("CB muss offen sein!")):
+            self.assertIsNone(resolver.resolve(q))
+
+    def test_dns_recovery_restores_dhcp_via_reset_server_addresses_and_static_ipv6(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_scripts: list[str] = []
+
+            def fake_ps(script: str, timeout: int = 20):
+                ps_scripts.append(script)
+                return 0, "", ""
+
+            backup_path = Path(tmp) / "event_horizon_dns_backup.json"
+            backup_path.write_text(
+                json.dumps(
+                    {
+                        "active": True,
+                        "schema": 2,
+                        "adapters": {
+                            "Ethernet": {
+                                "ipv4_is_dhcp": True,
+                                "ipv4_servers": ["192.168.178.1"],
+                                "ipv6_is_dhcp": True,
+                                "ipv6_servers": [],
+                            },
+                            "StaticNIC": {
+                                "ipv4_is_dhcp": False,
+                                "ipv4_servers": ["9.9.9.9"],
+                                "ipv6_is_dhcp": False,
+                                "ipv6_servers": ["2620:fe::fe"],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mgr = eh.WindowsDnsRecoveryManager(backup_path, run_ps_fn=fake_ps)
+            with mock.patch.object(eh.os, "name", "nt"):
+                ok, _msg = mgr.restore_dns_from_backup()
+            self.assertTrue(ok)
+            joined = "\n".join(ps_scripts)
+            self.assertIn("-InterfaceAlias 'Ethernet' -AddressFamily IPv4 -ResetServerAddresses", joined)
+            self.assertIn("-InterfaceAlias 'Ethernet' -AddressFamily IPv6 -ResetServerAddresses", joined)
+            self.assertIn("-ServerAddresses @('9.9.9.9')", joined)
+            self.assertIn("-ServerAddresses @('2620:fe::fe')", joined)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 

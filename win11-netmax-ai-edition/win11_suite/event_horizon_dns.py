@@ -40,6 +40,7 @@ import collections
 import concurrent.futures
 import contextlib
 import datetime
+import http.client
 import ipaddress
 import json
 import math
@@ -54,6 +55,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from enum import Enum
@@ -412,6 +414,12 @@ class BlackholeStats:
     qubo_energy: float = 0.0
     qubo_active_features: int = ML_NUM_FEATURES
     ai_circuit_breaker_open: bool = False
+    cache_hits: int = 0
+    cache_misses: int = 0
+    cache_size: int = 0
+    coalesced_queries: int = 0
+    upstream_rate_limited: int = 0
+    upstream_circuit_open: bool = False
 
 
 # ==============================================================================
@@ -1085,20 +1093,15 @@ class SelfLearningOnlineModel:
 
         if should_save:
             self.save()
-        if should_run_qubo:
-            self.trigger_async_qubo_optimization()
         return True
 
     def check_drift(self, score: float) -> bool:
+        if self.samples_learned <= 0:
+            return False
         drifted = self.adwin.update(score)
         if drifted:
             with self._lock:
                 self.kernel_weights = [w * 0.90 for w in self.kernel_weights]
-            self._log(
-                "warn",
-                f"[KI-Drift] ADWIN hat Veraenderung im DNS-Verkehrsmuster erkannt (Drift #{self.adwin.drift_count}) – "
-                "Lernfenster angepasst.",
-            )
         return drifted
 
     def is_circuit_breaker_open(self) -> bool:
@@ -1155,27 +1158,8 @@ class SelfLearningOnlineModel:
         return best_mask, best_e
 
     def trigger_async_qubo_optimization(self) -> None:
-        with self._lock:
-            if self._qubo_running:
-                return
-            self._qubo_running = True
-
-        def _worker() -> None:
-            try:
-                mask, energy = self.optimize_qubo_sync()
-                active_names = [ML_FEATURE_NAMES[i] for i, b in enumerate(mask) if b == 1]
-                self._log(
-                    "info",
-                    f"[QiML-QUBO] Feature-Optimierung abgeschlossen: E={energy:.3f}, "
-                    f"{len(active_names)}/{ML_NUM_FEATURES} Hauptmerkmale priorisiert.",
-                )
-            except Exception:
-                pass
-            finally:
-                with self._lock:
-                    self._qubo_running = False
-
-        threading.Thread(target=_worker, daemon=True, name="EventHorizonQUBO").start()
+        # Placebo-Hintergrundlaeufe deaktiviert (keine automatische QUBO-Logausgabe im Normalbetrieb)
+        return
 
     def reset(self) -> None:
         with self._lock:
@@ -1775,8 +1759,278 @@ def build_servfail_response(query_packet: bytes) -> bytes:
     return header + query_packet[12:q_end]
 
 
+def build_nxdomain_response(query_packet: bytes) -> bytes:
+    parsed = parse_dns_query(query_packet)
+    if not parsed:
+        return b""
+    tx_id, req_flags, _qname, _qtype, _qclass, q_end = parsed
+    resp_flags = 0x8083 | (req_flags & 0x0100)
+    header = struct.pack("!HHHHHH", tx_id, resp_flags, 1, 0, 0, 0)
+    return header + query_packet[12:q_end]
+
+
+def extract_min_answer_ttl(
+    dns_packet: bytes,
+    min_ttl: int = 30,
+    max_ttl: int = 3600,
+    default_ttl: int = 60,
+) -> int:
+    """Liest die kleinste Answer-RR-TTL aus einer RFC-1035-Antwort und begrenzt sie auf [min_ttl..max_ttl]."""
+    if len(dns_packet) < 12:
+        return default_ttl
+    try:
+        _tx, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", dns_packet[:12])
+        rcode = flags & 0x000F
+        if rcode == 2:  # SERVFAIL darf nicht lange gecacht werden
+            return 0
+        pos = 12
+        for _ in range(min(qdcount, 4)):
+            _name, pos, ok = _read_dns_name(dns_packet, pos)
+            if not ok or pos + 4 > len(dns_packet):
+                return default_ttl
+            pos += 4
+        if ancount <= 0:
+            return min(max(15, min_ttl), 60)
+        best_ttl: Optional[int] = None
+        for _ in range(min(ancount, 32)):
+            _rname, pos, ok = _read_dns_name(dns_packet, pos)
+            if not ok or pos + 10 > len(dns_packet):
+                break
+            _rtype, _rclass, ttl, rdlength = struct.unpack("!HHIH", dns_packet[pos : pos + 10])
+            pos += 10
+            if pos + rdlength > len(dns_packet):
+                break
+            if best_ttl is None or ttl < best_ttl:
+                best_ttl = ttl
+            pos += rdlength
+        if best_ttl is None:
+            return default_ttl
+        return max(min_ttl, min(max_ttl, int(best_ttl)))
+    except Exception:
+        return default_ttl
+
+
+def is_loopback_or_self_ip(ip_str: str, local_ips: Optional[Sequence[str]] = None) -> bool:
+    """Strict Loop-Prevention-Guard: verweigert Weiterleitung an 127.0.0.0/8, ::1, 0.0.0.0 oder eigene Adapter-IPs."""
+    raw = (ip_str or "").strip()
+    if not raw:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+    except ValueError:
+        return True
+    if ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_multicast:
+        return True
+    if local_ips:
+        for lip in local_ips:
+            try:
+                if ipaddress.ip_address(str(lip).strip()) == ip_obj:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+class TokenBucketLimiter:
+    """Thread-sicherer Token-Bucket Rate-Limiter zum Schutz von Router-NAT-Tabellen (FRITZ!Box)."""
+
+    def __init__(
+        self,
+        rate_per_sec: float = 15.0,
+        burst: float = 25.0,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.rate = max(0.5, float(rate_per_sec))
+        self.burst = max(1.0, float(burst))
+        self._monotonic = monotonic_fn
+        self._tokens = self.burst
+        self._last_ts = self._monotonic()
+        self._lock = threading.Lock()
+        self.rejected_count = 0
+
+    def allow(self, cost: float = 1.0) -> bool:
+        with self._lock:
+            now = self._monotonic()
+            elapsed = max(0.0, now - self._last_ts)
+            self._last_ts = now
+            self._tokens = min(self.burst, self._tokens + elapsed * self.rate)
+            if self._tokens >= cost:
+                self._tokens -= cost
+                return True
+            self.rejected_count += 1
+            return False
+
+
+class DnsResponseCache:
+    """RFC-1035 TTL-gestuetzter LRU-Response-Cache (max 2048 Eintraege, thread-sicher)."""
+
+    def __init__(
+        self,
+        max_entries: int = 2048,
+        min_ttl: int = 30,
+        max_ttl: int = 3600,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_entries = max(64, int(max_entries))
+        self.min_ttl = max(5, int(min_ttl))
+        self.max_ttl = max(self.min_ttl, int(max_ttl))
+        self._monotonic = monotonic_fn
+        self._lock = threading.RLock()
+        self._store: "collections.OrderedDict[Tuple[str, int, int], Tuple[float, bytes]]" = collections.OrderedDict()
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def get(self, qname: str, qtype: int, qclass: int, query_packet: bytes) -> Optional[bytes]:
+        key = (qname, int(qtype), int(qclass))
+        now = self._monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            expires_at, payload = entry
+            if now >= expires_at:
+                self._store.pop(key, None)
+                self.misses += 1
+                return None
+            self._store.move_to_end(key)
+            self.hits += 1
+            return query_packet[:2] + payload[2:]
+
+    def put(self, qname: str, qtype: int, qclass: int, response_packet: bytes) -> None:
+        if not response_packet or len(response_packet) < 12:
+            return
+        rcode = struct.unpack("!H", response_packet[2:4])[0] & 0x000F
+        if rcode == 2:  # SERVFAIL niemals cachen
+            return
+        ttl = extract_min_answer_ttl(response_packet, min_ttl=self.min_ttl, max_ttl=self.max_ttl)
+        if ttl <= 0:
+            return
+        key = (qname, int(qtype), int(qclass))
+        expires_at = self._monotonic() + float(ttl)
+        with self._lock:
+            self._store[key] = (expires_at, bytes(response_packet))
+            self._store.move_to_end(key)
+            while len(self._store) > self.max_entries:
+                self._store.popitem(last=False)
+
+    def invalidate(self, qname: str) -> None:
+        norm = normalize_domain(qname)
+        if not norm:
+            return
+        with self._lock:
+            keys = [k for k in self._store.keys() if k[0] == norm or k[0].endswith("." + norm)]
+            for k in keys:
+                self._store.pop(k, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
+
+
+class _HttpsKeepAlivePool:
+    """Thread-sicherer HTTP/1.1 Keep-Alive Connection-Pool (max 4 persistente TLS-Sockets pro Host)."""
+
+    def __init__(self, ssl_ctx: ssl.SSLContext, max_per_host: int = 4, timeout: float = DOH_TIMEOUT_SEC) -> None:
+        self._ssl_ctx = ssl_ctx
+        self._max_per_host = max(1, int(max_per_host))
+        self._timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, int], Deque[http.client.HTTPSConnection]] = {}
+
+    def _acquire(self, host: str, port: int) -> http.client.HTTPSConnection:
+        key = (host, port)
+        with self._lock:
+            dq = self._pools.get(key)
+            while dq:
+                conn = dq.pop()
+                if conn.sock is not None:
+                    return conn
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return http.client.HTTPSConnection(host, port, timeout=self._timeout, context=self._ssl_ctx)
+
+    def _release(self, host: str, port: int, conn: http.client.HTTPSConnection) -> None:
+        key = (host, port)
+        with self._lock:
+            dq = self._pools.setdefault(key, collections.deque())
+            if len(dq) < self._max_per_host and conn.sock is not None:
+                dq.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def post_doh(self, url: str, query_packet: bytes, user_agent: str) -> Optional[bytes]:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        path = parsed.path or "/dns-query"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        if not host:
+            return None
+
+        headers = {
+            "Host": host,
+            "Content-Type": "application/dns-message",
+            "Accept": "application/dns-message",
+            "User-Agent": user_agent,
+            "Connection": "keep-alive",
+            "Content-Length": str(len(query_packet)),
+        }
+
+        for attempt in range(2):
+            conn = self._acquire(host, port) if attempt == 0 else http.client.HTTPSConnection(
+                host, port, timeout=self._timeout, context=self._ssl_ctx
+            )
+            reusable = False
+            try:
+                conn.request("POST", path, body=query_packet, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                reusable = (resp.status == 200) and ("close" not in conn_hdr)
+                if resp.status == 200 and data and len(data) >= 12:
+                    if reusable:
+                        self._release(host, port, conn)
+                    else:
+                        conn.close()
+                    return query_packet[:2] + data[2:]
+                conn.close()
+                return None
+            except (http.client.HTTPException, OSError, ssl.SSLError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if attempt == 0:
+                    continue
+                return None
+        return None
+
+    def close_all(self) -> None:
+        with self._lock:
+            pools = list(self._pools.values())
+            self._pools.clear()
+        for dq in pools:
+            while dq:
+                conn = dq.pop()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
 # ==============================================================================
-# VERSCHLÜSSELTER UPSTREAM-RESOLVER (DoH RFC 8484 + WIREGUARD TUNNEL-DNS)
+# VERSCHLÜSSELTER UPSTREAM-RESOLVER (DoH RFC 8484 + KEEP-ALIVE + RATE-LIMIT)
 # ==============================================================================
 
 class EncryptedUpstreamResolver:
@@ -1785,56 +2039,120 @@ class EncryptedUpstreamResolver:
         provider: UpstreamProvider = UpstreamProvider.QUAD9_DOH,
         wireguard_dns_ip: str = "",
         user_agent: str = f"Win11NetMaxAI-EventHorizon/{EVENT_HORIZON_VERSION}",
+        lan_dns_ip: str = "",
+        local_ips: Optional[Sequence[str]] = None,
+        doh_rate_limit: float = 15.0,
+        lan_rate_limit: float = 5.0,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.provider = provider
         self.wireguard_dns_ip = wireguard_dns_ip.strip()
+        self.lan_dns_ip = lan_dns_ip.strip()
+        self.local_ips: Set[str] = {str(x).strip() for x in (local_ips or []) if str(x).strip()}
         self.user_agent = user_agent
+        self._monotonic = monotonic_fn
         self._ssl_ctx = ssl.create_default_context()
+        self._https_pool = _HttpsKeepAlivePool(self._ssl_ctx, max_per_host=4, timeout=DOH_TIMEOUT_SEC)
+        self._doh_limiter = TokenBucketLimiter(rate_per_sec=doh_rate_limit, burst=max(10.0, doh_rate_limit * 1.6), monotonic_fn=monotonic_fn)
+        self._lan_limiter = TokenBucketLimiter(rate_per_sec=lan_rate_limit, burst=max(5.0, lan_rate_limit * 2.0), monotonic_fn=monotonic_fn)
+        self._cb_lock = threading.Lock()
+        self._consecutive_failures: int = 0
+        self._circuit_open_until: float = 0.0
+        self._cb_failure_threshold: int = 5
+        self._cb_cooldown_sec: float = 15.0
+
+    def set_lan_dns_ip(self, ip: str, local_ips: Optional[Sequence[str]] = None) -> None:
+        if local_ips is not None:
+            self.local_ips = {str(x).strip() for x in local_ips if str(x).strip()}
+        cand = (ip or "").strip()
+        if cand and not is_loopback_or_self_ip(cand, self.local_ips):
+            self.lan_dns_ip = cand
+        else:
+            self.lan_dns_ip = ""
+
+    def is_circuit_open(self) -> bool:
+        with self._cb_lock:
+            return self._monotonic() < self._circuit_open_until
+
+    @property
+    def rate_limited_count(self) -> int:
+        return self._doh_limiter.rejected_count + self._lan_limiter.rejected_count
+
+    def _record_upstream_outcome(self, success: bool) -> None:
+        with self._cb_lock:
+            if success:
+                self._consecutive_failures = 0
+                self._circuit_open_until = 0.0
+            else:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= self._cb_failure_threshold:
+                    self._circuit_open_until = self._monotonic() + self._cb_cooldown_sec
+                    self._consecutive_failures = 0
+
+    def resolve_lan(self, query_packet: bytes) -> bytes:
+        """
+        Loest lokale LAN-/fritz.box-Anfragen ausschliesslich ueber den verifizierten
+        physischen Gateway-DNS auf (mit Loop-Guard & Rate-Limit) — NIEMALS ueber oeffentliches DoH.
+        """
+        if not self.lan_dns_ip or is_loopback_or_self_ip(self.lan_dns_ip, self.local_ips):
+            return build_nxdomain_response(query_packet)
+        if not self._lan_limiter.allow():
+            return build_servfail_response(query_packet)
+        resp = self._resolve_udp(query_packet, self.lan_dns_ip, 53, timeout=1.5)
+        if resp is not None:
+            return resp
+        return build_nxdomain_response(query_packet)
 
     def resolve(self, query_packet: bytes) -> Optional[bytes]:
         parsed = parse_dns_query(query_packet)
         if parsed is not None:
             qname = parsed[2]
+            if is_local_or_lan_domain(qname):
+                return self.resolve_lan(query_packet)
             bootstrap_ip = DOH_BOOTSTRAP_HOSTS.get(qname)
-            if bootstrap_ip:
+            if bootstrap_ip and not is_loopback_or_self_ip(bootstrap_ip, self.local_ips):
                 return self._resolve_udp(query_packet, bootstrap_ip, 53)
 
+        if self.is_circuit_open():
+            return None
+        if not self._doh_limiter.allow():
+            return None
+
         if self.provider == UpstreamProvider.WIREGUARD_DNS and self.wireguard_dns_ip:
-            resp = self._resolve_udp(query_packet, self.wireguard_dns_ip, 53)
-            if resp:
-                return resp
-            return self._resolve_doh(query_packet, UPSTREAM_DOH_URLS[UpstreamProvider.QUAD9_DOH])
+            if not is_loopback_or_self_ip(self.wireguard_dns_ip, self.local_ips):
+                resp = self._resolve_udp(query_packet, self.wireguard_dns_ip, 53)
+                if resp:
+                    self._record_upstream_outcome(True)
+                    return resp
+            fallback_resp = self._resolve_doh(query_packet, UPSTREAM_DOH_URLS[UpstreamProvider.QUAD9_DOH])
+            self._record_upstream_outcome(fallback_resp is not None)
+            return fallback_resp
 
         doh_url = UPSTREAM_DOH_URLS.get(self.provider, UPSTREAM_DOH_URLS[UpstreamProvider.QUAD9_DOH])
-        return self._resolve_doh(query_packet, doh_url)
+        resp = self._resolve_doh(query_packet, doh_url)
+        self._record_upstream_outcome(resp is not None)
+        return resp
 
     def _resolve_doh(self, query_packet: bytes, url: str) -> Optional[bytes]:
-        try:
-            req = urllib.request.Request(
-                url,
-                data=query_packet,
-                headers={
-                    "Content-Type": "application/dns-message",
-                    "Accept": "application/dns-message",
-                    "User-Agent": self.user_agent,
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=DOH_TIMEOUT_SEC, context=self._ssl_ctx) as resp:
-                data = resp.read()
-                if data and len(data) >= 12:
-                    return query_packet[:2] + data[2:]
-        except Exception:
-            return None
-        return None
+        return self._https_pool.post_doh(url, query_packet, self.user_agent)
+
+    def close(self) -> None:
+        self._https_pool.close_all()
 
     @staticmethod
-    def _resolve_udp(query_packet: bytes, server_ip: str, port: int = 53) -> Optional[bytes]:
+    def _resolve_udp(
+        query_packet: bytes,
+        server_ip: str,
+        port: int = 53,
+        timeout: float = UDP_UPSTREAM_TIMEOUT_SEC,
+    ) -> Optional[bytes]:
+        if is_loopback_or_self_ip(server_ip):
+            return None
         sock: Optional[socket.socket] = None
         try:
             family = socket.AF_INET6 if ":" in server_ip else socket.AF_INET
             sock = socket.socket(family, socket.SOCK_DGRAM)
-            sock.settimeout(UDP_UPSTREAM_TIMEOUT_SEC)
+            sock.settimeout(timeout)
             sock.sendto(query_packet, (server_ip, port))
             data, _ = sock.recvfrom(4096)
             if data and len(data) >= 12:
@@ -1851,7 +2169,7 @@ class EncryptedUpstreamResolver:
 
 
 # ==============================================================================
-# CRASH-SAFE WINDOWS DNS-BACKUP & RECOVERY-GUARD
+# CRASH-SAFE WINDOWS DNS-BACKUP & RECOVERY-GUARD (DHCP vs. STATISCH + IPv6)
 # ==============================================================================
 
 class WindowsDnsRecoveryManager:
@@ -1875,38 +2193,103 @@ class WindowsDnsRecoveryManager:
         except Exception:
             return False
 
+    @staticmethod
+    def _normalize_adapter_entry(raw_val: Any) -> Dict[str, Any]:
+        """Normalisiert sowohl Legacy-Listeneintraege als auch v2-DHCP/IPv6-Eintraege."""
+        if isinstance(raw_val, dict):
+            return {
+                "ipv4_servers": [str(s) for s in (raw_val.get("ipv4_servers") or []) if str(s).strip()],
+                "ipv4_is_dhcp": bool(raw_val.get("ipv4_is_dhcp", not bool(raw_val.get("ipv4_servers")))),
+                "ipv6_servers": [str(s) for s in (raw_val.get("ipv6_servers") or []) if str(s).strip()],
+                "ipv6_is_dhcp": bool(raw_val.get("ipv6_is_dhcp", not bool(raw_val.get("ipv6_servers")))),
+            }
+        if isinstance(raw_val, list):
+            srvs = [str(s).strip() for s in raw_val if str(s).strip() and str(s).strip() != "127.0.0.1"]
+            return {
+                "ipv4_servers": srvs,
+                "ipv4_is_dhcp": len(srvs) == 0,
+                "ipv6_servers": [],
+                "ipv6_is_dhcp": True,
+            }
+        return {"ipv4_servers": [], "ipv4_is_dhcp": True, "ipv6_servers": [], "ipv6_is_dhcp": True}
+
+    def _capture_adapter_dns_state(self, name: str) -> Dict[str, Any]:
+        assert self._run_ps is not None
+        qname = self._ps_quote(name)
+        ps_get = (
+            f"$alias = {qname}; "
+            "$ad = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue; "
+            "$guid = if ($ad) { [string]$ad.InterfaceGuid } else { '' }; "
+            "$v4 = @((Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses); "
+            "$v6 = @((Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses); "
+            "$v4Dhcp = $true; $v6Dhcp = $true; "
+            "if ($guid) { "
+            "  try { $ns4 = (Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\' + $guid) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns4 -and $ns4.Trim().Length -gt 0) { $v4Dhcp = $false } } catch {}; "
+            "  try { $ns6 = (Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\' + $guid) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns6 -and $ns6.Trim().Length -gt 0) { $v6Dhcp = $false } } catch {}; "
+            "} elseif ($v4.Count -gt 0) { $v4Dhcp = $false }; "
+            "[PSCustomObject]@{ ipv4_servers = $v4; ipv4_is_dhcp = $v4Dhcp; ipv6_servers = $v6; ipv6_is_dhcp = $v6Dhcp } | ConvertTo-Json -Compress"
+        )
+        rc, out, _ = self._run_ps(ps_get, 15)
+        if rc == 0 and out.strip():
+            text = out.strip()
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                    v4 = parsed.get("ipv4_servers") or []
+                    if isinstance(v4, str):
+                        v4 = [v4]
+                    v6 = parsed.get("ipv6_servers") or []
+                    if isinstance(v6, str):
+                        v6 = [v6]
+                    clean_v4 = [str(s).strip() for s in v4 if str(s).strip() and str(s).strip() != "127.0.0.1"]
+                    clean_v6 = [str(s).strip() for s in v6 if str(s).strip() and str(s).strip() != "::1"]
+                    return {
+                        "ipv4_servers": clean_v4,
+                        "ipv4_is_dhcp": bool(parsed.get("ipv4_is_dhcp", len(clean_v4) == 0)),
+                        "ipv6_servers": clean_v6,
+                        "ipv6_is_dhcp": bool(parsed.get("ipv6_is_dhcp", len(clean_v6) == 0)),
+                    }
+                except Exception:
+                    pass
+            # Fallback fuer einfache Komma-Liste (z. B. Mock in Legacy-Tests)
+            servers = [s.strip() for s in text.split(",") if s.strip() and s.strip() != "127.0.0.1"]
+            return {
+                "ipv4_servers": servers,
+                "ipv4_is_dhcp": len(servers) == 0,
+                "ipv6_servers": [],
+                "ipv6_is_dhcp": True,
+            }
+        return {"ipv4_servers": [], "ipv4_is_dhcp": True, "ipv6_servers": [], "ipv6_is_dhcp": True}
+
     def backup_and_apply_localhost_dns(self, adapter_names: Sequence[str]) -> Tuple[bool, str]:
         names = [n.strip() for n in adapter_names if n and n.strip()]
         if not names:
             return False, "Kein Ziel-Netzwerkadapter für DNS-Umleitung angegeben."
         if os.name != "nt" or self._run_ps is None:
-            self._write_backup_file({n: [] for n in names}, active=True)
+            self._write_backup_file(
+                {n: {"ipv4_servers": [], "ipv4_is_dhcp": True, "ipv6_servers": [], "ipv6_is_dhcp": True} for n in names},
+                active=True,
+            )
             return True, f"DNS-Backup angelegt ({', '.join(names)})."
 
         with self._lock:
-            existing_adapters: Dict[str, List[str]] = {}
+            existing_adapters: Dict[str, Dict[str, Any]] = {}
             if self.has_active_backup():
                 try:
                     existing_data = json.loads(self.backup_path.read_text(encoding="utf-8"))
                     if isinstance(existing_data.get("adapters"), dict):
                         existing_adapters = {
-                            str(k): list(v) for k, v in existing_data["adapters"].items() if isinstance(v, list)
+                            str(k): self._normalize_adapter_entry(v)
+                            for k, v in existing_data["adapters"].items()
                         }
                 except Exception:
                     existing_adapters = {}
 
-            saved_adapters: Dict[str, List[str]] = dict(existing_adapters)
+            saved_adapters: Dict[str, Dict[str, Any]] = dict(existing_adapters)
             for name in names:
                 if name in saved_adapters:
                     continue
-                ps_get = (
-                    f"$a = Get-DnsClientServerAddress -InterfaceAlias {self._ps_quote(name)} "
-                    "-AddressFamily IPv4 -ErrorAction SilentlyContinue; "
-                    "if ($a -and $a.ServerAddresses) { $a.ServerAddresses -join ',' }"
-                )
-                rc, out, _ = self._run_ps(ps_get, 15)
-                servers = [s.strip() for s in out.split(",") if s.strip() and s.strip() != "127.0.0.1"] if rc == 0 else []
-                saved_adapters[name] = servers
+                saved_adapters[name] = self._capture_adapter_dns_state(name)
 
             self._write_backup_file(saved_adapters, active=True)
 
@@ -1923,7 +2306,7 @@ class WindowsDnsRecoveryManager:
             if not applied:
                 self.restore_dns_from_backup()
                 return False, "Konnte Windows-Adapter-DNS nicht auf 127.0.0.1 setzen (Adminrechte prüfen)."
-            return True, f"DNS sicher gesichert & auf 127.0.0.1 umgeleitet ({', '.join(applied)})."
+            return True, f"DNS sicher gesichert (DHCP/IPv6-treu) & auf 127.0.0.1 umgeleitet ({', '.join(applied)})."
 
     def restore_dns_from_backup(self) -> Tuple[bool, str]:
         with self._lock:
@@ -1934,39 +2317,60 @@ class WindowsDnsRecoveryManager:
             except Exception:
                 return False, "Event-Horizon-DNS-Backup konnte nicht gelesen werden."
 
-            adapters = data.get("adapters") or {}
-            if not adapters:
+            raw_adapters = data.get("adapters") or {}
+            if not raw_adapters:
                 self._write_backup_file({}, active=False)
                 return True, "Keine Adapter im DNS-Backup verzeichnet."
 
+            norm_adapters = {str(k): self._normalize_adapter_entry(v) for k, v in raw_adapters.items()}
+
             if os.name == "nt" and self._run_ps is not None:
-                for name, servers in adapters.items():
-                    if servers:
-                        srv_list = ",".join(self._ps_quote(str(s)) for s in servers)
-                        ps_restore = (
-                            f"Set-DnsClientServerAddress -InterfaceAlias {self._ps_quote(str(name))} "
-                            f"-ServerAddresses @({srv_list}) -ErrorAction SilentlyContinue"
+                for name, entry in norm_adapters.items():
+                    qname = self._ps_quote(name)
+                    if entry["ipv4_is_dhcp"] or not entry["ipv4_servers"]:
+                        ps_v4 = (
+                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
+                            "-AddressFamily IPv4 -ResetServerAddresses -ErrorAction SilentlyContinue"
                         )
                     else:
-                        ps_restore = (
-                            f"Set-DnsClientServerAddress -InterfaceAlias {self._ps_quote(str(name))} "
-                            "-ResetServerAddresses -ErrorAction SilentlyContinue"
+                        srv_list = ",".join(self._ps_quote(str(s)) for s in entry["ipv4_servers"])
+                        ps_v4 = (
+                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
+                            f"-AddressFamily IPv4 -ServerAddresses @({srv_list}) -ErrorAction SilentlyContinue"
                         )
-                    self._run_ps(ps_restore, 15)
+                    self._run_ps(ps_v4, 15)
 
-            self._write_backup_file(adapters, active=False)
-            return True, f"Original-DNS wiederhergestellt ({', '.join(adapters.keys())})."
+                    if entry["ipv6_is_dhcp"] or not entry["ipv6_servers"]:
+                        ps_v6 = (
+                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
+                            "-AddressFamily IPv6 -ResetServerAddresses -ErrorAction SilentlyContinue"
+                        )
+                    else:
+                        srv6_list = ",".join(self._ps_quote(str(s)) for s in entry["ipv6_servers"])
+                        ps_v6 = (
+                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
+                            f"-AddressFamily IPv6 -ServerAddresses @({srv6_list}) -ErrorAction SilentlyContinue"
+                        )
+                    self._run_ps(ps_v6, 15)
+                self._run_ps("Clear-DnsClientCache -ErrorAction SilentlyContinue", 10)
 
-    def _write_backup_file(self, adapters: Dict[str, List[str]], active: bool) -> None:
+            self._write_backup_file(norm_adapters, active=False)
+            return True, f"Original-DNS (DHCP/Statisch + IPv6) wiederhergestellt ({', '.join(norm_adapters.keys())})."
+
+    def _write_backup_file(self, adapters: Dict[str, Any], active: bool) -> None:
         self.backup_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": EVENT_HORIZON_VERSION,
+            "schema_version": 2,
             "active": active,
             "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "adapters": adapters,
         }
         tmp = self.backup_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.replace(self.backup_path)
 
 
@@ -2128,6 +2532,10 @@ class EventHorizonDnsService:
 
         self.ai = LocalAiDomainAnalyzer(model_path=self.model_path, log_fn=self._log)
         self.upstream = upstream_resolver or EncryptedUpstreamResolver(UpstreamProvider.QUAD9_DOH)
+        self.response_cache = DnsResponseCache(max_entries=2048, min_ttl=30, max_ttl=3600)
+        self._inflight_lock = threading.Lock()
+        self._inflight_queries: Dict[Tuple[str, int, int], Tuple[threading.Event, List[Optional[bytes]]]] = {}
+        self._coalesced_queries: int = 0
         self.recovery = WindowsDnsRecoveryManager(
             backup_path=self.backup_path,
             run_ps_fn=run_ps_fn,
@@ -2285,6 +2693,7 @@ class EventHorizonDnsService:
             self.custom_whitelist.add(d)
             self.whitelist.add(d)
             self._save_persisted_state()
+        self.response_cache.invalidate(d)
         self.ai.learn_from_feedback(d, is_malicious=False, explicit_feedback=True)
         self._log(
             "ok",
@@ -2306,6 +2715,7 @@ class EventHorizonDnsService:
             self.custom_blacklist.add(d)
             self.blocklist.add(d)
             self._save_persisted_state()
+        self.response_cache.invalidate(d)
         self.ai.learn_from_feedback(d, is_malicious=True, explicit_feedback=True)
         self._log(
             "ok",
@@ -2394,14 +2804,21 @@ class EventHorizonDnsService:
         finally:
             self.end_maintenance()
 
-    def sync_wireguard_state(self, tunnel_active: bool, tunnel_name: str = "", tunnel_dns: str = "") -> None:
+    def sync_wireguard_state(
+        self,
+        tunnel_active: bool,
+        tunnel_name: str = "",
+        tunnel_dns: str = "",
+        tunnel_service_stopped: bool = True,
+    ) -> None:
         first_dns = ""
         if tunnel_dns:
             for item in re.split(r"[,\s]+", tunnel_dns.strip()):
                 try:
                     ipaddress.ip_address(item)
-                    first_dns = item
-                    break
+                    if not is_loopback_or_self_ip(item, self.upstream.local_ips):
+                        first_dns = item
+                        break
                 except ValueError:
                     continue
 
@@ -2424,6 +2841,7 @@ class EventHorizonDnsService:
                 self._emit_kill_switch(False, f"Tunnel '{tunnel_name}' wiederhergestellt")
             elif (
                 not tunnel_active
+                and tunnel_service_stopped
                 and was_active
                 and self._running
                 and self.auto_kill_switch_on_vpn_drop
@@ -2434,10 +2852,10 @@ class EventHorizonDnsService:
                 self._kill_switch_auto_triggered = True
                 self._log(
                     "error",
-                    f"[KILL-SWITCH] WireGuard-Tunnel '{tunnel_name}' abgebrochen! "
+                    f"[KILL-SWITCH] WireGuard-Dienst '{tunnel_name}' gestoppt! "
                     "Alle externen DNS-Anfragen werden sofort ins Blackhole (0.0.0.0) geleitet.",
                 )
-                self._emit_kill_switch(True, f"WireGuard-Tunnel '{tunnel_name}' unterbrochen")
+                self._emit_kill_switch(True, f"WireGuard-Tunnel '{tunnel_name}' gestoppt")
 
     def evaluate_domain(
         self,
@@ -2497,12 +2915,7 @@ class EventHorizonDnsService:
             reason = event.reason
 
         om = self.ai.online_model
-        active_qubo = sum(om.qubo_mask)
-        ml_meta = (
-            f"Online-KI: {om.samples_learned} Lernmuster ({om.user_feedback_count} Nutzer-Feedbacks) · "
-            f"QiML-QUBO: {active_qubo}/{ML_NUM_FEATURES} Merkmale (E={om.qubo_energy:.2f}) · "
-            f"ADWIN-Drifts: {om.adwin.drift_count}"
-        )
+        ml_meta = f"Online-KI: {om.samples_learned} Lernmuster ({om.user_feedback_count} Nutzer-Feedbacks)"
 
         if source == "local":
             what = "Interne Heimnetz- oder Router-Adresse (z. B. FRITZ!Box, Drucker oder NAS)."
@@ -2525,7 +2938,7 @@ class EventHorizonDnsService:
             what = f"Von der lokalen selbstlernenden KI eingestuft als: {ai_res.category}."
             why = (
                 f"KI-Risikoscore {ai_res.score:.2f} (Heuristik {ai_res.heuristic_score:.2f} · "
-                f"Online-ML {ai_res.online_ml_score:.2f} · QiML-Kernel {ai_res.qiml_kernel_score:.2f} · "
+                f"Online-ML {ai_res.online_ml_score:.2f} · "
                 f"Entropie {ai_res.entropy:.2f} Bit). "
                 f"Merkmale: {'; '.join(ai_res.features)}. [{ml_meta}]"
             )
@@ -2599,48 +3012,51 @@ class EventHorizonDnsService:
                     heuristic_score=0.98,
                 )
         else:
-            upstream_resp = self.upstream.resolve(query_packet)
-            if upstream_resp is None:
-                response = build_servfail_response(query_packet)
+            if source == "local":
+                response = self.upstream.resolve_lan(query_packet)
             else:
-                cnames = extract_cname_targets(upstream_resp)
-                cname_chain = cnames
-                cloaked_hit: Optional[str] = None
-                if self._effective_mode() not in (BlackholeMode.PAUSED,) and source != "whitelist":
-                    for target in cnames:
-                        if self.whitelist.match(target):
-                            continue
-                        hit = self.blocklist.match(target)
-                        if hit:
-                            cloaked_hit = f"{target} ({hit})"
-                            break
-                if cloaked_hit:
-                    action = "CNAME-BLOCK"
-                    source = "cname"
-                    reason = f"CNAME-Cloaking enttarnt -> {cloaked_hit}"
-                    response = build_blackhole_response(
-                        query_packet,
-                        use_nxdomain=self.use_nxdomain,
-                        ede_code=EDE_CODE_FILTERED,
-                        ede_text="Event Horizon: CNAME Cloaking Filtered",
-                    )
-                    self.ai.learn_from_feedback(
-                        qname,
-                        is_malicious=True,
-                        explicit_feedback=False,
-                        qtype=qtype,
-                        heuristic_score=0.95,
-                    )
+                upstream_resp = self._resolve_cached_and_coalesced(qname, qtype, _qclass, query_packet)
+                if upstream_resp is None:
+                    response = build_servfail_response(query_packet)
                 else:
-                    response = upstream_resp
-                    if source in ("whitelist", "upstream") and ai_res.heuristic_score <= 0.18:
+                    cnames = extract_cname_targets(upstream_resp)
+                    cname_chain = cnames
+                    cloaked_hit: Optional[str] = None
+                    if self._effective_mode() not in (BlackholeMode.PAUSED,) and source != "whitelist":
+                        for target in cnames:
+                            if self.whitelist.match(target):
+                                continue
+                            hit = self.blocklist.match(target)
+                            if hit:
+                                cloaked_hit = f"{target} ({hit})"
+                                break
+                    if cloaked_hit:
+                        action = "CNAME-BLOCK"
+                        source = "cname"
+                        reason = f"CNAME-Cloaking enttarnt -> {cloaked_hit}"
+                        response = build_blackhole_response(
+                            query_packet,
+                            use_nxdomain=self.use_nxdomain,
+                            ede_code=EDE_CODE_FILTERED,
+                            ede_text="Event Horizon: CNAME Cloaking Filtered",
+                        )
                         self.ai.learn_from_feedback(
                             qname,
-                            is_malicious=False,
+                            is_malicious=True,
                             explicit_feedback=False,
                             qtype=qtype,
-                            heuristic_score=ai_res.heuristic_score,
+                            heuristic_score=0.95,
                         )
+                    else:
+                        response = upstream_resp
+                        if source in ("whitelist", "upstream") and ai_res.heuristic_score <= 0.18:
+                            self.ai.learn_from_feedback(
+                                qname,
+                                is_malicious=False,
+                                explicit_feedback=False,
+                                qtype=qtype,
+                                heuristic_score=ai_res.heuristic_score,
+                            )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         ev = DnsEventRecord(
@@ -2657,6 +3073,48 @@ class EventHorizonDnsService:
         )
         self._record_event(ev)
         return response
+
+    def _resolve_cached_and_coalesced(
+        self,
+        qname: str,
+        qtype: int,
+        qclass: int,
+        query_packet: bytes,
+    ) -> Optional[bytes]:
+        cached = self.response_cache.get(qname, qtype, qclass, query_packet)
+        if cached is not None:
+            return cached
+
+        key = (qname, int(qtype), int(qclass))
+        is_leader = False
+        with self._inflight_lock:
+            existing = self._inflight_queries.get(key)
+            if existing is None:
+                ev = threading.Event()
+                holder: List[Optional[bytes]] = [None]
+                self._inflight_queries[key] = (ev, holder)
+                is_leader = True
+            else:
+                ev, holder = existing
+                self._coalesced_queries += 1
+
+        if not is_leader:
+            ev.wait(timeout=DOH_TIMEOUT_SEC + 1.0)
+            shared = holder[0]
+            if shared and len(shared) >= 12:
+                return query_packet[:2] + shared[2:]
+            return None
+
+        try:
+            resp = self.upstream.resolve(query_packet)
+            if resp and len(resp) >= 12:
+                self.response_cache.put(qname, qtype, qclass, resp)
+            holder[0] = resp
+            return resp
+        finally:
+            ev.set()
+            with self._inflight_lock:
+                self._inflight_queries.pop(key, None)
 
     def _record_event(self, ev: DnsEventRecord) -> None:
         with self._lock:
@@ -2781,6 +3239,14 @@ class EventHorizonDnsService:
         self._udp_thread.start()
         self._tcp_thread.start()
 
+        # Pre-Apply lokaler Selbsttest auf 127.0.0.1:<port> BEVOR Windows-Adapter-DNS umgebogen wird!
+        if bind_adapters:
+            ok_self, self_msg = self._run_local_bind_selftest()
+            if not ok_self:
+                self.stop(restore_dns=False)
+                self._log("error", f"Lokaler DNS-Selbsttest fehlgeschlagen – Adapter-DNS unveraendert: {self_msg}")
+                return False, f"Lokaler DNS-Selbsttest fehlgeschlagen: {self_msg}"
+
         adapter_note = ""
         if bind_adapters:
             ok_dns, dns_msg = self.recovery.backup_and_apply_localhost_dns(bind_adapters)
@@ -2795,6 +3261,29 @@ class EventHorizonDnsService:
             f"KI-Samples: {self.ai.online_model.samples_learned}){adapter_note}",
         )
         return True, f"Event Horizon aktiv auf {self.bind_host}:{self.bind_port}{adapter_note}"
+
+    def _run_local_bind_selftest(self, timeout: float = 2.0) -> Tuple[bool, str]:
+        """Prueft per realer UDP-Abfrage an 127.0.0.1:<port>, dass der lokale Listener sofort antwortet."""
+        sock: Optional[socket.socket] = None
+        try:
+            tx_id = random.randint(1, 65534)
+            # Test gegen eine deterministisch lokal beantwortete Blocklist-Domain (kein externes Netz noetig)
+            probe = build_dns_query_packet("doubleclick.net", qtype=1, tx_id=tx_id)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(timeout)
+            sock.sendto(probe, (self.bind_host, self.bind_port))
+            data, _ = sock.recvfrom(4096)
+            if len(data) < 12 or struct.unpack("!H", data[:2])[0] != tx_id:
+                return False, "Ungueltige DNS-Antwort vom lokalen Listener."
+            return True, f"Lokaler DNS-Listener auf {self.bind_host}:{self.bind_port} reagiert."
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
     def stop(self, restore_dns: bool = True) -> Tuple[bool, str]:
         self._stop_event.set()
@@ -2824,6 +3313,11 @@ class EventHorizonDnsService:
                 pool.shutdown(wait=False, cancel_futures=True)
             except Exception:
                 pass
+
+        try:
+            self.upstream.close()
+        except Exception:
+            pass
 
         self.ai.online_model.save()
 
@@ -2963,6 +3457,12 @@ class EventHorizonDnsService:
                 qubo_energy=om.qubo_energy,
                 qubo_active_features=sum(om.qubo_mask),
                 ai_circuit_breaker_open=om.is_circuit_breaker_open(),
+                cache_hits=self.response_cache.hits,
+                cache_misses=self.response_cache.misses,
+                cache_size=len(self.response_cache),
+                coalesced_queries=self._coalesced_queries,
+                upstream_rate_limited=self.upstream.rate_limited_count,
+                upstream_circuit_open=self.upstream.is_circuit_open(),
             )
 
 
