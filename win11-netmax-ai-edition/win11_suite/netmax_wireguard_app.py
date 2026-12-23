@@ -1113,6 +1113,8 @@ class ScientificAnalysisReport:
     before_preview_redacted: str
     after_preview_redacted: str
     raw_optimized_conf: str = ""
+    config_valid: bool = True
+    config_validation_error: str = ""
 
 
 def split_endpoint_host_port(endpoint: str) -> Tuple[str, Optional[int], bool]:
@@ -1251,12 +1253,13 @@ def parse_wg_conf_full(conf_text: str, conf_path: Optional[Path] = None) -> WgCo
                 model.has_public_key = True
             elif k_low == "presharedkey" and val:
                 model.has_preshared_key = True
-            elif k_low == "endpoint":
-                model.endpoint = val
+            elif k_low == "endpoint" and val:
                 host, port, is_v6 = split_endpoint_host_port(val)
-                model.endpoint_host = host
-                model.endpoint_port = port
-                model.endpoint_is_ipv6 = is_v6
+                if not model.endpoint_host or (host and port is not None and model.endpoint_port is None):
+                    model.endpoint = val
+                    model.endpoint_host = host
+                    model.endpoint_port = port
+                    model.endpoint_is_ipv6 = is_v6
             elif k_low == "allowedips":
                 cidrs = [c.strip() for c in val.split(",") if c.strip()]
                 model.allowed_ips = cidrs
@@ -1407,20 +1410,20 @@ def build_optimized_wg_conf(
     return "\n".join(new_lines).rstrip() + "\n"
 
 
-def icmp_ping_df_probe(
+def icmp_ping_df_probe_detailed(
     host: str,
     payload_size: int,
     timeout_ms: int = 1200,
     source_ip: str = "",
-) -> bool:
+) -> Tuple[bool, bool]:
     """
     Sendet ein einzelnes ICMP-Echo-Paket mit gesetztem Don't-Fragment-Flag (-f -l <payload>).
-    Optional kann source_ip (physische Ethernet-IPv4) uebergeben werden, um ueber das physische Interface zu messen.
+    Rueckgabe: (ok, explicit_frag_or_unreachable) zur Unterscheidung von expliziter MTU-Grenze vs. stillem Paketverlust.
     """
     if not is_valid_host_or_ip(host):
-        return False
+        return False, True
     if source_ip and not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", source_ip):
-        return False
+        return False, True
     size = max(64, min(8972, int(payload_size)))
     if is_windows():
         ping_exe = find_system_tool("ping.exe")
@@ -1437,14 +1440,33 @@ def icmp_ping_df_probe(
     rc, out, err = run_cmd(cmd, timeout=max(3, (timeout_ms // 1000) + 3))
     combined = f"{out}\n{err}"
     if re.search(
-        r"fragmented|fragmentiert|DF set|DF-Flag|Message too long|emsgsize|100%\s*(loss|Verlust)",
+        r"fragmented|fragmentiert|DF set|DF-Flag|Message too long|emsgsize|too long|frag needed",
         combined,
         re.IGNORECASE,
     ):
-        return False
+        return False, True
     if rc == 0 and re.search(r"\bTTL\s*=\s*\d+", combined, re.IGNORECASE):
-        return True
-    return False
+        return True, False
+    return False, False
+
+
+def icmp_ping_df_probe(
+    host: str,
+    payload_size: int,
+    timeout_ms: int = 1200,
+    source_ip: str = "",
+) -> bool:
+    """
+    Sendet ein einzelnes ICMP-Echo-Paket mit gesetztem Don't-Fragment-Flag (-f -l <payload>).
+    Optional kann source_ip (physische Ethernet-IPv4) uebergeben werden, um ueber das physische Interface zu messen.
+    """
+    ok, _explicit_frag = icmp_ping_df_probe_detailed(
+        host,
+        payload_size,
+        timeout_ms=timeout_ms,
+        source_ip=source_ip,
+    )
+    return ok
 
 
 def measure_path_mtu_binary_search(
@@ -1467,12 +1489,13 @@ def measure_path_mtu_binary_search(
 
     Anti-Abwaertsspirale:
     - Wenn ein WireGuard-Tunnel aktiv ist und die Messung durch den bereits gekapselten Tunnel
-      laeuft (gemessene Pfad-MTU <= aktive Tunnel-MTU + 16 B bzw. <= 1420 B), wird der
+      laeuft (gemessene Pfad-MTU <= aktive Tunnel-MTU + 16 B), wird der
       WireGuard-Overhead NICHT ein zweites Mal abgezogen.
     - Erzwingt strikt die RFC-Untergrenze >= 1280 B (Standard-Empfehlung Kabel/DS-Lite: 1360-1380 B).
-    - Bei Live-Messungen wird zwischen den Sonden 0.25 s gewartet (Schutz vor Router-ICMP-Throttling).
+    - Bei Live-Messungen wird zwischen den Sonden 0.25 s gewartet (Schutz vor Router-ICMP-Throttling)
+      und stille Timeouts ohne explizite Fragmentierung werden nach RFC 8899 einmalig nachgeprueft.
     """
-    probe = probe_fn or (lambda h, sz: icmp_ping_df_probe(h, sz, timeout_ms=1200, source_ip=source_ip))
+    use_detailed_live = probe_fn is None
     effective_sleep = sleep_fn if sleep_fn is not None else (time.sleep if probe_fn is None else None)
     delay = max(0.0, float(probe_delay_sec))
     candidates: List[Tuple[str, bool]] = []
@@ -1488,15 +1511,30 @@ def measure_path_mtu_binary_search(
     probes_count = 0
     reachable = False
 
-    def _paced_probe(host: str, sz: int) -> bool:
+    def _paced_probe_detailed(host: str, sz: int) -> Tuple[bool, bool]:
         nonlocal probes_count
         if probes_count > 0 and delay > 0.0 and effective_sleep is not None:
             effective_sleep(delay)
         probes_count += 1
-        return bool(probe(host, sz))
+        if use_detailed_live:
+            return icmp_ping_df_probe_detailed(host, sz, timeout_ms=1200, source_ip=source_ip)
+        assert probe_fn is not None
+        ok = bool(probe_fn(host, sz))
+        return ok, (not ok)
+
+    def _paced_probe_confirm_loss(host: str, sz: int) -> bool:
+        ok, explicit_frag = _paced_probe_detailed(host, sz)
+        if ok:
+            return True
+        if explicit_frag:
+            return False
+        # RFC 8899 DPLPMTUD: Stiller Timeout ohne ICMP Fragmentation-Needed -> 1x bestaetigen
+        ok2, _ = _paced_probe_detailed(host, sz)
+        return ok2
 
     for cand, is_fb in candidates:
-        if _paced_probe(cand, low_payload):
+        ok, _ = _paced_probe_detailed(cand, low_payload)
+        if ok:
             chosen_host = cand
             used_fallback = is_fb
             reachable = True
@@ -1528,7 +1566,7 @@ def measure_path_mtu_binary_search(
         )
 
     # Schnellpfad: Prüfe zuerst ob volle Ethernet-MTU (1472 Payload = 1500 B) direkt durchgeht
-    if _paced_probe(chosen_host, high_payload):
+    if _paced_probe_confirm_loss(chosen_host, high_payload):
         best_payload = high_payload
     else:
         lo = low_payload
@@ -1536,7 +1574,7 @@ def measure_path_mtu_binary_search(
         best_payload = low_payload
         while lo <= hi:
             mid = (lo + hi) // 2
-            if _paced_probe(chosen_host, mid):
+            if _paced_probe_confirm_loss(chosen_host, mid):
                 best_payload = mid
                 lo = mid + 1
             else:
@@ -1545,12 +1583,12 @@ def measure_path_mtu_binary_search(
     path_mtu = best_payload + ICMP_IPV4_HEADER_BYTES
 
     # Schutz gegen rekursive PMTUD-Abwaertsspirale bei aktivem WireGuard-Tunnel:
-    # Wenn die Messung erkennbar durch den laufenden Tunnel gelaufen ist (<= aktive Tunnel-MTU + 16 B oder <= 1420 B),
+    # Wenn die Messung erkennbar durch den laufenden Tunnel gelaufen ist (<= aktive Tunnel-MTU + 16 B),
     # darf der WireGuard-Overhead (60/80 B) NICHT erneut abgezogen werden!
     suspected_in_tunnel = False
     if tunnel_active:
         ref_ceiling = (int(active_tunnel_mtu) + 16) if (active_tunnel_mtu and active_tunnel_mtu > 0) else 1420
-        if path_mtu <= max(1420, ref_ceiling):
+        if path_mtu <= ref_ceiling:
             suspected_in_tunnel = True
 
     if suspected_in_tunnel:
@@ -1560,8 +1598,12 @@ def measure_path_mtu_binary_search(
             dual_stack_inside=dual_stack_inside,
         )
         # Keine doppelte Overhead-Reduktion: bestehende gesunde Tunnel-MTU bzw. Kabel/DS-Lite-Empfehlung halten
-        base_keep = int(active_tunnel_mtu) if (active_tunnel_mtu and WG_MTU_MIN_FLOOR <= active_tunnel_mtu <= 1420) else max(path_mtu, WG_MTU_CABLE_DEFAULT)
-        safe_mtu = max(WG_MTU_MIN_FLOOR, min(1380, base_keep))
+        base_keep = (
+            int(active_tunnel_mtu)
+            if (active_tunnel_mtu and WG_MTU_MIN_FLOOR <= active_tunnel_mtu <= 1420)
+            else max(path_mtu, WG_MTU_CABLE_DEFAULT)
+        )
+        safe_mtu = max(WG_MTU_MIN_FLOOR, min(1420, base_keep))
         formula = (
             f"Aktiver VPN-Tunnel erkannt (gemessene Tunnel-Pfad-MTU: {path_mtu} B) – "
             f"kein doppelter {oh}-B-Abzug! Sichere Ziel-MTU: {safe_mtu} B "
@@ -1638,19 +1680,39 @@ def measure_latency_and_jitter(
     )
 
 
+def _is_ip_literal(value: str) -> bool:
+    raw = (value or "").strip().split("/", 1)[0].strip()
+    if not raw:
+        return False
+    try:
+        ipaddress.ip_address(raw)
+        return True
+    except ValueError:
+        return False
+
+
 def evaluate_dns_and_leaks(
     dns_servers: List[str],
     tunnel_mode: str,
     ping_fn: Optional[Callable[[str], Tuple[bool, Optional[int]]]] = None,
 ) -> Tuple[List[DnsCheckItem], str]:
-    """Prüft DNS-Server auf Erreichbarkeit/Latenz, IPv6-Timeout-Risiken und mögliche DNS-Leaks."""
+    """Prüft DNS-Server auf Erreichbarkeit/Latenz, IPv6-Timeout-Risiken, Hostnamen und mögliche DNS-Leaks."""
     fn = ping_fn or (lambda h: icmp_ping(h, timeout_ms=1000))
     checks: List[DnsCheckItem] = []
+    non_ip_servers: List[str] = []
 
     for srv in dns_servers:
         is_v6 = is_ipv6_literal_or_cidr(srv)
+        is_ip = _is_ip_literal(srv)
+        if not is_ip:
+            non_ip_servers.append(srv)
         ok, ms = fn(srv)
-        if ok:
+        if not is_ip:
+            note = (
+                f"Kein numerisches IP-Literal ('{srv}'): WireGuard für Windows benötigt IPv4/IPv6-Adressen "
+                "(Hostnamen schlagen außerhalb des Heim-LANs fehl)"
+            )
+        elif ok:
             note = f"Erreichbar ({ms} ms)"
         elif is_v6:
             note = "IPv6-DNS nicht erreichbar (kann DNS-Timeouts/Verzögerungen verursachen)"
@@ -1681,6 +1743,12 @@ def evaluate_dns_and_leaks(
                 f"IPv6-DNS {', '.join(unreachable_v6)} antwortet nicht: Kann Fallback-Timeouts oder "
                 "DNS-Leaks auf den System-DNS auslösen."
             )
+        elif non_ip_servers:
+            leak_warn = (
+                f"Nicht-numerischer DNS-Hostname ({', '.join(non_ip_servers)}): WireGuard für Windows benötigt "
+                "numerische IPv4/IPv6-Adressen (z. B. 192.168.178.1 oder 1.1.1.1) – Hostnamen funktionieren "
+                "außerhalb des Heim-LANs nicht."
+            )
         else:
             leak_warn = "DNS sauber im Profil hinterlegt (geringes DNS-Leak-Risiko)."
 
@@ -1699,6 +1767,8 @@ def build_scientific_report(
     dns_checks: List[DnsCheckItem],
     dns_leak_warning: str,
     live_model: Optional[WgConfigModel] = None,
+    config_valid: bool = True,
+    config_validation_error: str = "",
 ) -> ScientificAnalysisReport:
     """Erstellt die vollständige wissenschaftliche Vorher/Nachher-Auswertung inkl. Score & Maskierung."""
     model = parse_wg_conf_full(conf_text, conf_path) if conf_text and not is_dpapi_only else live_model
@@ -1819,6 +1889,7 @@ def build_scientific_report(
         # 4. DNS- & Leak-Check
         unreachable_v6 = [c.server for c in dns_checks if c.is_ipv6 and not c.reachable]
         reachable_v4 = [c.server for c in dns_checks if not c.is_ipv6]
+        non_ip_dns = [srv for srv in model.dns_servers if not _is_ip_literal(srv)]
         if not model.dns_servers:
             score -= 15 if "Full-Tunnel" in tunnel_mode else 5
             diffs.append(
@@ -1841,6 +1912,18 @@ def build_scientific_report(
                     status="OPTIMIEREN",
                     reason=dns_leak_warning,
                     auto_applicable=True,
+                )
+            )
+        elif non_ip_dns:
+            score -= 5
+            diffs.append(
+                OptimizationDiffItem(
+                    parameter="DNS / Hostname-Hinweis",
+                    before=", ".join(model.dns_servers),
+                    after="Numerische IPv4/IPv6-DNS empfohlen (z. B. 192.168.178.1 oder 1.1.1.1)",
+                    status="HINWEIS",
+                    reason=dns_leak_warning,
+                    auto_applicable=False,
                 )
             )
         else:
@@ -1955,6 +2038,29 @@ def build_scientific_report(
             )
         )
 
+    if not config_valid:
+        err_txt = (
+            (config_validation_error or "").strip()
+            or "Server-/Ungültige Config erkannt – keine Änderung ([Peer] Endpoint fehlt)."
+        )
+        diffs.insert(
+            0,
+            OptimizationDiffItem(
+                parameter="Config-Validierung (Client vs. Server)",
+                before="Server-/Ungültige Config (kein [Peer] Endpoint)",
+                after="Gültige Client-Config mit [Peer] Endpoint = host:port nötig",
+                status="WARNUNG",
+                reason=(
+                    f"{err_txt} — Schreibänderungen sind zum Schutz gesperrt. "
+                    "Bitte in der FRITZ!Box / auf dem VPN-Server eine echte Client-Konfiguration "
+                    "(mit [Peer] Endpoint=host:port, ohne Server-ListenPort) exportieren."
+                ),
+                auto_applicable=False,
+            ),
+        )
+        score = min(score - 65, 35)
+        frag_status = f"Ungültige/Server-Config – Schreibschutz aktiv | PMTUD-Empfehlung: {recommended_mtu} B"
+
     score = max(0, min(100, score))
 
     # Redacted Vorher/Nachher-Vorschau (PrivateKey & PresharedKey IMMER [REDACTED])
@@ -2002,6 +2108,8 @@ def build_scientific_report(
         before_preview_redacted=before_redacted,
         after_preview_redacted=after_redacted,
         raw_optimized_conf=raw_opt,
+        config_valid=bool(config_valid),
+        config_validation_error=str(config_validation_error or ""),
     )
 
 
@@ -2028,7 +2136,7 @@ class NetMaxEngine:
         self._last_synced_active_tunnel: str = ""
         self._handshake_hint_logged: bool = False
         self._warned_external_tunnels: Set[str] = set()
-        self._warned_watchdog_skips: Set[Tuple[str, str]] = set()
+        self._active_watchdog_skips: Dict[str, str] = {}
         self.tx_rollback = TransactionalRollbackEngine(
             snapshots_dir=self.config.path.parent / "snapshots",
             app_dir=APP_DIR,
@@ -2758,7 +2866,7 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
                 capture_output=True,
                 timeout=10,
                 shell=False,
-                creationflags=subprocess_creation_flags(),
+                creationflags=CREATE_NO_WINDOW,
             )
             if proc.returncode != 0 or not proc.stdout:
                 return "", "Unbekannt"
@@ -2799,6 +2907,10 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
                     adapters.append(tunnel.name)
                 if tunnel.conf_path and tunnel.conf_path.exists() and not tunnel.is_dpapi:
                     conf_paths.append(tunnel.conf_path)
+            if is_windows() and is_admin() and not self.event_horizon.is_running and adapters:
+                _ok_h, msg_h = self.event_horizon.recovery.heal_stale_loopback_dns(adapters)
+                if "bereinigt" in msg_h:
+                    self.logger.warn(f"[EventHorizon/Auto-Heal] {msg_h}")
             _snap, snap_path, _ps1_path = self.tx_rollback.create_verified_preflight_snapshot(
                 operation=operation_name,
                 adapter_names=adapters,
@@ -3468,15 +3580,22 @@ foreach ($n in $nics) {
             )
 
     def _warn_watchdog_skip_once(self, tunnel_name: str, reason: str) -> None:
-        """Protokolliert Watchdog-Schutz-Hinweise mit sauber getrenntem Tunnelnamen und Grund."""
+        """Protokolliert Watchdog-Schutz-Hinweise pro Tunnel + Grund genau 1x bis zum Statuswechsel."""
         clean_name = (tunnel_name or "").strip()
         clean_reason = (reason or "").strip()
-        key = (clean_name.casefold(), clean_reason)
-        if key not in self._warned_watchdog_skips:
-            self._warned_watchdog_skips.add(key)
+        norm_name = clean_name.casefold()
+        if self._active_watchdog_skips.get(norm_name) != clean_reason:
+            self._active_watchdog_skips[norm_name] = clean_reason
             self.logger.warn(
                 f"[Watchdog-Schutz] Tunnel '{clean_name}' übersprungen – {clean_reason}"
             )
+
+    def _reset_watchdog_skip_state(self, tunnel_name: str = "") -> None:
+        """Setzt den gemerkten Watchdog-Skip-Status bei Statuswechsel zurueck."""
+        if tunnel_name:
+            self._active_watchdog_skips.pop(tunnel_name.strip().casefold(), None)
+        else:
+            self._active_watchdog_skips.clear()
 
     @staticmethod
     def _format_single_line_ps_error(err: str) -> str:
@@ -3905,6 +4024,8 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
 
         self.logger.info(f"=== WISSENSCHAFTLICHE WIREGUARD-ANALYSE: {source_label} ===")
 
+        valid_cfg = True
+        valid_reason = ""
         if conf_text:
             local_gw = (self.state.nic_gateway or "").strip() or self.detect_default_gateway()
             valid_cfg, valid_reason = validate_client_config(conf_text, local_gateway=local_gw)
@@ -4013,8 +4134,11 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             dns_checks=dns_checks,
             dns_leak_warning=dns_leak_warning,
             live_model=model,
+            config_valid=valid_cfg,
+            config_validation_error=valid_reason if not valid_cfg else "",
         )
-        self.logger.ok(
+        audit_log_fn = self.logger.ok if report.config_valid else self.logger.warn
+        audit_log_fn(
             f"[Audit] Qualitäts-Score: {report.quality_score}/100 | "
             f"Empfohlene MTU: {report.recommended_mtu} B | {report.fragmentation_status}"
         )
@@ -4026,6 +4150,11 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         Konfiguration (MTU >= 1280 B, PersistentKeepalive, ggf. DNS-Bereinigung) an, speichert die neue
         Ziel-MTU für den Auto-Sync und synchronisiert den Tunnel kontrolliert neu.
         """
+        if not getattr(report, "config_valid", True):
+            return False, (
+                getattr(report, "config_validation_error", "")
+                or "Server-/Ungültige Config erkannt – keine Änderung."
+            )
         if not self.op_lock.acquire(blocking=False, op_name="optimizer"):
             return False, "Ein anderer Vorgang läuft bereits – bitte kurz warten."
         try:
@@ -4811,6 +4940,173 @@ Write-Output 'SERVICE_STARTED'
         finally:
             self.op_lock.release()
 
+    def start_event_horizon_transaction(
+        self,
+        on_deadman_armed: Optional[Callable[[str, str], None]] = None,
+        on_ui_refresh: Optional[Callable[[], None]] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Idempotenter Start von Event Horizon inklusive Pre-Flight-Snapshot,
+        3-Stufen-Gesundheitstest und 25s-Totmannschalter.
+        Wenn Event Horizon bereits aktiv ist oder ein Totmannschalter laeuft,
+        wird kein neuer Snapshot und kein zweiter Totmannschalter ausgelost.
+        """
+        if self.event_horizon.is_running:
+            self.logger.info(
+                f"[Event Horizon] DNS-Filter läuft bereits auf "
+                f"{self.event_horizon.bind_host}:{self.event_horizon.bind_port} – "
+                "kein erneuter Snapshot oder Neustart nötig."
+            )
+            if on_ui_refresh is not None:
+                on_ui_refresh()
+            return True, "already_running"
+
+        if self.tx_rollback.deadman.is_armed:
+            self.logger.warn(
+                "[Event Horizon] Ein aktiver Totmannschalter wartet bereits auf Bestätigung – Start übersprungen."
+            )
+            if on_ui_refresh is not None:
+                on_ui_refresh()
+            return False, "deadman_already_armed"
+
+        acquired = self.op_lock.acquire(blocking=False, op_name="event_horizon_start")
+        if not acquired:
+            self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Start übersprungen.")
+            if on_ui_refresh is not None:
+                on_ui_refresh()
+            return False, "busy"
+
+        try:
+            # Zweite Pruefung unter op_lock gegen parallele Doppelklick-Rennen
+            if self.event_horizon.is_running:
+                self.logger.info(
+                    f"[Event Horizon] DNS-Filter läuft bereits auf "
+                    f"{self.event_horizon.bind_host}:{self.event_horizon.bind_port} – "
+                    "kein erneuter Snapshot oder Neustart nötig."
+                )
+                if on_ui_refresh is not None:
+                    on_ui_refresh()
+                return True, "already_running"
+
+            if self.tx_rollback.deadman.is_armed:
+                self.logger.warn(
+                    "[Event Horizon] Ein aktiver Totmannschalter wartet bereits auf Bestätigung – Start übersprungen."
+                )
+                if on_ui_refresh is not None:
+                    on_ui_refresh()
+                return False, "deadman_already_armed"
+
+            adapters: List[str] = []
+            gw_ip = ""
+            if is_windows():
+                nic = self.detect_physical_nic()
+                if nic and nic.get("Name"):
+                    adapters.append(str(nic["Name"]))
+                gw_ip = str(self.detect_default_gateway() or "").strip()
+                if gw_ip:
+                    self.event_horizon.upstream.set_lan_dns_ip(gw_ip)
+                tunnel = self.get_selected_tunnel()
+                if tunnel and is_tunnel_active(tunnel):
+                    adapters.append(tunnel.name)
+
+            if is_windows() and is_admin() and adapters:
+                _ok_h, msg_h = self.event_horizon.recovery.heal_stale_loopback_dns(adapters)
+                if "bereinigt" in msg_h:
+                    self.logger.warn(f"[EventHorizon/Auto-Heal] {msg_h}")
+
+            # Fail-Closed Pre-Flight-Snapshot vor Adapter-DNS-Umstellung
+            snap_tx_id = ""
+            snap_path: Optional[Path] = None
+            if is_windows() and adapters:
+                try:
+                    snap, snap_path, _ps1 = self.tx_rollback.create_verified_preflight_snapshot(
+                        operation="event_horizon_dns_start",
+                        adapter_names=adapters,
+                    )
+                    snap_tx_id = snap.tx_id
+                except PreflightSnapshotError as snap_exc:
+                    self.logger.error(
+                        f"[Event Horizon/Fail-Closed] Start abgebrochen (0 Adapter geändert): {snap_exc}"
+                    )
+                    if on_ui_refresh is not None:
+                        on_ui_refresh()
+                    return False, f"snapshot_failed: {snap_exc}"
+
+            ok, msg = self.event_horizon.start(bind_adapters=adapters or None)
+            if not ok:
+                if not msg.startswith("Pausiert (Port-Konflikt)"):
+                    self.logger.error(f"[Event Horizon] {msg}")
+                if on_ui_refresh is not None:
+                    on_ui_refresh()
+                return False, msg
+
+            # 3-Stufen-Gesundheitstest + 25s Totmannschalter nach scharfer DNS-Umschaltung
+            if is_windows() and adapters and snap_path is not None:
+                bind_port = int(getattr(self.event_horizon, "bind_port", 53) or 53)
+
+                def _eh_dns_probe() -> Tuple[bool, str]:
+                    ok_d, det_d = probe_uncached_udp_dns(
+                        "127.0.0.1", "example.com", timeout_sec=2.5, port=bind_port
+                    )
+                    if ok_d:
+                        return True, det_d
+                    if bind_port == 53 and "RCODE=" not in det_d:
+                        try:
+                            infos = socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
+                            if infos:
+                                return True, f"System-Resolver-Fallback OK (example.com -> {infos[0][4][0]})"
+                        except OSError:
+                            pass
+                    return False, det_d
+
+                hc = run_three_stage_health_check(
+                    gateway_ip=gw_ip,
+                    check_dns_fn=_eh_dns_probe,
+                    run_ps_fn=run_powershell,
+                    max_total_sec=12.0,
+                )
+                if not hc.overall_ok:
+                    self.logger.error(
+                        f"[Event Horizon] 3-Stufen-Gesundheitstest fehlgeschlagen ({hc.summary}) "
+                        "-> sofortiger automatischer Rollback!"
+                    )
+                    self.event_horizon.stop(restore_dns=True)
+                    self.tx_rollback.rollback_from_snapshot(snapshot_path=snap_path)
+                    if on_ui_refresh is not None:
+                        on_ui_refresh()
+                    return False, f"health_check_failed: {hc.summary}"
+
+                self.logger.ok(f"[Event Horizon] 3-Stufen-Gesundheitstest bestanden: {hc.summary}")
+
+                def _auto_rollback_eh(reason: str) -> None:
+                    self.logger.warn(f"[Event Horizon/Totmannschalter] {reason} -> stelle Snapshot wieder her...")
+                    try:
+                        self.event_horizon.stop(restore_dns=True)
+                    except Exception:
+                        pass
+                    rb = self.tx_rollback.rollback_from_snapshot(snapshot_path=snap_path)
+                    if rb.restored_ok and rb.all_verified:
+                        self.logger.ok(f"[RESTORED_VERIFIED] {rb.summary}")
+                    else:
+                        self.logger.error(f"[RESTORE_FAILED] {rb.summary}")
+                    if on_ui_refresh is not None:
+                        on_ui_refresh()
+
+                tx_label = snap_tx_id or "eh_dns"
+                self.tx_rollback.deadman.arm(
+                    tx_id=tx_label,
+                    timeout_sec=DEADMAN_DEFAULT_TIMEOUT_SEC,
+                    on_rollback=_auto_rollback_eh,
+                )
+                if on_deadman_armed is not None:
+                    on_deadman_armed(tx_label, ", ".join(adapters))
+
+            if on_ui_refresh is not None:
+                on_ui_refresh()
+            return True, msg
+        finally:
+            self.op_lock.release()
+
     # ------------------------------------------------------------------
     # AUFGABENPLANUNG (AUTOSTART OHNE UAC-POPUP)
     # ------------------------------------------------------------------
@@ -5069,6 +5365,7 @@ Register-ScheduledTask `
                 skip_tunnel_name, skip_reason = skip_info
                 self._warn_watchdog_skip_once(skip_tunnel_name, skip_reason)
                 return
+            self._reset_watchdog_skip_state(tunnel.name)
 
             ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
             service_running = is_tunnel_active(tunnel)
@@ -6166,6 +6463,7 @@ class NetMaxDashboardApp(ctk.CTk):
         self._sci_last_report: Optional[ScientificAnalysisReport] = None
         self._sci_running = False
         self._eh_ui_refresh_pending = False
+        self._eh_tx_busy = False
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -7951,15 +8249,26 @@ class NetMaxDashboardApp(ctk.CTk):
         self.txt_sci_preview.insert("1.0", redact_wg_conf_text(report.after_preview_redacted))
         self.txt_sci_preview.configure(state="disabled")
 
-        self.btn_sci_apply.configure(
-            state="normal",
-            text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
-        )
+        if getattr(report, "config_valid", True):
+            self.btn_sci_apply.configure(
+                state="normal",
+                text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
+            )
+        else:
+            self.btn_sci_apply.configure(
+                state="disabled",
+                text="Schreibschutz: Server-/Ungültige Config (erst [Peer] Endpoint ergänzen)",
+            )
 
     def _on_sci_apply(self) -> None:
         report = self._sci_last_report
         if report is None:
             self.logger.warn("[Optimizer] Bitte zuerst eine Analyse ausführen.")
+            return
+        if not getattr(report, "config_valid", True):
+            self.logger.warn(
+                f"[Optimizer] {getattr(report, 'config_validation_error', '') or 'Server-/Ungültige Config erkannt – keine Änderung.'}"
+            )
             return
         if is_windows() and not is_admin() and (report.is_dpapi_only or bool(report.tunnel_name)):
             if not self._require_admin_guard("Wissenschaftliche WireGuard-Optimierung anwenden"):
@@ -8580,14 +8889,32 @@ class NetMaxDashboardApp(ctk.CTk):
             self.txt_eh_feed.insert("1.0", "\n".join(lines) + "\n")
             self.txt_eh_feed.configure(state="disabled")
 
+        if not getattr(self, "_eh_tx_busy", False):
+            for attr in ("btn_eh_start", "btn_eh_stop", "btn_eh_pause"):
+                btn = getattr(self, attr, None)
+                if btn is not None:
+                    try:
+                        if attr == "btn_eh_start":
+                            btn.configure(state="disabled" if stats.running else "normal")
+                        else:
+                            btn.configure(state="normal")
+                    except Exception:
+                        pass
+
     def _set_eh_buttons_busy(self, busy: bool) -> None:
         """Sperrt/entsperrt Event-Horizon-Aktionsbuttons auf dem UI-Thread gegen Doppelklick-Spam."""
-        state = "disabled" if busy else "normal"
+        self._eh_tx_busy = bool(busy)
+        eh_running = bool(getattr(self.engine.event_horizon, "is_running", False))
         for attr in ("btn_eh_start", "btn_eh_stop", "btn_eh_pause"):
             btn = getattr(self, attr, None)
             if btn is not None:
                 try:
-                    btn.configure(state=state)
+                    if busy:
+                        btn.configure(state="disabled")
+                    elif attr == "btn_eh_start":
+                        btn.configure(state="disabled" if eh_running else "normal")
+                    else:
+                        btn.configure(state="normal")
                 except Exception:
                     pass
 
@@ -8610,139 +8937,58 @@ class NetMaxDashboardApp(ctk.CTk):
                     pass
 
     def _on_eh_start(self) -> None:
+        if getattr(self, "_eh_tx_busy", False):
+            return
+        if self.engine.event_horizon.is_running:
+            self.logger.info(
+                f"[Event Horizon] DNS-Filter läuft bereits auf "
+                f"{self.engine.event_horizon.bind_host}:{self.engine.event_horizon.bind_port} – "
+                "kein erneuter Start nötig."
+            )
+            self._update_event_horizon_ui()
+            return
         if not self._require_admin_guard("Event Horizon DNS-Filter starten (Port 53 & lokales DNS-Backup)"):
             return
         self._set_eh_buttons_busy(True)
 
         def job() -> None:
-            acquired = self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_start")
-            if not acquired:
-                self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Start übersprungen.")
-                self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
-                return
             try:
-                adapters: List[str] = []
-                gw_ip = ""
-                if is_windows():
-                    nic = self.engine.detect_physical_nic()
-                    if nic and nic.get("Name"):
-                        adapters.append(str(nic["Name"]))
-                    gw_ip = str(self.engine.detect_default_gateway() or "").strip()
-                    if gw_ip:
-                        self.engine.event_horizon.upstream.set_lan_dns_ip(gw_ip)
-                    tunnel = self.engine.get_selected_tunnel()
-                    if tunnel and is_tunnel_active(tunnel):
-                        adapters.append(tunnel.name)
-
-                # Fail-Closed Pre-Flight-Snapshot vor Adapter-DNS-Umstellung
-                snap_tx_id = ""
-                snap_path: Optional[Path] = None
-                if is_windows() and adapters:
-                    try:
-                        snap, snap_path, _ps1 = self.engine.tx_rollback.create_verified_preflight_snapshot(
-                            operation="event_horizon_dns_start",
-                            adapter_names=adapters,
-                        )
-                        snap_tx_id = snap.tx_id
-                    except PreflightSnapshotError as snap_exc:
-                        self.logger.error(
-                            f"[Event Horizon/Fail-Closed] Start abgebrochen (0 Adapter geändert): {snap_exc}"
-                        )
-                        self._schedule_ui(self._update_event_horizon_ui)
-                        return
-
-                ok, msg = self.engine.event_horizon.start(bind_adapters=adapters or None)
-                if not ok:
-                    if not msg.startswith("Pausiert (Port-Konflikt)"):
-                        self.logger.error(f"[Event Horizon] {msg}")
-                    self._schedule_ui(self._update_event_horizon_ui)
-                    return
-
-                # 3-Stufen-Gesundheitstest + 25s Totmannschalter nach scharfer DNS-Umschaltung
-                if is_windows() and adapters and snap_path is not None:
-                    bind_port = int(getattr(self.engine.event_horizon, "bind_port", 53) or 53)
-
-                    def _eh_dns_probe() -> Tuple[bool, str]:
-                        ok_d, det_d = probe_uncached_udp_dns(
-                            "127.0.0.1", "example.com", timeout_sec=3.2, port=bind_port
-                        )
-                        if ok_d:
-                            return True, det_d
-                        if bind_port == 53 and "RCODE=" not in det_d:
-                            try:
-                                infos = socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
-                                if infos:
-                                    return True, f"System-Resolver-Fallback OK (example.com -> {infos[0][4][0]})"
-                            except OSError:
-                                pass
-                        return False, det_d
-
-                    hc = run_three_stage_health_check(
-                        gateway_ip=gw_ip,
-                        check_dns_fn=_eh_dns_probe,
-                        run_ps_fn=run_powershell,
-                        max_total_sec=10.0,
-                    )
-                    if not hc.overall_ok:
-                        self.logger.error(
-                            f"[Event Horizon] 3-Stufen-Gesundheitstest fehlgeschlagen ({hc.summary}) "
-                            "-> sofortiger automatischer Rollback!"
-                        )
-                        self.engine.event_horizon.stop(restore_dns=True)
-                        self.engine.tx_rollback.rollback_from_snapshot(snapshot_path=snap_path)
-                        self._schedule_ui(self._update_event_horizon_ui)
-                        return
-
-                    self.logger.ok(f"[Event Horizon] 3-Stufen-Gesundheitstest bestanden: {hc.summary}")
-
-                    def _auto_rollback_eh(reason: str) -> None:
-                        self.logger.warn(f"[Event Horizon/Totmannschalter] {reason} -> stelle Snapshot wieder her...")
-                        try:
-                            self.engine.event_horizon.stop(restore_dns=True)
-                        except Exception:
-                            pass
-                        rb = self.engine.tx_rollback.rollback_from_snapshot(snapshot_path=snap_path)
-                        if rb.restored_ok and rb.all_verified:
-                            self.logger.ok(f"[RESTORED_VERIFIED] {rb.summary}")
-                        else:
-                            self.logger.error(f"[RESTORE_FAILED] {rb.summary}")
-                        self._schedule_ui(self._update_event_horizon_ui)
-
-                    self.engine.tx_rollback.deadman.arm(
-                        tx_id=snap_tx_id or "eh_dns",
-                        timeout_sec=DEADMAN_DEFAULT_TIMEOUT_SEC,
-                        on_rollback=_auto_rollback_eh,
-                    )
+                def _show_deadman(_tx_id: str, adapters_lbl: str) -> None:
                     self._schedule_ui(
                         lambda: DeadMansSwitchDialog(
                             self,
                             deadman=self.engine.tx_rollback.deadman,
-                            operation_label=f"Event Horizon DNS-Umschaltung ({', '.join(adapters)})",
+                            operation_label=f"Event Horizon DNS-Umschaltung ({adapters_lbl})",
                             on_resolved=self._update_event_horizon_ui,
                         )
                     )
 
-                self._schedule_ui(self._update_event_horizon_ui)
+                self.engine.start_event_horizon_transaction(
+                    on_deadman_armed=_show_deadman,
+                    on_ui_refresh=lambda: self._schedule_ui(self._update_event_horizon_ui),
+                )
             finally:
-                self.engine.op_lock.release()
                 self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
 
         self._run_async(job)
 
     def _on_eh_stop(self) -> None:
+        if getattr(self, "_eh_tx_busy", False):
+            return
         self._set_eh_buttons_busy(True)
 
         def job() -> None:
-            acquired = self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_stop")
-            if not acquired:
-                self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Stop übersprungen.")
-                self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
-                return
             try:
-                self.engine.event_horizon.stop(restore_dns=True)
-                self._schedule_ui(self._update_event_horizon_ui)
+                acquired = self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_stop")
+                if not acquired:
+                    self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Stop übersprungen.")
+                    return
+                try:
+                    self.engine.event_horizon.stop(restore_dns=True)
+                    self._schedule_ui(self._update_event_horizon_ui)
+                finally:
+                    self.engine.op_lock.release()
             finally:
-                self.engine.op_lock.release()
                 self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
 
         self._run_async(job)
@@ -8966,6 +9212,15 @@ class NetMaxDashboardApp(ctk.CTk):
             # Crash-Recovery (rein lokale JSON-Prüfung, 0 externe Netzwerkanfragen)
             self.engine.event_horizon.recover_from_previous_crash_if_needed()
             scan_res = self.engine.run_readonly_system_scan()
+            if is_windows() and is_admin() and not self.engine.event_horizon.is_running:
+                try:
+                    nic = self.engine.detect_physical_nic()
+                    if nic and nic.get("Name"):
+                        _ok_h, msg_h = self.engine.event_horizon.recovery.heal_stale_loopback_dns([str(nic["Name"])])
+                        if "bereinigt" in msg_h:
+                            self.logger.warn(f"[EventHorizon/Auto-Heal] {msg_h}")
+                except Exception:
+                    pass
             if self._is_closing or self._stop_event.is_set():
                 return
             self.engine.refresh_telemetry()

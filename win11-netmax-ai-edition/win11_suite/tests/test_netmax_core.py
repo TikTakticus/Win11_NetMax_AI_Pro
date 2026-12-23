@@ -890,6 +890,60 @@ class TestScientificWireGuardOptimizer(unittest.TestCase):
             self.assertEqual(engine.get_target_mtu(), 1412)
             mock_restart.assert_called_once_with("home_wg", force_restart=True)
 
+    def test_scientific_report_blocks_server_config_and_flags_non_ip_dns_hostname(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            server_conf = (
+                "[Interface]\n"
+                f"PrivateKey = {'A' * 43}=\n"
+                "Address = 192.168.178.1/24\n"
+                "ListenPort = 51820\n"
+                "DNS = fritz.box\n"
+                "MTU = 1380\n\n"
+                "[Peer]\n"
+                f"PublicKey = {'B' * 43}=\n"
+                "AllowedIPs = 192.168.178.201/32\n"
+            )
+            valid_cfg, valid_err = app.validate_client_config(server_conf, local_gateway="192.168.178.1")
+            self.assertFalse(valid_cfg)
+            dns_checks, dns_warn = app.evaluate_dns_and_leaks(
+                ["fritz.box"],
+                "Split-Tunnel",
+                ping_fn=lambda _srv: (True, 1),
+            )
+            self.assertIn("fritz.box", dns_warn)
+            self.assertIn("IPv4/IPv6-Adressen", dns_warn)
+
+            pmtud = app.measure_path_mtu_binary_search(
+                target_host="1.1.1.1",
+                dual_stack_inside=True,
+                probe_fn=lambda _h, sz: sz <= 1432,
+            )
+            report = app.build_scientific_report(
+                source_label="wg_config.conf",
+                conf_text=server_conf,
+                conf_path=None,
+                tunnel_name="wg_config",
+                is_dpapi_only=False,
+                live_mtu=1380,
+                pmtud=pmtud,
+                endpoint_latency=app.LatencyStats(host="1.1.1.1", sent=4, received=4, loss_pct=0.0, avg_ms=22.0, jitter_ms=3.0),
+                dns_checks=dns_checks,
+                dns_leak_warning=dns_warn,
+                config_valid=valid_cfg,
+                config_validation_error=valid_err,
+            )
+            self.assertFalse(report.config_valid)
+            self.assertLessEqual(report.quality_score, 35)
+            self.assertNotIn("Optimal", report.fragmentation_status)
+            self.assertEqual(report.diffs[0].status, "WARNUNG")
+            self.assertIn("Config-Validierung", report.diffs[0].parameter)
+            self.assertTrue(any(d.parameter == "DNS / Hostname-Hinweis" for d in report.diffs))
+
+            ok_apply, msg_apply = engine.apply_scientific_optimization(report)
+            self.assertFalse(ok_apply)
+            self.assertIn("Server-/Ungültige Config", msg_apply)
+
     def test_log_line_color_classification(self) -> None:
         self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [OK] Verbunden"), "log_ok")
         self.assertEqual(app.NetMaxDashboardApp._classify_log_line_tag("[12:00:00] [WARN] Hinweis"), "log_warn")
@@ -1837,6 +1891,155 @@ class TestLog4RegressionFixes(unittest.TestCase):
         self.assertIn("kann nicht gestartet werden", formatted)
         self.assertIn("ServiceStartFailed", formatted)
         self.assertNotIn("In Zeile:1", formatted)
+
+    def test_idempotent_event_horizon_start_skips_snapshot_and_second_deadman(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                engine.event_horizon._running = True
+                engine.event_horizon.bind_port = 53
+                armed_callbacks: list[tuple[str, str]] = []
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(engine.tx_rollback, "create_verified_preflight_snapshot") as mock_snap,
+                    mock.patch.object(engine.event_horizon, "start") as mock_eh_start,
+                    mock.patch.object(engine.tx_rollback.deadman, "arm") as mock_arm,
+                ):
+                    ok, status = engine.start_event_horizon_transaction(
+                        on_deadman_armed=lambda tx, ad: armed_callbacks.append((tx, ad))
+                    )
+                self.assertTrue(ok)
+                self.assertEqual(status, "already_running")
+                mock_snap.assert_not_called()
+                mock_eh_start.assert_not_called()
+                mock_arm.assert_not_called()
+                self.assertEqual(armed_callbacks, [])
+
+                # Auch bei aktivem Totmannschalter darf kein weiterer Snapshot / Start ausgeloest werden
+                engine.event_horizon._running = False
+                engine.tx_rollback.deadman.arm("tx_active", timeout_sec=5.0)
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(engine.tx_rollback, "create_verified_preflight_snapshot") as mock_snap2,
+                    mock.patch.object(engine.event_horizon, "start") as mock_eh_start2,
+                ):
+                    ok2, status2 = engine.start_event_horizon_transaction()
+                self.assertFalse(ok2)
+                self.assertEqual(status2, "deadman_already_armed")
+                mock_snap2.assert_not_called()
+                mock_eh_start2.assert_not_called()
+                engine.tx_rollback.deadman.disarm_silent()
+            finally:
+                engine.logger.close()
+
+    def test_watchdog_skip_deduplicated_until_status_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            log_path = engine.logger.log_path
+            broken_conf = Path(tmpdir) / "wg_config.conf"
+            broken_conf.write_text(
+                "[Interface]\nPrivateKey = " + ("A" * 43 + "=") + "\nListenPort = 51820\n",
+                encoding="utf-8",
+            )
+            valid_conf = Path(tmpdir) / "wg_valid.conf"
+            valid_conf.write_text(
+                "[Interface]\nPrivateKey = " + ("A" * 43 + "=") + "\n\n[Peer]\nPublicKey = "
+                + ("B" * 43 + "=") + "\nEndpoint = 203.0.113.10:51820\nAllowedIPs = 0.0.0.0/0\n",
+                encoding="utf-8",
+            )
+            broken_tunnel = app.TunnelInfo(
+                name="wg_config",
+                service_name="WireGuardTunnel$wg_config",
+                service_exists=True,
+                service_status="Stopped",
+                conf_path=broken_conf,
+            )
+            healthy_tunnel = app.TunnelInfo(
+                name="wg_config",
+                service_name="WireGuardTunnel$wg_config",
+                service_exists=True,
+                service_status="Running",
+                conf_path=valid_conf,
+            )
+            try:
+                # 3 Ticks in Folge mit gleichem Grund -> genau 1 Log-Eintrag
+                with mock.patch.object(engine, "get_selected_tunnel", return_value=broken_tunnel):
+                    engine.watchdog_tick()
+                    engine.watchdog_tick()
+                    engine.watchdog_tick()
+
+                # Statuswechsel: Tunnel wird voruebergehend gueltig & gesund -> Skip-Status wird zurueckgesetzt
+                with (
+                    mock.patch.object(engine, "get_selected_tunnel", return_value=healthy_tunnel),
+                    mock.patch.object(app, "icmp_ping", return_value=(True, 11)),
+                ):
+                    engine.watchdog_tick()
+
+                # Zurueck im fehlerhaften Zustand -> nach Statuswechsel genau 1 neuer Eintrag (= insgesamt 2)
+                with mock.patch.object(engine, "get_selected_tunnel", return_value=broken_tunnel):
+                    engine.watchdog_tick()
+                    engine.watchdog_tick()
+            finally:
+                engine.logger.close()
+
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("[Watchdog-Schutz] Tunnel 'wg_config' übersprungen"), 2)
+
+    def test_get_active_power_scheme_powercfg_fallback_no_nameerror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            fake_proc = mock.MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.stdout = (
+                b"Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)\r\n"
+            )
+            with (
+                mock.patch.object(app, "is_windows", return_value=True),
+                mock.patch.object(app, "run_powershell", return_value=(1, "", "CIM unavailable")),
+                mock.patch.object(app.subprocess, "run", return_value=fake_proc) as mock_sub,
+            ):
+                guid, name = engine.get_active_power_scheme()
+            self.assertEqual(guid, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+            self.assertEqual(name, "High performance")
+            self.assertEqual(mock_sub.call_args.kwargs.get("creationflags"), app.CREATE_NO_WINDOW)
+
+    def test_pmtud_does_not_misclassify_1420b_wan_when_active_tunnel_is_1360(self) -> None:
+        # Wenn aktiver Tunnel=1360 B (Schwelle 1376 B) und Endpunkt-Sonde 1420 B (= 1392 B Payload) erreicht,
+        # darf das echte Underlay NICHT wegen max(1420, 1376) als In-Tunnel verworfen werden.
+        res = app.measure_path_mtu_binary_search(
+            target_host="203.0.113.10",
+            ipv6_outer=False,
+            dual_stack_inside=True,
+            probe_fn=lambda _h, sz: sz <= 1392,
+            tunnel_active=True,
+            active_tunnel_mtu=1360,
+        )
+        self.assertTrue(res.measured_live)
+        self.assertEqual(res.path_mtu, 1420)
+        self.assertEqual(res.optimal_tunnel_mtu, 1340)
+
+    def test_pmtud_rfc8899_reprobes_once_on_transient_silent_timeout(self) -> None:
+        # Simuliert 1x stillen Paketverlust (False, False) auf 1472 B, danach Erfolg -> kein falscher Downward-Bisect
+        calls: list[tuple[str, int]] = []
+
+        def flaky_detailed(host: str, size: int, timeout_ms: int = 1200, source_ip: str = ""):
+            calls.append((host, size))
+            if size == 1472 and sum(1 for _, s in calls if s == 1472) == 1:
+                return False, False
+            return (size <= 1472), (size > 1472)
+
+        with mock.patch.object(app, "icmp_ping_df_probe_detailed", side_effect=flaky_detailed):
+            res = app.measure_path_mtu_binary_search(
+                target_host="1.1.1.1",
+                ipv6_outer=False,
+                dual_stack_inside=True,
+                probe_delay_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertTrue(res.measured_live)
+        self.assertEqual(res.path_mtu, 1500)
+        self.assertEqual(res.optimal_tunnel_mtu, 1420)
+        self.assertEqual(sum(1 for _, s in calls if s == 1472), 2)
 
 
 if __name__ == "__main__":

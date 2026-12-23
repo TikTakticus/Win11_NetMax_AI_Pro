@@ -440,6 +440,247 @@ class TestHealthCheckDeadMansSwitchAndEmergencyScript(unittest.TestCase):
         self.assertEqual(attempts["n"], 2)
 
 
+class TestBinaryIdenticalWgConfRollback(unittest.TestCase):
+    """Regressionstests fuer netmax_wg_5.log: binaer-identischer WireGuardConf-Rollback (CRLF/BOM) & Logging."""
+
+    def test_binary_identical_wg_conf_rollback_preserves_crlf_bom_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            conf = tmp_path / "wg_config.conf"
+            raw_original = b"\xef\xbb\xbf[Interface]\r\nPrivateKey = AAAA\r\nListenPort = 51820\r\n\n[Peer]\r\nPublicKey = BBBB\r\n"
+            conf.write_bytes(raw_original)
+            expected_sha = tr.compute_bytes_sha256(raw_original)
+
+            logs: list[tuple[str, str]] = []
+            engine = tr.TransactionalRollbackEngine(
+                snapshots_dir=tmp_path / "snaps",
+                app_dir=tmp_path / "app",
+                is_windows_fn=lambda: False,
+                log_fn=lambda lvl, msg: logs.append((lvl, msg)),
+            )
+
+            snap, snap_path, ps1_path = engine.create_verified_preflight_snapshot(
+                operation="wg_conf_binary_test",
+                wg_conf_paths=[conf],
+            )
+            self.assertEqual(len(snap.wg_confs), 1)
+            self.assertEqual(snap.wg_confs[0].sha256, expected_sha)
+            self.assertTrue(snap.wg_confs[0].content_b64)
+            self.assertIn("WriteAllBytes", ps1_path.read_text(encoding="ascii"))
+
+            # 1) Datei unveraendert -> Rollback ueberspringt Schreibvorgang mit explizitem Grund + RESTORED_VERIFIED
+            logs.clear()
+            rb_skip = engine.rollback_from_snapshot(snapshot_path=snap_path)
+            self.assertTrue(rb_skip.all_verified)
+            self.assertEqual(conf.read_bytes(), raw_original)
+            self.assertTrue(
+                any("übersprungen (bereits bit-identisch" in msg for _lvl, msg in logs),
+                f"Skip-Log fehlt: {logs}",
+            )
+
+            # 2) Datei veraendert (z.B. falscher Zeilenumbruch) -> binaer-identische Wiederherstellung + RESTORED_VERIFIED
+            logs.clear()
+            conf.write_bytes(raw_original.replace(b"\r\n", b"\r\r\n"))
+            rb_restore = engine.rollback_from_snapshot(snapshot_path=snap_path)
+            self.assertTrue(rb_restore.all_verified)
+            self.assertEqual(conf.read_bytes(), raw_original)
+            self.assertEqual(tr.compute_bytes_sha256(conf.read_bytes()), expected_sha)
+            self.assertTrue(
+                any("binär-identisch wiederhergestellt" in msg for _lvl, msg in logs),
+                f"Restore-Log fehlt: {logs}",
+            )
+
+            # 3) Schreibfehler beim Restore -> Exception wird NICHT verschluckt, sondern explizit geloggt + RESTORE_FAILED
+            logs.clear()
+            conf.write_bytes(b"[Interface]\nBroken = 1\n")
+            with mock.patch.object(tr, "atomic_write_bytes", side_effect=PermissionError("WinError 5 Zugriff verweigert")):
+                rb_err = engine.rollback_from_snapshot(snapshot_path=snap_path)
+            self.assertFalse(rb_err.all_verified)
+            self.assertTrue(
+                any(lvl == "error" and "WinError 5 Zugriff verweigert" in msg for lvl, msg in logs),
+                f"Fehler-Log fehlt: {logs}",
+            )
+            self.assertTrue(
+                any(v.subsystem == "WireGuardConf" and v.status == "RESTORE_FAILED" for v in rb_err.verifications)
+            )
+
+
+class TestLoopbackSnapshotAndHealthCheckDeadlineFixes(unittest.TestCase):
+    """Regressionstests fuer netmax_wg_80bf2313.log (18:32-18:33): 127.0.0.1-Snapshot & Stufe-2-Deadline."""
+
+    def test_capture_adapter_snapshots_filters_stale_loopback_for_baseline(self) -> None:
+        raw_json = json.dumps(
+            [
+                {
+                    "Name": "Ethernet",
+                    "InterfaceIndex": 5,
+                    "InterfaceGuid": "{11111111-1111-1111-1111-111111111111}",
+                    "Ipv4Mtu": 1500,
+                    "Ipv6Mtu": 1500,
+                    "Ipv4DnsServers": ["127.0.0.1"],
+                    "Ipv4DnsIsDhcp": False,
+                    "Ipv6DnsServers": ["::1"],
+                    "Ipv6DnsIsDhcp": False,
+                    "Ipv4Metric": 25,
+                    "Ipv6Metric": 25,
+                    "AutomaticMetricV4": True,
+                    "AutomaticMetricV6": True,
+                }
+            ]
+        )
+        # Pre-Flight-Snapshot (ignore_loopback_dns=True): darf 127.0.0.1 niemals als statisches Soll einfrieren
+        snaps_base = tr.capture_windows_adapter_snapshots(
+            ["Ethernet"],
+            run_ps_fn=lambda _ps, _t: (0, raw_json, ""),
+            ignore_loopback_dns=True,
+        )
+        self.assertEqual(len(snaps_base), 1)
+        self.assertTrue(snaps_base[0].ipv4_dns_is_dhcp)
+        self.assertEqual(snaps_base[0].ipv4_dns_servers, [])
+        self.assertTrue(snaps_base[0].ipv6_dns_is_dhcp)
+        self.assertEqual(snaps_base[0].ipv6_dns_servers, [])
+
+        # Post-Rollback-Verifikation (ignore_loopback_dns=False): sieht echtes verbliebenes 127.0.0.1
+        snaps_raw = tr.capture_windows_adapter_snapshots(
+            ["Ethernet"],
+            run_ps_fn=lambda _ps, _t: (0, raw_json, ""),
+            ignore_loopback_dns=False,
+        )
+        self.assertFalse(snaps_raw[0].ipv4_dns_is_dhcp)
+        self.assertEqual(snaps_raw[0].ipv4_dns_servers, ["127.0.0.1"])
+
+    def test_three_stage_health_check_never_blames_stage2_when_ok2_true_past_deadline(self) -> None:
+        clock = {"t": 100.0}
+
+        def fake_monotonic() -> float:
+            return clock["t"]
+
+        def slow_but_ok_dns() -> tuple[bool, str]:
+            # Simuliere langsame Aufloesung > max_total_sec, die aber letztlich OK zurueckgibt
+            clock["t"] += 15.0
+            return True, "System-Resolver-Fallback OK (example.com -> 93.184.216.34)"
+
+        with (
+            mock.patch.object(tr.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(tr, "probe_tcp_socket", return_value=(True, "TCP 1.1.1.1:443 OK (10 ms)")),
+        ):
+            report = tr.run_three_stage_health_check(
+                check_gateway_fn=lambda: (True, "Gateway ICMP 192.168.178.1 OK (1 ms)"),
+                check_dns_fn=slow_but_ok_dns,
+                max_total_sec=10.0,
+            )
+
+        self.assertTrue(report.overall_ok, report.summary)
+        self.assertNotIn("Stufe 2 (DNS) fehlgeschlagen", report.summary)
+        self.assertEqual(len(report.stages), 3)
+        self.assertTrue(all(s.ok for s in report.stages))
+
+    def test_verify_rollback_handles_legacy_poisoned_loopback_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            engine = tr.TransactionalRollbackEngine(
+                snapshots_dir=tmp_path / "snaps",
+                app_dir=tmp_path / "app",
+                is_windows_fn=lambda: False,
+            )
+            legacy_snap = tr.SystemSnapshot(
+                tx_id="tx_legacy_poisoned",
+                created_at="2026-12-23T18:32:41",
+                operation="event_horizon_dns_start",
+                adapters=[
+                    tr.AdapterSnapshot(
+                        name="Ethernet",
+                        ipv4_mtu=1500,
+                        ipv6_mtu=1500,
+                        ipv4_dns_servers=["127.0.0.1"],
+                        ipv4_dns_is_dhcp=False,
+                        ipv6_dns_servers=["::1"],
+                        ipv6_dns_is_dhcp=False,
+                    )
+                ],
+            )
+            # Fall 1: System wurde korrekt auf DHCP ('192.168.178.1') wiederhergestellt -> RESTORED_VERIFIED
+            actual_ok = [
+                tr.AdapterSnapshot(
+                    name="Ethernet",
+                    ipv4_mtu=1500,
+                    ipv6_mtu=1500,
+                    ipv4_dns_servers=["192.168.178.1"],
+                    ipv4_dns_is_dhcp=True,
+                    ipv6_dns_servers=[],
+                    ipv6_dns_is_dhcp=True,
+                )
+            ]
+            ver_ok = engine.verify_rollback_against_snapshot(
+                legacy_snap,
+                read_adapters_fn=lambda _names: actual_ok,
+            )
+            self.assertEqual(len(ver_ok), 1)
+            self.assertEqual(ver_ok[0].status, "RESTORED_VERIFIED")
+            self.assertIn("Loopback->DHCP bereinigt", ver_ok[0].expected)
+
+            # Fall 2: System hat weiterhin 127.0.0.1 -> muss weiterhin RESTORE_FAILED bleiben
+            actual_stuck = [
+                tr.AdapterSnapshot(
+                    name="Ethernet",
+                    ipv4_mtu=1500,
+                    ipv6_mtu=1500,
+                    ipv4_dns_servers=["127.0.0.1"],
+                    ipv4_dns_is_dhcp=False,
+                )
+            ]
+            ver_fail = engine.verify_rollback_against_snapshot(
+                legacy_snap,
+                read_adapters_fn=lambda _names: actual_stuck,
+            )
+            self.assertEqual(len(ver_fail), 1)
+            self.assertEqual(ver_fail[0].status, "RESTORE_FAILED")
+
+    def test_verify_rollback_catches_stuck_ipv6_loopback_even_when_ipv4_is_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            engine = tr.TransactionalRollbackEngine(
+                snapshots_dir=tmp_path / "snaps",
+                app_dir=tmp_path / "app",
+                is_windows_fn=lambda: False,
+            )
+            clean_snap = tr.SystemSnapshot(
+                tx_id="tx_clean_dual",
+                created_at="2026-12-23T19:00:00",
+                operation="event_horizon_dns_start",
+                adapters=[
+                    tr.AdapterSnapshot(
+                        name="Ethernet",
+                        ipv4_mtu=1500,
+                        ipv6_mtu=1500,
+                        ipv4_dns_servers=["192.168.178.1"],
+                        ipv4_dns_is_dhcp=True,
+                        ipv6_dns_servers=[],
+                        ipv6_dns_is_dhcp=True,
+                    )
+                ],
+            )
+            stuck_v6_actual = [
+                tr.AdapterSnapshot(
+                    name="Ethernet",
+                    ipv4_mtu=1500,
+                    ipv6_mtu=1500,
+                    ipv4_dns_servers=["192.168.178.1"],
+                    ipv4_dns_is_dhcp=True,
+                    ipv6_dns_servers=["::1"],
+                    ipv6_dns_is_dhcp=False,
+                )
+            ]
+            ver = engine.verify_rollback_against_snapshot(
+                clean_snap,
+                read_adapters_fn=lambda _names: stuck_v6_actual,
+            )
+            self.assertEqual(len(ver), 1)
+            self.assertEqual(ver[0].status, "RESTORE_FAILED")
+            self.assertIn("Loopback", ver[0].detail)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -101,6 +101,27 @@ def atomic_write_text(
                 pass
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Schreibt Rohbytes binaer-identisch und atomar (.tmp -> flush -> fsync -> os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def is_valid_host_or_ip(value: str) -> bool:
     """Lehnt leere Werte, fuehrende '-' Flags und ungueltige Hosts strikt ab."""
     v = (value or "").strip()
@@ -170,6 +191,7 @@ class WgConfSnapshot:
     existed: bool = False
     content: str = ""
     sha256: str = ""
+    content_b64: str = ""
 
 
 @dataclass
@@ -283,14 +305,28 @@ class TransactionOutcome:
 # WINDOWS-11-SYSTEMZUSTANDS-ERFASSUNG (ADAPTER, DHCP-VS-STATIC, REGISTRY, FW)
 # ==============================================================================
 
+def _is_loopback_dns_ip(ip_str: str) -> bool:
+    raw = str(ip_str or "").strip()
+    if not raw:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+        return bool(ip_obj.is_loopback or ip_obj.is_unspecified)
+    except ValueError:
+        return raw in ("127.0.0.1", "::1", "0.0.0.0", "::")
+
+
 def capture_windows_adapter_snapshots(
     adapter_names: Sequence[str],
     run_ps_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+    ignore_loopback_dns: bool = True,
 ) -> List[AdapterSnapshot]:
     """
     Erfasst pro Adapter IPv4/IPv6 MTU, DNS-Server, echtes DHCP-vs-Statisch-Flag
     (aus HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip(6)\\Parameters\\Interfaces\\{Guid}\\NameServer)
     sowie InterfaceMetric und AutomaticMetric.
+    Bei ignore_loopback_dns=True (Pre-Flight-Basis) werden verwaiste 127.0.0.1/::1-Eintraege
+    nicht als statisches Soll eingefroren, sodass ein Rollback sauber auf DHCP zurueckkehrt.
     """
     clean_names: List[str] = []
     seen = set()
@@ -380,6 +416,20 @@ if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Dep
             v6s = item.get("Ipv6DnsServers") or []
             if isinstance(v6s, str):
                 v6s = [v6s]
+            v4_raw = [str(x).strip() for x in v4s if str(x).strip()]
+            v6_raw = [str(x).strip() for x in v6s if str(x).strip()]
+            v4_dhcp = bool(item.get("Ipv4DnsIsDhcp", True))
+            v6_dhcp = bool(item.get("Ipv6DnsIsDhcp", True))
+            if ignore_loopback_dns:
+                v4_clean = [x for x in v4_raw if not _is_loopback_dns_ip(x)]
+                v6_clean = [x for x in v6_raw if not _is_loopback_dns_ip(x)]
+                if not v4_dhcp and not v4_clean:
+                    v4_dhcp = True
+                if not v6_dhcp and not v6_clean:
+                    v6_dhcp = True
+            else:
+                v4_clean = v4_raw
+                v6_clean = v6_raw
             snaps.append(
                 AdapterSnapshot(
                     name=str(item.get("Name") or ""),
@@ -387,10 +437,10 @@ if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Dep
                     interface_guid=str(item.get("InterfaceGuid") or ""),
                     ipv4_mtu=item.get("Ipv4Mtu"),
                     ipv6_mtu=item.get("Ipv6Mtu"),
-                    ipv4_dns_servers=[str(x).strip() for x in v4s if str(x).strip()],
-                    ipv4_dns_is_dhcp=bool(item.get("Ipv4DnsIsDhcp", True)),
-                    ipv6_dns_servers=[str(x).strip() for x in v6s if str(x).strip()],
-                    ipv6_dns_is_dhcp=bool(item.get("Ipv6DnsIsDhcp", True)),
+                    ipv4_dns_servers=v4_clean,
+                    ipv4_dns_is_dhcp=v4_dhcp,
+                    ipv6_dns_servers=v6_clean,
+                    ipv6_dns_is_dhcp=v6_dhcp,
                     ipv4_metric=item.get("Ipv4Metric"),
                     ipv6_metric=item.get("Ipv6Metric"),
                     automatic_metric_v4=item.get("AutomaticMetricV4"),
@@ -560,10 +610,11 @@ def capture_wg_conf_snapshots(conf_paths: Sequence[Path]) -> List[WgConfSnapshot
                     existed=True,
                     content=text,
                     sha256=compute_bytes_sha256(raw_bytes),
+                    content_b64=base64.b64encode(raw_bytes).decode("ascii"),
                 )
             )
         else:
-            snaps.append(WgConfSnapshot(path=str(path_obj), existed=False, content="", sha256=""))
+            snaps.append(WgConfSnapshot(path=str(path_obj), existed=False, content="", sha256="", content_b64=""))
     return snaps
 
 
@@ -771,9 +822,12 @@ def run_three_stage_health_check(
     else:
         ok1, det1 = True, "Kein physisches Gateway angegeben (Stufe 1 uebersprungen)"
     stages.append(HealthCheckStageResult("1_Gateway", bool(ok1), det1, round((time.perf_counter() - s1_t0) * 1000.0, 1)))
-    if not ok1 or time.monotonic() >= deadline:
+    if not ok1:
         total_ms = round((time.monotonic() - t_start) * 1000.0, 1)
         return HealthCheckReport(False, stages, total_ms, f"Gesundheitstest Stufe 1 fehlgeschlagen: {det1}")
+    if time.monotonic() >= deadline:
+        total_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+        return HealthCheckReport(False, stages, total_ms, f"Gesundheitstest Zeitueberschreitung nach Stufe 1 ({det1})")
 
     # --- Stufe 2: Echte UDP-DNS-Anfrage (mit 1 Wiederholung + System-Resolver-Fallback) ---
     s2_t0 = time.perf_counter()
@@ -804,7 +858,7 @@ def run_three_stage_health_check(
             except OSError:
                 pass
     stages.append(HealthCheckStageResult("2_DNS_Uncached", bool(ok2), det2, round((time.perf_counter() - s2_t0) * 1000.0, 1)))
-    if not ok2 or time.monotonic() >= deadline:
+    if not ok2:
         total_ms = round((time.monotonic() - t_start) * 1000.0, 1)
         return HealthCheckReport(False, stages, total_ms, f"Gesundheitstest Stufe 2 (DNS) fehlgeschlagen: {det2}")
 
@@ -815,8 +869,9 @@ def run_three_stage_health_check(
     else:
         ok3 = False
         det3 = "Kein externes Ziel erreichbar"
-        for host, port in external_targets:
-            rem = _remaining()
+        for idx, (host, port) in enumerate(external_targets):
+            raw_rem = deadline - time.monotonic()
+            rem = raw_rem if raw_rem >= 0.8 else (1.5 if idx == 0 else 0.0)
             if rem <= 0.4:
                 break
             ok3, det3 = probe_tcp_socket(host, port, timeout_sec=min(2.0, rem))
@@ -1015,15 +1070,20 @@ def generate_emergency_rollback_ps1(snapshot: SystemSnapshot) -> str:
         "    $alias = [string]$ad.name",
         "    Write-Host ('[Adapter] Restoring: ' + $alias) -ForegroundColor White",
         "    try {",
-        "        if ($ad.ipv4_dns_is_dhcp) {",
-        "            Set-DnsClientServerAddress -InterfaceAlias $alias -ResetServerAddresses -ErrorAction SilentlyContinue",
-        "        } elseif ($ad.ipv4_dns_servers -and @($ad.ipv4_dns_servers).Count -gt 0) {",
-        "            Set-DnsClientServerAddress -InterfaceAlias $alias -ServerAddresses @($ad.ipv4_dns_servers) -ErrorAction SilentlyContinue",
-        "        } else {",
-        "            Set-DnsClientServerAddress -InterfaceAlias $alias -ResetServerAddresses -ErrorAction SilentlyContinue",
+        "        $safeV4 = @($ad.ipv4_dns_servers | Where-Object { $_ -and $_ -ne '127.0.0.1' -and $_ -ne '0.0.0.0' })",
+        "        $safeV6 = @($ad.ipv6_dns_servers | Where-Object { $_ -and $_ -ne '::1' -and $_ -ne '::' })",
+        "        Set-DnsClientServerAddress -InterfaceAlias $alias -ResetServerAddresses -ErrorAction SilentlyContinue",
+        "        $staticDns = @()",
+        "        if (-not $ad.ipv4_dns_is_dhcp -and $safeV4.Count -gt 0) { $staticDns += $safeV4 }",
+        "        if (-not $ad.ipv6_dns_is_dhcp -and $safeV6.Count -gt 0) { $staticDns += $safeV6 }",
+        "        if ($staticDns.Count -gt 0) {",
+        "            Set-DnsClientServerAddress -InterfaceAlias $alias -ServerAddresses $staticDns -ErrorAction SilentlyContinue",
         "        }",
-        "        if (-not $ad.ipv6_dns_is_dhcp -and $ad.ipv6_dns_servers -and @($ad.ipv6_dns_servers).Count -gt 0) {",
-        "            Set-DnsClientServerAddress -InterfaceAlias $alias -ServerAddresses @($ad.ipv6_dns_servers) -ErrorAction SilentlyContinue",
+        "        if ($ad.ipv4_dns_is_dhcp -or $safeV4.Count -eq 0) {",
+        "            & netsh.exe interface ipv4 set dnsservers name=$alias source=dhcp | Out-Null",
+        "        }",
+        "        if ($ad.ipv6_dns_is_dhcp -or $safeV6.Count -eq 0) {",
+        "            & netsh.exe interface ipv6 set dnsservers name=$alias source=dhcp | Out-Null",
         "        }",
         "        if ($null -ne $ad.ipv4_mtu -and [int]$ad.ipv4_mtu -ge 1280) {",
         "            & netsh.exe interface ipv4 set subinterface $alias ('mtu=' + [int]$ad.ipv4_mtu) 'store=active' | Out-Null",
@@ -1092,14 +1152,18 @@ def generate_emergency_rollback_ps1(snapshot: SystemSnapshot) -> str:
         "    $failed++",
         "}",
         "",
-        "# 5) Restore WireGuard .conf files (if snapshotted)",
+        "# 5) Restore WireGuard .conf files (binary-identical if snapshotted with content_b64)",
         "foreach ($wc in @($snap.wg_confs)) {",
         "    if (-not $wc -or -not $wc.path) { continue }",
         "    try {",
         "        if ($wc.existed) {",
         "            $dir = Split-Path -Parent $wc.path",
         "            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }",
-        "            [System.IO.File]::WriteAllText($wc.path, [string]$wc.content, [System.Text.UTF8Encoding]::new($false))",
+        "            if ($wc.content_b64) {",
+        "                [System.IO.File]::WriteAllBytes($wc.path, [System.Convert]::FromBase64String([string]$wc.content_b64))",
+        "            } else {",
+        "                [System.IO.File]::WriteAllText($wc.path, [string]$wc.content, [System.Text.UTF8Encoding]::new($false))",
+        "            }",
         "            Write-Host ('  [RESTORED_VERIFIED] WireGuard conf restored: ' + $wc.path) -ForegroundColor Green",
         "            $verified++",
         "        }",
@@ -1330,18 +1394,50 @@ class TransactionalRollbackEngine:
         """Stellt alle Subsysteme eines verifizierten Snapshots auf Windows wieder her."""
         win_ps = self._run_ps if (self._is_windows() and self._run_ps is not None) else None
 
-        # 1) WireGuard .conf Dateien atomar wiederherstellen
+        # 1) WireGuard .conf Dateien binaer-identisch & atomar wiederherstellen
         for wc in snap.wg_confs:
             if not wc.path:
+                self._log("info", "[Rollback/WireGuardConf] Übersprungen (kein Dateipfad im Snapshot).")
                 continue
             p = Path(wc.path)
-            if wc.existed:
-                atomic_write_text(p, wc.content, encoding="utf-8")
-            elif p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+            try:
+                if wc.existed:
+                    if wc.content_b64:
+                        raw_bytes = base64.b64decode(wc.content_b64.encode("ascii"))
+                    else:
+                        raw_bytes = (wc.content or "").encode("utf-8")
+                    expected_sha = (wc.sha256 or compute_bytes_sha256(raw_bytes)).lower()
+                    if p.exists() and expected_sha:
+                        current_sha = compute_bytes_sha256(p.read_bytes()).lower()
+                        if current_sha == expected_sha:
+                            self._log(
+                                "info",
+                                f"[Rollback/WireGuardConf] {p.name}: übersprungen (bereits bit-identisch, sha256={expected_sha[:12]}).",
+                            )
+                            continue
+                    atomic_write_bytes(p, raw_bytes)
+                    written_sha = compute_bytes_sha256(p.read_bytes()).lower() if p.exists() else ""
+                    self._log(
+                        "ok",
+                        f"[Rollback/WireGuardConf] {p.name}: binär-identisch wiederhergestellt ({len(raw_bytes)} B, sha256={written_sha[:12]}).",
+                    )
+                else:
+                    if p.exists():
+                        p.unlink()
+                        self._log(
+                            "ok",
+                            f"[Rollback/WireGuardConf] {p.name}: entfernt (existierte vor Transaktion nicht).",
+                        )
+                    else:
+                        self._log(
+                            "info",
+                            f"[Rollback/WireGuardConf] {p.name}: übersprungen (existierte weder vor noch nach Transaktion).",
+                        )
+            except Exception as exc:
+                self._log(
+                    "error",
+                    f"[Rollback/WireGuardConf] {p.name}: Fehler bei Wiederherstellung ({type(exc).__name__}: {exc})",
+                )
 
         if win_ps is None:
             return
@@ -1352,19 +1448,26 @@ class TransactionalRollbackEngine:
                 continue
             alias_q = ps_quote(ad.name)
             cmds: List[str] = []
-            if ad.ipv4_dns_is_dhcp or not ad.ipv4_dns_servers:
-                cmds.append(
-                    f"Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ResetServerAddresses -ErrorAction SilentlyContinue"
-                )
-            else:
-                srvs = ",".join(ps_quote(s) for s in ad.ipv4_dns_servers)
+            safe_v4 = [s for s in ad.ipv4_dns_servers if not _is_loopback_dns_ip(s)]
+            safe_v6 = [s for s in ad.ipv6_dns_servers if not _is_loopback_dns_ip(s)]
+            v4_dhcp = bool(ad.ipv4_dns_is_dhcp) or not safe_v4
+            v6_dhcp = bool(ad.ipv6_dns_is_dhcp) or not safe_v6
+            cmds.append(
+                f"Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ResetServerAddresses -ErrorAction SilentlyContinue"
+            )
+            static_all = ([] if v4_dhcp else safe_v4) + ([] if v6_dhcp else safe_v6)
+            if static_all:
+                srvs = ",".join(ps_quote(s) for s in static_all)
                 cmds.append(
                     f"Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ServerAddresses @({srvs}) -ErrorAction SilentlyContinue"
                 )
-            if not ad.ipv6_dns_is_dhcp and ad.ipv6_dns_servers:
-                srvs6 = ",".join(ps_quote(s) for s in ad.ipv6_dns_servers)
+            if v4_dhcp:
                 cmds.append(
-                    f"Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ServerAddresses @({srvs6}) -ErrorAction SilentlyContinue"
+                    f"& netsh.exe interface ipv4 set dnsservers name={alias_q} source=dhcp | Out-Null"
+                )
+            if v6_dhcp:
+                cmds.append(
+                    f"& netsh.exe interface ipv6 set dnsservers name={alias_q} source=dhcp | Out-Null"
                 )
             if ad.ipv4_mtu is not None and ad.ipv4_mtu >= 1280:
                 cmds.append(
@@ -1449,7 +1552,11 @@ class TransactionalRollbackEngine:
                 if read_adapters_fn is not None:
                     cur_list = read_adapters_fn([a.name for a in snap.adapters])
                 elif win_ps is not None:
-                    cur_list = capture_windows_adapter_snapshots([a.name for a in snap.adapters], run_ps_fn=win_ps)
+                    cur_list = capture_windows_adapter_snapshots(
+                        [a.name for a in snap.adapters],
+                        run_ps_fn=win_ps,
+                        ignore_loopback_dns=False,
+                    )
                 else:
                     cur_list = list(snap.adapters)
                 actual_adapters = {a.name.casefold(): a for a in cur_list}
@@ -1472,14 +1579,41 @@ class TransactionalRollbackEngine:
                             )
                         )
                     continue
-                # DNS DHCP vs Static check
-                dns_ok = (act.ipv4_dns_is_dhcp == exp.ipv4_dns_is_dhcp) and (
-                    exp.ipv4_dns_is_dhcp or act.ipv4_dns_servers == exp.ipv4_dns_servers
+                # DNS DHCP vs Static check (IPv4 + IPv6; verwaiste Loopback-Eintraege aus Alt-Snapshots bereinigen)
+                exp_v4_servers = [s for s in (exp.ipv4_dns_servers or []) if not _is_loopback_dns_ip(s)]
+                exp_v4_dhcp = bool(exp.ipv4_dns_is_dhcp) or (not exp_v4_servers)
+                exp_v6_servers = [s for s in (exp.ipv6_dns_servers or []) if not _is_loopback_dns_ip(s)]
+                exp_v6_dhcp = bool(exp.ipv6_dns_is_dhcp) or (not exp_v6_servers)
+                had_loopback_in_exp = (
+                    len(exp_v4_servers) != len(exp.ipv4_dns_servers or [])
+                    or len(exp_v6_servers) != len(exp.ipv6_dns_servers or [])
                 )
-                mtu_ok = (exp.ipv4_mtu is None) or (act.ipv4_mtu == exp.ipv4_mtu)
-                ok = dns_ok and mtu_ok
-                exp_str = f"DHCP={exp.ipv4_dns_is_dhcp}, DNS={exp.ipv4_dns_servers}, MTU={exp.ipv4_mtu}"
-                act_str = f"DHCP={act.ipv4_dns_is_dhcp}, DNS={act.ipv4_dns_servers}, MTU={act.ipv4_mtu}"
+
+                act_v4_servers = list(act.ipv4_dns_servers or [])
+                act_v6_servers = list(act.ipv6_dns_servers or [])
+                act_has_loopback = any(_is_loopback_dns_ip(s) for s in act_v4_servers + act_v6_servers)
+
+                v4_dns_ok = (act.ipv4_dns_is_dhcp == exp_v4_dhcp) and (
+                    exp_v4_dhcp or act_v4_servers == exp_v4_servers
+                )
+                v6_dns_ok = (act.ipv6_dns_is_dhcp == exp_v6_dhcp) and (
+                    exp_v6_dhcp or act_v6_servers == exp_v6_servers
+                )
+                v4_mtu_ok = (exp.ipv4_mtu is None) or (act.ipv4_mtu == exp.ipv4_mtu)
+                v6_mtu_ok = (exp.ipv6_mtu is None) or (act.ipv6_mtu == exp.ipv6_mtu)
+                ok = (not act_has_loopback) and v4_dns_ok and v6_dns_ok and v4_mtu_ok and v6_mtu_ok
+
+                exp_str = (
+                    f"DHCP={exp_v4_dhcp}, DNS={exp_v4_servers}, MTU={exp.ipv4_mtu}, "
+                    f"v6DHCP={exp_v6_dhcp}, v6DNS={exp_v6_servers}, v6MTU={exp.ipv6_mtu}"
+                )
+                if had_loopback_in_exp:
+                    exp_str += " [Loopback->DHCP bereinigt]"
+                act_str = (
+                    f"DHCP={act.ipv4_dns_is_dhcp}, DNS={act_v4_servers}, MTU={act.ipv4_mtu}, "
+                    f"v6DHCP={act.ipv6_dns_is_dhcp}, v6DNS={act_v6_servers}, v6MTU={act.ipv6_mtu}"
+                )
+                detail_msg = "Verbliebener Loopback-DNS auf Adapter erkannt" if act_has_loopback else ""
                 items.append(
                     RollbackVerificationItem(
                         subsystem="Adapter",
@@ -1487,6 +1621,7 @@ class TransactionalRollbackEngine:
                         status="RESTORED_VERIFIED" if ok else "RESTORE_FAILED",
                         expected=exp_str,
                         actual=act_str,
+                        detail=detail_msg,
                     )
                 )
 

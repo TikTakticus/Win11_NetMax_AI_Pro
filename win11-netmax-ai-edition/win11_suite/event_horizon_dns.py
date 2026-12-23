@@ -39,7 +39,9 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
 import datetime
+import errno
 import http.client
 import ipaddress
 import json
@@ -1801,25 +1803,24 @@ def extract_min_answer_ttl(
     max_ttl: int = 3600,
     default_ttl: int = 60,
 ) -> int:
-    """Liest die kleinste Answer-RR-TTL aus einer RFC-1035-Antwort und begrenzt sie auf [min_ttl..max_ttl]."""
+    """Liest die kleinste Answer-RR-TTL (oder RFC-2308-SOA-Minimum-TTL bei NXDOMAIN/NODATA) aus einer DNS-Antwort."""
     if len(dns_packet) < 12:
         return default_ttl
     try:
-        _tx, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", dns_packet[:12])
+        _tx, flags, qdcount, ancount, nscount, _arcount = struct.unpack("!HHHHHH", dns_packet[:12])
         rcode = flags & 0x000F
-        if rcode == 2:  # SERVFAIL darf nicht lange gecacht werden
+        if rcode == 2:  # SERVFAIL darf nicht gecacht werden
             return 0
         pos = 12
         for _ in range(min(qdcount, 4)):
-            _name, pos, ok = _read_dns_name(dns_packet, pos)
+            _name, pos, ok = _decode_dns_name_checked(dns_packet, pos)
             if not ok or pos + 4 > len(dns_packet):
                 return default_ttl
             pos += 4
-        if ancount <= 0:
-            return min(max(15, min_ttl), 60)
+
         best_ttl: Optional[int] = None
         for _ in range(min(ancount, 32)):
-            _rname, pos, ok = _read_dns_name(dns_packet, pos)
+            _rname, pos, ok = _decode_dns_name_checked(dns_packet, pos)
             if not ok or pos + 10 > len(dns_packet):
                 break
             _rtype, _rclass, ttl, rdlength = struct.unpack("!HHIH", dns_packet[pos : pos + 10])
@@ -1829,9 +1830,36 @@ def extract_min_answer_ttl(
             if best_ttl is None or ttl < best_ttl:
                 best_ttl = ttl
             pos += rdlength
-        if best_ttl is None:
-            return default_ttl
-        return max(min_ttl, min(max_ttl, int(best_ttl)))
+
+        if best_ttl is not None:
+            return max(min_ttl, min(max_ttl, int(best_ttl)))
+
+        # RFC 2308: Bei NXDOMAIN / NODATA (ancount == 0) SOA MINIMUM / RR-TTL aus Authority-Sektion lesen
+        if ancount <= 0:
+            neg_ttl: Optional[int] = None
+            for _ in range(min(nscount, 16)):
+                _rname, pos, ok = _decode_dns_name_checked(dns_packet, pos)
+                if not ok or pos + 10 > len(dns_packet):
+                    break
+                rtype, _rclass, rr_ttl, rdlength = struct.unpack("!HHIH", dns_packet[pos : pos + 10])
+                pos += 10
+                if pos + rdlength > len(dns_packet):
+                    break
+                if rtype == 6:  # SOA
+                    _, m_end, ok1 = _decode_dns_name_checked(dns_packet, pos)
+                    _, r_end, ok2 = _decode_dns_name_checked(dns_packet, m_end) if ok1 else ("", m_end, False)
+                    if ok2 and r_end + 20 <= pos + rdlength:
+                        soa_min = struct.unpack("!I", dns_packet[r_end + 16 : r_end + 20])[0]
+                        cand_neg = min(int(rr_ttl), int(soa_min))
+                        neg_ttl = cand_neg if neg_ttl is None else min(neg_ttl, cand_neg)
+                pos += rdlength
+            if neg_ttl is not None:
+                if neg_ttl <= 0:
+                    return 0
+                return max(min(15, min_ttl), min(60, neg_ttl))
+            return min(max(15, min_ttl), 60)
+
+        return default_ttl
     except Exception:
         return default_ttl
 
@@ -2000,20 +2028,131 @@ def _h2_frame(frame_type: int, flags: int, stream_id: int, payload: bytes) -> by
     )
 
 
+def _hpack_encode_int(value: int, prefix_bits: int, prefix_mask: int = 0) -> bytes:
+    """RFC 7541 §5.1 Integer-Representation."""
+    max_prefix = (1 << prefix_bits) - 1
+    if value < max_prefix:
+        return bytes([prefix_mask | value])
+    out = bytearray([prefix_mask | max_prefix])
+    rem = value - max_prefix
+    while rem >= 128:
+        out.append((rem & 0x7F) | 0x80)
+        rem >>= 7
+    out.append(rem)
+    return bytes(out)
+
+
+def _hpack_decode_int(block: bytes, pos: int, prefix_bits: int) -> Tuple[Optional[int], int]:
+    """RFC 7541 §5.1 Integer-Dekodierung. Rueckgabe: (value_or_None, next_pos)."""
+    if pos >= len(block):
+        return None, pos
+    max_prefix = (1 << prefix_bits) - 1
+    val = block[pos] & max_prefix
+    pos += 1
+    if val < max_prefix:
+        return val, pos
+    m = 0
+    while pos < len(block):
+        b = block[pos]
+        pos += 1
+        val += (b & 0x7F) << m
+        if (b & 0x80) == 0:
+            return val, pos
+        m += 7
+        if m > 28:
+            return None, pos
+    return None, pos
+
+
+# RFC 7541 Appendix B Huffman-Bitlaengen fuer ASCII 0..127 (inkl. High-Bytes 128..255 + EOS)
+_HPACK_HUFFMAN_LENGTHS: Tuple[int, ...] = (
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+     6, 10, 10, 12, 13,  6,  8, 11, 10, 10,  8, 11,  8,  6,  6,  6,
+     5,  5,  5,  6,  6,  6,  6,  6,  6,  6,  7,  8, 15,  6, 12, 10,
+    13,  6,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,
+     7,  7,  7,  7,  7,  7,  7,  7,  8,  7,  8, 13, 19, 13, 14,  6,
+    15,  5,  6,  5,  6,  5,  6,  6,  6,  5,  7,  7,  6,  6,  6,  5,
+     6,  7,  6,  5,  5,  6,  7,  7,  7,  7,  7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 22, 25, 23, 23, 22, 23, 23, 24, 23, 23,
+    24, 23, 24, 24, 27, 23, 25, 24, 25, 25, 25, 26, 27, 27, 26, 27,
+    26, 26, 24, 25, 25, 26, 25, 26, 26, 26, 25, 25, 26, 26, 26, 25,
+    25, 24, 25, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 26, 28,
+    26, 26, 26, 26, 25, 26, 25, 26, 26, 25, 25, 26, 26, 26, 26, 26,
+    27, 27, 26, 27, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+)
+
+
+def _build_hpack_huffman_trie() -> Dict[int, Any]:
+    by_len: Dict[int, List[int]] = {}
+    for sym, blen in enumerate(_HPACK_HUFFMAN_LENGTHS):
+        by_len.setdefault(blen, []).append(sym)
+    trie: Dict[int, Any] = {}
+    code = 0
+    prev_len = 0
+    for blen in sorted(by_len.keys()):
+        code <<= blen - prev_len
+        for sym in sorted(by_len[blen]):
+            node: Dict[int, Any] = trie
+            for bit_idx in range(blen - 1, 0, -1):
+                bit = (code >> bit_idx) & 1
+                nxt = node.get(bit)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    node[bit] = nxt
+                node = nxt
+            node[code & 1] = sym
+            code += 1
+        prev_len = blen
+    return trie
+
+
+_HPACK_HUFFMAN_TRIE: Optional[Dict[int, Any]] = None
+
+
+def _hpack_huffman_decode(data: bytes) -> bytes:
+    global _HPACK_HUFFMAN_TRIE
+    if _HPACK_HUFFMAN_TRIE is None:
+        _HPACK_HUFFMAN_TRIE = _build_hpack_huffman_trie()
+    trie = _HPACK_HUFFMAN_TRIE
+    out = bytearray()
+    node: Any = trie
+    for byte in data:
+        for shift in range(7, -1, -1):
+            bit = (byte >> shift) & 1
+            if not isinstance(node, dict):
+                return bytes(out)
+            nxt = node.get(bit)
+            if nxt is None:
+                return bytes(out)
+            if isinstance(nxt, int):
+                out.append(nxt)
+                node = trie
+            else:
+                node = nxt
+    return bytes(out)
+
+
+def _hpack_decode_string(block: bytes, pos: int) -> Tuple[Optional[bytes], int]:
+    if pos >= len(block):
+        return None, pos
+    huffman = bool(block[pos] & 0x80)
+    slen, pos = _hpack_decode_int(block, pos, 7)
+    if slen is None or slen < 0 or pos + slen > len(block):
+        return None, pos
+    raw = block[pos : pos + slen]
+    pos += slen
+    if huffman:
+        return _hpack_huffman_decode(raw), pos
+    return raw, pos
+
+
 def _hpack_literal_indexed_name(index: int, value: bytes) -> bytes:
     """HPACK Literal Header Field without Indexing (RFC 7541 §6.2.2) fuer feste Header-Indizes."""
-    prefix = bytes([index]) if index < 15 else bytes([0x0F, index - 15])
-    vlen = len(value)
-    if vlen < 127:
-        len_bytes = bytes([vlen])
-    else:
-        rem = vlen - 127
-        out = bytearray([0x7F])
-        while rem >= 128:
-            out.append((rem & 0x7F) | 0x80)
-            rem >>= 7
-        out.append(rem)
-        len_bytes = bytes(out)
+    prefix = _hpack_encode_int(int(index), 4, 0x00)
+    len_bytes = _hpack_encode_int(len(value), 7, 0x00)
     return prefix + len_bytes + value
 
 
@@ -2028,40 +2167,293 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 def _hpack_status_from_block(block: bytes) -> Optional[int]:
-    """Liest den HTTP/2 :status-Wert aus dem Beginn eines HPACK-Header-Blocks."""
+    """Extrahiert den HTTP/2 :status-Code vollstaendig (Indexed, Literal raw & Huffman, beliebig positioniert)."""
     pos = 0
     blen = len(block)
-    # Optional vorangestellte Dynamic Table Size Updates (001xxxxx) ueberspringen
-    while pos < blen and (block[pos] & 0xE0) == 0x20:
-        val = block[pos] & 0x1F
-        pos += 1
-        if val == 0x1F:
-            while pos < blen and (block[pos] & 0x80):
-                pos += 1
-            pos += 1
-    if pos >= blen:
-        return None
-    b0 = block[pos]
-    # Static Table Indexed :status-Codes (RFC 7541 Appendix A)
     static_status = {
-        0x88: 200,
-        0x89: 204,
-        0x8A: 206,
-        0x8B: 304,
-        0x8C: 400,
-        0x8D: 404,
-        0x8E: 500,
+        8: 200,
+        9: 204,
+        10: 206,
+        11: 304,
+        12: 400,
+        13: 404,
+        14: 500,
     }
-    if b0 in static_status:
-        return static_status[b0]
-    # Literal :status (Index 8 -> 0x48 oder 0x08 oder 0x18)
-    if (b0 in (0x08, 0x18, 0x48)) and pos + 2 < blen:
-        slen = block[pos + 1]
-        if not (slen & 0x80) and pos + 2 + slen <= blen:
-            txt = block[pos + 2 : pos + 2 + slen].decode("ascii", errors="ignore")
-            if txt.isdigit():
-                return int(txt)
+    while pos < blen:
+        b0 = block[pos]
+        if b0 & 0x80:  # Indexed Header Field (1xxxxxxx)
+            idx, pos = _hpack_decode_int(block, pos, 7)
+            if idx is None:
+                break
+            if idx in static_status:
+                return static_status[idx]
+        elif (b0 & 0xE0) == 0x20:  # Dynamic Table Size Update (001xxxxx)
+            _sz, pos = _hpack_decode_int(block, pos, 5)
+            if _sz is None:
+                break
+        else:
+            if (b0 & 0xC0) == 0x40:  # Literal with Incremental Indexing (01xxxxxx)
+                prefix_bits = 6
+            else:  # Literal without Indexing (0000xxxx) or Never Indexed (0001xxxx)
+                prefix_bits = 4
+            name_idx, pos = _hpack_decode_int(block, pos, prefix_bits)
+            if name_idx is None:
+                break
+            name_bytes: Optional[bytes] = None
+            if name_idx == 0:
+                name_bytes, pos = _hpack_decode_string(block, pos)
+                if name_bytes is None:
+                    break
+            val_bytes, pos = _hpack_decode_string(block, pos)
+            if val_bytes is None:
+                break
+            is_status = (name_idx == 8) or (name_bytes is not None and name_bytes == b":status")
+            if is_status:
+                txt = val_bytes.decode("ascii", errors="ignore").strip()
+                if txt.isdigit():
+                    return int(txt)
     return None
+
+
+_H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+
+def _send_h2_window_updates(tls_sock: socket.socket, stream_id: int, increment: int) -> None:
+    """RFC 7540/9113 §6.9: Sendet WINDOW_UPDATE auf Verbindung (Stream 0) und aktivem Stream."""
+    if increment <= 0 or increment > 0x7FFFFFFF:
+        return
+    inc_payload = struct.pack("!I", increment & 0x7FFFFFFF)
+    tls_sock.sendall(
+        _h2_frame(0x08, 0x00, 0, inc_payload)
+        + _h2_frame(0x08, 0x00, stream_id, inc_payload)
+    )
+
+
+class _PinnedH2Session:
+    """
+    Persistente RFC-8484/RFC-9113 HTTP/2-TLS-Session an fester Bootstrap-IP.
+    Unterstuetzt Stream-Inkrementierung (1, 3, 5...), WINDOW_UPDATE-Flow-Control,
+    CONTINUATION-Header-Frames sowie sauberes GOAWAY/EOF-Recycling.
+    """
+
+    def __init__(
+        self,
+        connect_ip: str,
+        sni_host: str,
+        port: int = 443,
+        timeout: float = DOH_TIMEOUT_SEC,
+        ssl_ctx: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        self.connect_ip = connect_ip
+        self.sni_host = sni_host
+        self.port = int(port)
+        self.timeout = float(timeout)
+        self._ssl_ctx = ssl_ctx
+        self._raw_sock: Optional[socket.socket] = None
+        self._tls_sock: Optional[ssl.SSLSocket] = None
+        self._next_stream_id: int = 1
+        self._closed: bool = False
+        self.last_used_mono: float = time.monotonic()
+
+    @property
+    def is_alive(self) -> bool:
+        return (not self._closed) and (self._tls_sock is not None) and (self._next_stream_id < 0x7FFFFFF0)
+
+    def _connect(self) -> None:
+        ctx = self._ssl_ctx
+        if ctx is None:
+            ctx = ssl.create_default_context()
+            ctx.set_alpn_protocols(["h2"])
+        raw_sock = socket.create_connection((self.connect_ip, self.port), timeout=self.timeout)
+        try:
+            raw_sock.settimeout(self.timeout)
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=self.sni_host)
+            tls_sock.settimeout(self.timeout)
+            alpn = tls_sock.selected_alpn_protocol()
+            if alpn != "h2":
+                tls_sock.close()
+                raise ssl.SSLError(f"HTTP/2 ALPN von {self.connect_ip} ({self.sni_host}) nicht ausgehandelt (ALPN={alpn!r})")
+            # Client Connection Preface + SETTINGS (HEADER_TABLE_SIZE=0 deaktiviert Dynamic-Table-Refs, MAX_CONCURRENT_STREAMS=64, INITIAL_WINDOW_SIZE=131072)
+            settings_payload = struct.pack("!HIHIHI", 0x01, 0, 0x03, 64, 0x04, 131072)
+            tls_sock.sendall(_H2_PREFACE + _h2_frame(0x04, 0x00, 0, settings_payload))
+            self._raw_sock = raw_sock
+            self._tls_sock = tls_sock
+            self._next_stream_id = 1
+            self._closed = False
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
+
+    def close(self) -> None:
+        self._closed = True
+        for s in (self._tls_sock, self._raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self._tls_sock = None
+        self._raw_sock = None
+
+    def exchange(self, query_packet: bytes, path: str = "/dns-query") -> Tuple[Optional[bytes], str, bool]:
+        """Sendet eine DNS-Query ueber den naechsten HTTP/2-Stream. Rueckgabe: (resp, err, retryable)."""
+        if self._tls_sock is None:
+            self._connect()
+        assert self._tls_sock is not None
+
+        sid = self._next_stream_id
+        self._next_stream_id += 2
+        header_block = (
+            b"\x83\x87"  # :method: POST, :scheme: https
+            + _hpack_literal_indexed_name(4, path.encode("ascii"))
+            + _hpack_literal_indexed_name(1, self.sni_host.encode("ascii"))
+            + _hpack_literal_indexed_name(31, b"application/dns-message")
+            + _hpack_literal_indexed_name(19, b"application/dns-message")
+        )
+        self._tls_sock.sendall(
+            _h2_frame(0x01, 0x04, sid, header_block)      # HEADERS (END_HEADERS)
+            + _h2_frame(0x00, 0x01, sid, query_packet)    # DATA (END_STREAM)
+        )
+
+        status_code: Optional[int] = None
+        header_buf = bytearray()
+        header_end_stream = False
+        body = bytearray()
+        window_consumed = 0
+        goaway_seen = False
+        deadline = time.monotonic() + max(1.0, float(self.timeout))
+
+        while time.monotonic() < deadline:
+            hdr = _recv_exact(self._tls_sock, 9)
+            flen = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+            ftype, fflags = hdr[3], hdr[4]
+            frame_sid = struct.unpack("!I", hdr[5:9])[0] & 0x7FFFFFFF
+            payload = _recv_exact(self._tls_sock, flen) if flen > 0 else b""
+
+            if ftype == 0x04 and not (fflags & 0x01):  # Server SETTINGS -> ACK
+                self._tls_sock.sendall(_h2_frame(0x04, 0x01, 0, b""))
+            elif ftype == 0x06 and not (fflags & 0x01) and len(payload) == 8:  # PING -> ACK
+                self._tls_sock.sendall(_h2_frame(0x06, 0x01, 0, payload))
+            elif ftype == 0x07:  # GOAWAY -> Verbindung schliessen
+                goaway_seen = True
+                if len(body) >= 12:
+                    break
+                self.close()
+                return None, f"HTTP/2 GOAWAY von {self.connect_ip} ({self.sni_host})", True
+            elif frame_sid == sid and ftype in (0x01, 0x09):  # HEADERS / CONTINUATION
+                view = payload
+                if ftype == 0x01:
+                    if fflags & 0x01:
+                        header_end_stream = True
+                    pad_len = 0
+                    if fflags & 0x08 and view:
+                        pad_len = view[0]
+                        view = view[1:]
+                    if fflags & 0x20 and len(view) >= 5:
+                        view = view[5:]
+                    if pad_len and len(view) >= pad_len:
+                        view = view[:-pad_len]
+                header_buf.extend(view)
+                if fflags & 0x04:  # END_HEADERS
+                    parsed_st = _hpack_status_from_block(bytes(header_buf))
+                    if parsed_st is not None:
+                        status_code = parsed_st
+                    header_buf.clear()
+                    if header_end_stream:  # Erst beenden, wenn END_HEADERS UND END_STREAM vorliegen
+                        break
+            elif frame_sid == sid and ftype == 0x00:  # DATA
+                view = payload
+                if fflags & 0x08 and view:
+                    pad_len = view[0]
+                    view = view[1 : len(view) - pad_len] if pad_len else view[1:]
+                body.extend(view)
+                if flen > 0:
+                    window_consumed += flen
+                    if window_consumed >= 16384:
+                        _send_h2_window_updates(self._tls_sock, sid, window_consumed)
+                        window_consumed = 0
+                if fflags & 0x01:  # END_STREAM
+                    if window_consumed > 0:
+                        try:
+                            self._tls_sock.sendall(_h2_frame(0x08, 0x00, 0, struct.pack("!I", window_consumed)))
+                        except Exception:
+                            pass
+                    break
+            elif frame_sid == sid and ftype == 0x03:  # RST_STREAM
+                err_code = struct.unpack("!I", payload[:4])[0] if len(payload) >= 4 else -1
+                if err_code in (0x01, 0x07):  # PROTOCOL_ERROR / REFUSED_STREAM
+                    self.close()
+                return None, f"HTTP/2 RST_STREAM (Code {err_code}) von {self.connect_ip} ({self.sni_host})", (err_code == 0x07)
+
+        self.last_used_mono = time.monotonic()
+        if goaway_seen:
+            self.close()
+        if status_code is not None and status_code != 200:
+            return None, f"HTTP/2 Status {status_code} von {self.connect_ip} ({self.sni_host})", False
+        if len(body) >= 12:
+            return query_packet[:2] + bytes(body[2:]), "", False
+        return None, f"Leere/zu kurze HTTP/2-DoH-Antwort ({len(body)} B, Status={status_code}) von {self.connect_ip} ({self.sni_host})", False
+
+
+class _PinnedH2Pool:
+    """Thread-sicherer Keep-Alive-Pool fuer HTTP/2-DoH-Sessions (max 4 pro Bootstrap-IP)."""
+
+    def __init__(self, max_per_host: int = 4, max_idle_sec: float = 90.0) -> None:
+        self._lock = threading.Lock()
+        self._max_per_host = max(1, int(max_per_host))
+        self._max_idle_sec = float(max_idle_sec)
+        self._idle: Dict[Tuple[str, str, int], Deque[_PinnedH2Session]] = {}
+
+    def acquire(
+        self,
+        connect_ip: str,
+        sni_host: str,
+        port: int = 443,
+        timeout: float = DOH_TIMEOUT_SEC,
+        ssl_ctx: Optional[ssl.SSLContext] = None,
+    ) -> Tuple[_PinnedH2Session, bool]:
+        key = (connect_ip, sni_host, int(port))
+        now = time.monotonic()
+        with self._lock:
+            dq = self._idle.get(key)
+            while dq:
+                sess = dq.pop()
+                if sess.is_alive and (now - sess.last_used_mono) <= self._max_idle_sec:
+                    sess.timeout = float(timeout)
+                    return sess, True
+                sess.close()
+        return _PinnedH2Session(connect_ip, sni_host, port=port, timeout=timeout, ssl_ctx=ssl_ctx), False
+
+    def release(self, sess: _PinnedH2Session) -> None:
+        if not sess.is_alive:
+            sess.close()
+            return
+        key = (sess.connect_ip, sess.sni_host, sess.port)
+        with self._lock:
+            dq = self._idle.setdefault(key, collections.deque())
+            if len(dq) < self._max_per_host:
+                dq.append(sess)
+                return
+        sess.close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            queues = list(self._idle.values())
+            self._idle.clear()
+        for dq in queues:
+            while dq:
+                sess = dq.pop()
+                sess.close()
+
+
+_SHARED_H2_POOL = _PinnedH2Pool(max_per_host=4, max_idle_sec=90.0)
 
 
 def post_doh_http2_pinned(
@@ -2074,96 +2466,39 @@ def post_doh_http2_pinned(
 ) -> Tuple[Optional[bytes], str]:
     """
     RFC-8484-konformer HTTP/2-DoH-POST direkt an feste Bootstrap-IP `connect_ip` (Port 443)
-    mit explizitem TLS-SNI `sni_host`, voller Zertifikatspruefung und ALPN ['h2'].
-    Verhindert System-DNS-Deadlocks und erfuellt Quad9s strikte HTTP/2-Pflicht (RFC 8484 §5.2).
+    mit explizitem TLS-SNI `sni_host`, ALPN ['h2'], gepoolten Keep-Alive-Sessions und
+    WINDOW_UPDATE-Flow-Control (RFC 7540/9113).
     """
-    ctx = ssl_ctx
-    if ctx is None:
-        ctx = ssl.create_default_context()
-        ctx.set_alpn_protocols(["h2"])
-
-    raw_sock: Optional[socket.socket] = None
-    tls_sock: Optional[ssl.SSLSocket] = None
-    try:
-        raw_sock = socket.create_connection((connect_ip, 443), timeout=timeout)
-        raw_sock.settimeout(timeout)
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
-        tls_sock.settimeout(timeout)
-        alpn = tls_sock.selected_alpn_protocol()
-        if alpn != "h2":
-            return None, f"HTTP/2 ALPN von {connect_ip} ({sni_host}) nicht ausgehandelt (ALPN={alpn!r})"
-
-        header_block = (
-            b"\x83\x87"  # :method: POST (Index 3), :scheme: https (Index 7)
-            + _hpack_literal_indexed_name(4, path.encode("ascii"))
-            + _hpack_literal_indexed_name(1, sni_host.encode("ascii"))
-            + _hpack_literal_indexed_name(31, b"application/dns-message")
-            + _hpack_literal_indexed_name(19, b"application/dns-message")
+    last_err = ""
+    for attempt in range(2):
+        sess, was_reused = (
+            _SHARED_H2_POOL.acquire(connect_ip, sni_host, port=443, timeout=timeout, ssl_ctx=ssl_ctx)
+            if attempt == 0
+            else (_PinnedH2Session(connect_ip, sni_host, port=443, timeout=timeout, ssl_ctx=ssl_ctx), False)
         )
-        tls_sock.sendall(
-            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-            + _h2_frame(0x04, 0x00, 0, b"")          # Client SETTINGS
-            + _h2_frame(0x01, 0x04, 1, header_block)  # HEADERS (END_HEADERS)
-            + _h2_frame(0x00, 0x01, 1, query_packet)  # DATA (END_STREAM)
-        )
-
-        status_code: Optional[int] = None
-        body = bytearray()
-        deadline = time.monotonic() + max(1.0, float(timeout))
-        while time.monotonic() < deadline:
-            hdr = _recv_exact(tls_sock, 9)
-            flen = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
-            ftype, fflags = hdr[3], hdr[4]
-            sid = struct.unpack("!I", hdr[5:9])[0] & 0x7FFFFFFF
-            payload = _recv_exact(tls_sock, flen) if flen > 0 else b""
-
-            if ftype == 0x04 and not (fflags & 0x01):  # Server SETTINGS -> ACK senden
-                tls_sock.sendall(_h2_frame(0x04, 0x01, 0, b""))
-            elif ftype == 0x06 and not (fflags & 0x01) and len(payload) == 8:  # PING -> ACK
-                tls_sock.sendall(_h2_frame(0x06, 0x01, 0, payload))
-            elif ftype == 0x07:  # GOAWAY
-                break
-            elif sid == 1 and ftype == 0x01:  # HEADERS
-                view = payload
-                pad_len = 0
-                if fflags & 0x08 and view:  # PADDED
-                    pad_len = view[0]
-                    view = view[1:]
-                if fflags & 0x20 and len(view) >= 5:  # PRIORITY
-                    view = view[5:]
-                if pad_len and len(view) >= pad_len:
-                    view = view[:-pad_len]
-                parsed_st = _hpack_status_from_block(view)
-                if parsed_st is not None:
-                    status_code = parsed_st
-                if fflags & 0x01:
-                    break
-            elif sid == 1 and ftype == 0x00:  # DATA
-                view = payload
-                if fflags & 0x08 and view:  # PADDED
-                    pad_len = view[0]
-                    view = view[1 : len(view) - pad_len] if pad_len else view[1:]
-                body.extend(view)
-                if fflags & 0x01:
-                    break
-            elif sid == 1 and ftype == 0x03:  # RST_STREAM
-                err_code = struct.unpack("!I", payload[:4])[0] if len(payload) >= 4 else -1
-                return None, f"HTTP/2 RST_STREAM (Code {err_code}) von {connect_ip} ({sni_host})"
-
-        if status_code is not None and status_code != 200:
-            return None, f"HTTP/2 Status {status_code} von {connect_ip} ({sni_host})"
-        if len(body) >= 12:
-            return query_packet[:2] + bytes(body[2:]), ""
-        return None, f"Leere/zu kurze HTTP/2-DoH-Antwort ({len(body)} B, Status={status_code}) von {connect_ip} ({sni_host})"
-    except Exception as exc:
-        return None, f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host}): {type(exc).__name__}: {exc}"
-    finally:
-        for s in (tls_sock, raw_sock):
-            if s is not None:
-                try:
-                    s.close()
-                except Exception:
-                    pass
+        try:
+            resp, err, retryable = sess.exchange(query_packet, path=path)
+            if resp is not None:
+                _SHARED_H2_POOL.release(sess)
+                return resp, ""
+            last_err = err
+            if retryable or was_reused:
+                sess.close()
+                if attempt == 0:
+                    continue
+            else:
+                if sess.is_alive:
+                    _SHARED_H2_POOL.release(sess)
+                else:
+                    sess.close()
+            return None, last_err
+        except Exception as exc:
+            last_err = f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host}): {type(exc).__name__}: {exc}"
+            sess.close()
+            if was_reused and attempt == 0:
+                continue
+            return None, last_err
+    return None, last_err or f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host})"
 
 
 def query_dot_pinned(
@@ -2410,6 +2745,10 @@ class _HttpsKeepAlivePool:
                     conn.close()
                 except Exception:
                     pass
+        try:
+            _SHARED_H2_POOL.close_all()
+        except Exception:
+            pass
 
 
 # ==============================================================================
@@ -2616,6 +2955,7 @@ class WindowsDnsRecoveryManager:
         self._run_ps = run_ps_fn
         self._ps_quote = ps_quote_fn or (lambda s: "'" + str(s).replace("'", "''") + "'")
         self._lock = threading.RLock()
+        self._ipv6_loopback_ready = False
 
     def has_active_backup(self) -> bool:
         try:
@@ -2674,18 +3014,29 @@ class WindowsDnsRecoveryManager:
                     v6 = parsed.get("ipv6_servers") or []
                     if isinstance(v6, str):
                         v6 = [v6]
-                    clean_v4 = [str(s).strip() for s in v4 if str(s).strip() and str(s).strip() != "127.0.0.1"]
-                    clean_v6 = [str(s).strip() for s in v6 if str(s).strip() and str(s).strip() != "::1"]
+                    clean_v4 = [
+                        str(s).strip()
+                        for s in v4
+                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
+                    ]
+                    clean_v6 = [
+                        str(s).strip()
+                        for s in v6
+                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
+                    ]
                     return {
                         "ipv4_servers": clean_v4,
-                        "ipv4_is_dhcp": bool(parsed.get("ipv4_is_dhcp", len(clean_v4) == 0)),
+                        "ipv4_is_dhcp": bool(parsed.get("ipv4_is_dhcp", len(clean_v4) == 0)) or (len(clean_v4) == 0),
                         "ipv6_servers": clean_v6,
-                        "ipv6_is_dhcp": bool(parsed.get("ipv6_is_dhcp", len(clean_v6) == 0)),
+                        "ipv6_is_dhcp": bool(parsed.get("ipv6_is_dhcp", len(clean_v6) == 0)) or (len(clean_v6) == 0),
                     }
                 except Exception:
                     pass
-            # Fallback fuer einfache Komma-Liste (z. B. Mock in Legacy-Tests)
-            servers = [s.strip() for s in text.split(",") if s.strip() and s.strip() != "127.0.0.1"]
+            servers = [
+                s.strip()
+                for s in text.split(",")
+                if s.strip() and not is_loopback_or_self_ip(s.strip())
+            ]
             return {
                 "ipv4_servers": servers,
                 "ipv4_is_dhcp": len(servers) == 0,
@@ -2726,20 +3077,31 @@ class WindowsDnsRecoveryManager:
 
             self._write_backup_file(saved_adapters, active=True)
 
+            target_srvs = "('127.0.0.1','::1')" if self._ipv6_loopback_ready else "('127.0.0.1')"
             applied: List[str] = []
             for name in names:
                 ps_set = (
                     f"Set-DnsClientServerAddress -InterfaceAlias {self._ps_quote(name)} "
-                    "-ServerAddresses ('127.0.0.1') -ErrorAction Stop"
+                    f"-ServerAddresses {target_srvs} -ErrorAction Stop"
                 )
                 rc_set, _, _err = self._run_ps(ps_set, 15)
+                if rc_set != 0 and self._ipv6_loopback_ready:
+                    # Fallback auf IPv4-only, falls Adapter kein IPv6-Binding besitzt (z. B. IPv4-only WG)
+                    rc_set, _, _err = self._run_ps(
+                        f"Set-DnsClientServerAddress -InterfaceAlias {self._ps_quote(name)} "
+                        "-ServerAddresses ('127.0.0.1') -ErrorAction Stop",
+                        15,
+                    )
                 if rc_set == 0:
                     applied.append(name)
 
             if not applied:
                 self.restore_dns_from_backup()
                 return False, "Konnte Windows-Adapter-DNS nicht auf 127.0.0.1 setzen (Adminrechte prüfen)."
-            return True, f"DNS sicher gesichert (DHCP/IPv6-treu) & auf 127.0.0.1 umgeleitet ({', '.join(applied)})."
+            if self._ipv6_loopback_ready:
+                self._run_ps("Clear-DnsClientCache -ErrorAction SilentlyContinue", 10)
+            mode_note = "127.0.0.1 + ::1 (IPv6-Leak-Schutz)" if self._ipv6_loopback_ready else "127.0.0.1"
+            return True, f"DNS sicher gesichert (DHCP/IPv6-treu) & auf {mode_note} umgeleitet ({', '.join(applied)})."
 
     def restore_dns_from_backup(self) -> Tuple[bool, str]:
         with self._lock:
@@ -2760,35 +3122,119 @@ class WindowsDnsRecoveryManager:
             if os.name == "nt" and self._run_ps is not None:
                 for name, entry in norm_adapters.items():
                     qname = self._ps_quote(name)
-                    if entry["ipv4_is_dhcp"] or not entry["ipv4_servers"]:
-                        ps_v4 = (
-                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
-                            "-AddressFamily IPv4 -ResetServerAddresses -ErrorAction SilentlyContinue"
-                        )
-                    else:
-                        srv_list = ",".join(self._ps_quote(str(s)) for s in entry["ipv4_servers"])
-                        ps_v4 = (
-                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
-                            f"-AddressFamily IPv4 -ServerAddresses @({srv_list}) -ErrorAction SilentlyContinue"
-                        )
-                    self._run_ps(ps_v4, 15)
+                    clean_v4 = [
+                        str(s).strip()
+                        for s in (entry["ipv4_servers"] or [])
+                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
+                    ]
+                    clean_v6 = [
+                        str(s).strip()
+                        for s in (entry["ipv6_servers"] or [])
+                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
+                    ]
+                    v4_dhcp = bool(entry["ipv4_is_dhcp"]) or not clean_v4
+                    v6_dhcp = bool(entry["ipv6_is_dhcp"]) or not clean_v6
 
-                    if entry["ipv6_is_dhcp"] or not entry["ipv6_servers"]:
-                        ps_v6 = (
+                    if v4_dhcp and v6_dhcp:
+                        ps_restore = (
                             f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
-                            "-AddressFamily IPv6 -ResetServerAddresses -ErrorAction SilentlyContinue"
+                            "-ResetServerAddresses -ErrorAction SilentlyContinue; "
+                            f"& netsh.exe interface ipv4 set dnsservers name={qname} source=dhcp | Out-Null; "
+                            f"& netsh.exe interface ipv6 set dnsservers name={qname} source=dhcp | Out-Null"
                         )
+                        self._run_ps(ps_restore, 15)
                     else:
-                        srv6_list = ",".join(self._ps_quote(str(s)) for s in entry["ipv6_servers"])
-                        ps_v6 = (
-                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
-                            f"-AddressFamily IPv6 -ServerAddresses @({srv6_list}) -ErrorAction SilentlyContinue"
-                        )
-                    self._run_ps(ps_v6, 15)
+                        cmds: List[str] = [
+                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} -ResetServerAddresses -ErrorAction SilentlyContinue"
+                        ]
+                        static_all = clean_v4 + clean_v6
+                        if static_all:
+                            srv_list = ",".join(self._ps_quote(str(s)) for s in static_all)
+                            cmds.append(
+                                f"Set-DnsClientServerAddress -InterfaceAlias {qname} "
+                                f"-ServerAddresses @({srv_list}) -ErrorAction SilentlyContinue"
+                            )
+                        if v4_dhcp:
+                            cmds.append(
+                                f"& netsh.exe interface ipv4 set dnsservers name={qname} source=dhcp | Out-Null"
+                            )
+                        if v6_dhcp:
+                            cmds.append(
+                                f"& netsh.exe interface ipv6 set dnsservers name={qname} source=dhcp | Out-Null"
+                            )
+                        self._run_ps("; ".join(cmds), 15)
                 self._run_ps("Clear-DnsClientCache -ErrorAction SilentlyContinue", 10)
 
             self._write_backup_file(norm_adapters, active=False)
             return True, f"Original-DNS (DHCP/Statisch + IPv6) wiederhergestellt ({', '.join(norm_adapters.keys())})."
+
+    def heal_stale_loopback_dns(self, adapter_names: Sequence[str]) -> Tuple[bool, str]:
+        """Bereinigt verwaiste 127.0.0.1 / ::1 DNS-Eintraege pro Adressfamilie, wenn Event Horizon nicht laeuft."""
+        clean_names = [str(n).strip() for n in adapter_names if str(n or "").strip()]
+        if os.name != "nt" or self._run_ps is None or not clean_names:
+            return True, "Keine Bereinigung erforderlich."
+        healed: List[str] = []
+        with self._lock:
+            saved_adapters: Dict[str, Dict[str, Any]] = {}
+            if self.backup_path.exists():
+                try:
+                    raw = json.loads(self.backup_path.read_text(encoding="utf-8"))
+                    if isinstance(raw.get("adapters"), dict):
+                        saved_adapters = {
+                            str(k): self._normalize_adapter_entry(v)
+                            for k, v in raw["adapters"].items()
+                        }
+                except Exception:
+                    saved_adapters = {}
+
+            for name in clean_names:
+                qname = self._ps_quote(name)
+                ps_check = (
+                    f"$all = @(Get-DnsClientServerAddress -InterfaceAlias {qname} -ErrorAction SilentlyContinue | "
+                    "ForEach-Object { $_.ServerAddresses } | Where-Object { $_ }); "
+                    "$s4 = @($all | Where-Object { $_ -notmatch ':' }); "
+                    "$s6 = @($all | Where-Object { $_ -match ':' }); "
+                    "$hasLoop4 = @($s4 | Where-Object { $_ -eq '127.0.0.1' }).Count -gt 0; "
+                    "$hasReal4 = @($s4 | Where-Object { $_ -and $_ -ne '127.0.0.1' }).Count -gt 0; "
+                    "$hasLoop6 = @($s6 | Where-Object { $_ -eq '::1' }).Count -gt 0; "
+                    "$hasReal6 = @($s6 | Where-Object { $_ -and $_ -ne '::1' }).Count -gt 0; "
+                    "if (($hasLoop4 -and -not $hasReal4) -or ($hasLoop6 -and -not $hasReal6)) { Write-Output 'STALE_LOOPBACK' }"
+                )
+                rc_chk, out_chk, _ = self._run_ps(ps_check, 10)
+                if rc_chk == 0 and "STALE_LOOPBACK" in (out_chk or ""):
+                    entry = saved_adapters.get(name, {})
+                    clean_v4 = [
+                        str(s).strip()
+                        for s in (entry.get("ipv4_servers") or [])
+                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
+                    ]
+                    clean_v6 = [
+                        str(s).strip()
+                        for s in (entry.get("ipv6_servers") or [])
+                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
+                    ]
+                    v4_dhcp = bool(entry.get("ipv4_is_dhcp", True)) or not clean_v4
+                    v6_dhcp = bool(entry.get("ipv6_is_dhcp", True)) or not clean_v6
+                    cmds: List[str] = [
+                        f"Set-DnsClientServerAddress -InterfaceAlias {qname} -ResetServerAddresses -ErrorAction SilentlyContinue"
+                    ]
+                    static_all = ([] if v4_dhcp else clean_v4) + ([] if v6_dhcp else clean_v6)
+                    if static_all:
+                        srv_list = ",".join(self._ps_quote(s) for s in static_all)
+                        cmds.append(
+                            f"Set-DnsClientServerAddress -InterfaceAlias {qname} -ServerAddresses @({srv_list}) -ErrorAction SilentlyContinue"
+                        )
+                    if v4_dhcp:
+                        cmds.append(f"& netsh.exe interface ipv4 set dnsservers name={qname} source=dhcp | Out-Null")
+                    if v6_dhcp:
+                        cmds.append(f"& netsh.exe interface ipv6 set dnsservers name={qname} source=dhcp | Out-Null")
+                    self._run_ps("; ".join(cmds), 15)
+                    healed.append(name)
+            if healed:
+                self._run_ps("Clear-DnsClientCache -ErrorAction SilentlyContinue", 10)
+        if healed:
+            return True, f"Verwaiste 127.0.0.1/::1-DNS-Eintraege bereinigt ({', '.join(healed)})."
+        return True, "Keine verwaisten 127.0.0.1/::1-DNS-Eintraege gefunden."
 
     def _write_backup_file(self, adapters: Dict[str, Any], active: bool) -> None:
         self.backup_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2810,6 +3256,47 @@ class WindowsDnsRecoveryManager:
 # ==============================================================================
 # PORT-53-KONFLIKTPRÜFUNG & LOKALER DNS-BLACKHOLE-SERVICE (DROP-IN ENGINE)
 # ==============================================================================
+
+def _disable_udp_connreset_windows(sock: socket.socket) -> bool:
+    """
+    Deaktiviert Windows Winsock SIO_UDP_CONNRESET (0x9800000C) per WSAIoctl,
+    damit lokale ICMP Port-Unreachable-Antworten keine WSAECONNRESET (WinError 10054) auslösen.
+    """
+    if sys.platform != "win32":
+        return False
+    sio_udp_connreset = 0x9800000C
+    try:
+        fileno = sock.fileno()
+        if not isinstance(fileno, int) or fileno < 0:
+            return False
+        ws2_32 = getattr(getattr(ctypes, "windll", None), "ws2_32", None)
+        if ws2_32 is not None:
+            enable = ctypes.c_ulong(0)
+            bytes_returned = ctypes.c_ulong(0)
+            rc = ws2_32.WSAIoctl(
+                fileno,
+                sio_udp_connreset,
+                ctypes.byref(enable),
+                ctypes.sizeof(enable),
+                None,
+                0,
+                ctypes.byref(bytes_returned),
+                None,
+                None,
+            )
+            if rc == 0:
+                return True
+    except Exception:
+        pass
+    try:
+        ioctl_fn = getattr(sock, "ioctl", None)
+        if callable(ioctl_fn):
+            ioctl_fn(sio_udp_connreset, struct.pack("I", 0))
+            return True
+    except Exception:
+        pass
+    return False
+
 
 def inspect_port_owner(
     port: int = DNS_PORT_DEFAULT,
@@ -2939,11 +3426,16 @@ class EventHorizonDnsService:
         self._stop_event = threading.Event()
         self._udp_sock: Optional[socket.socket] = None
         self._tcp_sock: Optional[socket.socket] = None
+        self._udp6_sock: Optional[socket.socket] = None
+        self._tcp6_sock: Optional[socket.socket] = None
         self._udp_thread: Optional[threading.Thread] = None
         self._tcp_thread: Optional[threading.Thread] = None
+        self._udp6_thread: Optional[threading.Thread] = None
+        self._tcp6_thread: Optional[threading.Thread] = None
         self._worker_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._inflight_sem = threading.BoundedSemaphore(64)
         self._running = False
+        self._ipv6_bound = False
 
         self.mode = BlackholeMode.SCIENTIFIC
         self._mode_before_pause = BlackholeMode.SCIENTIFIC
@@ -2998,6 +3490,11 @@ class EventHorizonDnsService:
 
         self._load_default_rules()
         self._load_persisted_state()
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._running)
 
     def _log(self, level: str, msg: str) -> None:
         if self.logger is None:
@@ -3635,9 +4132,12 @@ class EventHorizonDnsService:
         self._stop_event.clear()
         udp_sock: Optional[socket.socket] = None
         tcp_sock: Optional[socket.socket] = None
+        udp6_sock: Optional[socket.socket] = None
+        tcp6_sock: Optional[socket.socket] = None
         try:
             udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            _disable_udp_connreset_windows(udp_sock)
             udp_sock.bind((self.bind_host, self.bind_port))
             udp_sock.settimeout(0.4)
             actual_port = int(udp_sock.getsockname()[1])
@@ -3664,10 +4164,44 @@ class EventHorizonDnsService:
             )
             return self._enter_port_conflict_failsafe(detail)
 
+        # Dual-Stack-IPv6-Loopback (::1) best-effort mitbinden -> verhindert Windows IPv6-DNS-Leaks
+        ipv6_ok = False
+        if self.bind_host == "127.0.0.1" and socket.has_ipv6:
+            try:
+                udp6_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                udp6_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, "IPV6_V6ONLY"):
+                    udp6_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                _disable_udp_connreset_windows(udp6_sock)
+                udp6_sock.bind(("::1", actual_port))
+                udp6_sock.settimeout(0.4)
+
+                tcp6_sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                tcp6_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, "IPV6_V6ONLY"):
+                    tcp6_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                tcp6_sock.bind(("::1", actual_port))
+                tcp6_sock.listen(16)
+                tcp6_sock.settimeout(0.4)
+                ipv6_ok = True
+            except OSError:
+                for s in (udp6_sock, tcp6_sock):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                udp6_sock = None
+                tcp6_sock = None
+
         with self._lock:
             self.bind_port = actual_port
             self._udp_sock = udp_sock
             self._tcp_sock = tcp_sock
+            self._udp6_sock = udp6_sock
+            self._tcp6_sock = tcp6_sock
+            self._ipv6_bound = ipv6_ok
+            self.recovery._ipv6_loopback_ready = ipv6_ok
             self._worker_pool = concurrent.futures.ThreadPoolExecutor(
                 max_workers=24, thread_name_prefix="EHDnsWorker"
             )
@@ -3681,6 +4215,11 @@ class EventHorizonDnsService:
         self._tcp_thread = threading.Thread(target=self._tcp_loop, daemon=True, name="EventHorizonTCP")
         self._udp_thread.start()
         self._tcp_thread.start()
+        if ipv6_ok:
+            self._udp6_thread = threading.Thread(target=self._udp6_loop, daemon=True, name="EventHorizonUDP6")
+            self._tcp6_thread = threading.Thread(target=self._tcp6_loop, daemon=True, name="EventHorizonTCP6")
+            self._udp6_thread.start()
+            self._tcp6_thread.start()
 
         # Pre-Apply lokaler + echter Upstream-Selbsttest auf 127.0.0.1:<port>
         # BEVOR Windows-Adapter-DNS auf 127.0.0.1 umgebogen wird (verhindert Blind-Umschaltung bei DoH-Fehler)!
@@ -3757,21 +4296,27 @@ class EventHorizonDnsService:
         with self._lock:
             was_running = self._running
             self._running = False
+            self._ipv6_bound = False
+            self.recovery._ipv6_loopback_ready = False
             udp_s = self._udp_sock
             tcp_s = self._tcp_sock
+            udp6_s = self._udp6_sock
+            tcp6_s = self._tcp6_sock
             pool = self._worker_pool
             self._udp_sock = None
             self._tcp_sock = None
+            self._udp6_sock = None
+            self._tcp6_sock = None
             self._worker_pool = None
 
-        for sock in (udp_s, tcp_s):
+        for sock in (udp_s, tcp_s, udp6_s, tcp6_s):
             if sock is not None:
                 try:
                     sock.close()
                 except Exception:
                     pass
 
-        for thr in (self._udp_thread, self._tcp_thread):
+        for thr in (self._udp_thread, self._tcp_thread, self._udp6_thread, self._tcp6_thread):
             if thr is not None and thr.is_alive():
                 thr.join(timeout=1.5)
 
@@ -3817,18 +4362,30 @@ class EventHorizonDnsService:
             self._inflight_sem.release()
             return False
 
-    def _udp_loop(self) -> None:
+    def _run_udp_recv_loop(self, get_sock_fn: Callable[[], Optional[socket.socket]]) -> None:
         while not self._stop_event.is_set():
-            sock = self._udp_sock
+            sock = get_sock_fn()
             if sock is None:
                 break
             try:
                 data, client_addr = sock.recvfrom(4096)
-            except socket.timeout:
+            except (socket.timeout, TimeoutError, InterruptedError, ConnectionResetError):
                 continue
-            except OSError:
+            except OSError as exc:
+                if self._stop_event.is_set() or getattr(exc, "errno", None) in (errno.EBADF, errno.ENOTSOCK):
+                    break
+                if getattr(exc, "winerror", None) in (10054, 10052, 10053, 10065, 10035, 10040):
+                    continue
+                if getattr(exc, "errno", None) == getattr(errno, "EMSGSIZE", 90):
+                    continue
                 break
             self._submit_dns_task(self._serve_udp_client, sock, data, client_addr)
+
+    def _udp_loop(self) -> None:
+        self._run_udp_recv_loop(lambda: self._udp_sock)
+
+    def _udp6_loop(self) -> None:
+        self._run_udp_recv_loop(lambda: self._udp6_sock)
 
     def _serve_udp_client(self, sock: socket.socket, data: bytes, client_addr: Tuple[str, int]) -> None:
         try:
@@ -3838,9 +4395,9 @@ class EventHorizonDnsService:
         except Exception:
             pass
 
-    def _tcp_loop(self) -> None:
+    def _run_tcp_accept_loop(self, get_sock_fn: Callable[[], Optional[socket.socket]]) -> None:
         while not self._stop_event.is_set():
-            sock = self._tcp_sock
+            sock = get_sock_fn()
             if sock is None:
                 break
             try:
@@ -3854,6 +4411,12 @@ class EventHorizonDnsService:
                     conn.close()
                 except Exception:
                     pass
+
+    def _tcp_loop(self) -> None:
+        self._run_tcp_accept_loop(lambda: self._tcp_sock)
+
+    def _tcp6_loop(self) -> None:
+        self._run_tcp_accept_loop(lambda: self._tcp6_sock)
 
     def _serve_tcp_client(self, conn: socket.socket) -> None:
         try:

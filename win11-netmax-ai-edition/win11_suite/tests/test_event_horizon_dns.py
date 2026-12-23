@@ -962,10 +962,10 @@ class TestForensicDnsHardening(unittest.TestCase):
                 ok, _msg = mgr.restore_dns_from_backup()
             self.assertTrue(ok)
             joined = "\n".join(ps_scripts)
-            self.assertIn("-InterfaceAlias 'Ethernet' -AddressFamily IPv4 -ResetServerAddresses", joined)
-            self.assertIn("-InterfaceAlias 'Ethernet' -AddressFamily IPv6 -ResetServerAddresses", joined)
-            self.assertIn("-ServerAddresses @('9.9.9.9')", joined)
-            self.assertIn("-ServerAddresses @('2620:fe::fe')", joined)
+            self.assertNotIn("-AddressFamily", joined)
+            self.assertIn("-InterfaceAlias 'Ethernet' -ResetServerAddresses", joined)
+            self.assertIn("-ServerAddresses @('9.9.9.9','2620:fe::fe')", joined)
+            self.assertIn("Clear-DnsClientCache", joined)
 
 
 class TestLog4DoHBootstrapAndPreflightFixes(unittest.TestCase):
@@ -1115,9 +1115,324 @@ class TestLog4DoHBootstrapAndPreflightFixes(unittest.TestCase):
             self.assertEqual(eh.MODE_LABELS[eh.BlackholeMode.STRICT], "Strikt (Aggressiv)")
             self.assertNotIn("KI-Strikt", eh.MODE_LABELS[eh.BlackholeMode.STRICT])
 
+    def test_udp_loop_survives_connection_reset_error_and_serves_next_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+            q = eh.build_dns_query_packet("doubleclick.net", qtype=1, tx_id=0x7777)
+            fake_sock = mock.MagicMock()
+            sent_replies: list[tuple[bytes, tuple[str, int]]] = []
+            calls = {"n": 0}
+
+            def fake_recvfrom(_buf: int):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ConnectionResetError(10054, "WinError 10054 simulated")
+                if calls["n"] == 2:
+                    return q, ("127.0.0.1", 55123)
+                svc._stop_event.set()
+                raise OSError("stopped")
+
+            fake_sock.recvfrom.side_effect = fake_recvfrom
+            fake_sock.sendto.side_effect = lambda data, addr: sent_replies.append((data, addr))
+
+            with (
+                mock.patch.object(svc, "_udp_sock", fake_sock),
+                mock.patch.object(svc, "_submit_dns_task", side_effect=lambda fn, *a: fn(*a) or True),
+            ):
+                svc._udp_loop()
+
+            self.assertEqual(len(sent_replies), 1)
+            self.assertEqual(struct.unpack("!H", sent_replies[0][0][:2])[0], 0x7777)
+
+    def test_heal_stale_loopback_dns_resets_stuck_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_calls: list[str] = []
+
+            def fake_ps(script: str, timeout: int = 15):
+                ps_calls.append(script)
+                if "STALE_LOOPBACK" in script:
+                    return 0, "STALE_LOOPBACK", ""
+                return 0, "", ""
+
+            mgr = eh.WindowsDnsRecoveryManager(Path(tmp) / "event_horizon_dns_backup.json", run_ps_fn=fake_ps)
+            with mock.patch.object(eh.os, "name", "nt"):
+                ok, msg = mgr.heal_stale_loopback_dns(["Ethernet"])
+            self.assertTrue(ok)
+            self.assertIn("Ethernet", msg)
+            joined = "\n".join(ps_calls)
+            self.assertIn("-ResetServerAddresses", joined)
+            self.assertNotIn("-AddressFamily", joined)
+
+    def test_heal_stale_loopback_dns_catches_dual_stack_ipv4_loopback_with_ipv6_router_dns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_calls: list[str] = []
+
+            def fake_ps(script: str, timeout: int = 15):
+                ps_calls.append(script)
+                if "STALE_LOOPBACK" in script:
+                    # Simuliert Dual-Stack-Adapter: IPv4 haengt auf 127.0.0.1 trotz IPv6-Router-DNS
+                    return 0, "STALE_LOOPBACK", ""
+                return 0, "", ""
+
+            mgr = eh.WindowsDnsRecoveryManager(Path(tmp) / "eh_dual.json", run_ps_fn=fake_ps)
+            with mock.patch.object(eh.os, "name", "nt"):
+                ok, msg = mgr.heal_stale_loopback_dns(["Ethernet"])
+            self.assertTrue(ok)
+            self.assertIn("Ethernet", msg)
+            self.assertIn("$_ -notmatch ':'", ps_calls[0])
+            self.assertIn("$_ -match ':'", ps_calls[0])
+            self.assertNotIn("-AddressFamily", "\n".join(ps_calls))
+
+    def test_backup_and_apply_localhost_dns_sets_ipv6_loopback_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_calls: list[str] = []
+
+            def fake_ps(script: str, timeout: int = 15):
+                ps_calls.append(script)
+                if "127.0.0.1','::1" in script and "'TunnelIPv4Only'" in script:
+                    return 1, "", "IPv6 binding missing"
+                return 0, "", ""
+
+            mgr = eh.WindowsDnsRecoveryManager(Path(tmp) / "eh_v6_backup.json", run_ps_fn=fake_ps)
+            mgr._ipv6_loopback_ready = True
+            with mock.patch.object(eh.os, "name", "nt"):
+                ok, msg = mgr.backup_and_apply_localhost_dns(["Ethernet", "TunnelIPv4Only"])
+            self.assertTrue(ok)
+            self.assertIn("::1", msg)
+            joined = "\n".join(ps_calls)
+            self.assertIn("('127.0.0.1','::1')", joined)
+            self.assertIn("('127.0.0.1')", joined)
+
+    def test_h2_pooled_session_reuses_connection_and_emits_window_update(self) -> None:
+        eh._SHARED_H2_POOL.close_all()
+        q1 = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x1111)
+        q2 = eh.build_dns_query_packet("example.org", qtype=1, tx_id=0x2222)
+        dns_resp1 = self._build_a_response(q1, "93.184.216.34")
+        dns_resp2 = self._build_a_response(q2, "93.184.216.35")
+
+        stream_1_reply = (
+            eh._h2_frame(0x04, 0x00, 0, b"")
+            + eh._h2_frame(0x01, 0x04, 1, b"\x88")  # :status: 200 (END_HEADERS)
+            + eh._h2_frame(0x00, 0x01, 1, dns_resp1)  # DATA (END_STREAM)
+        )
+        stream_3_reply = (
+            eh._h2_frame(0x01, 0x04, 3, b"\x88")
+            + eh._h2_frame(0x00, 0x01, 3, dns_resp2)
+        )
+
+        class _FakeH2TlsSock:
+            def __init__(self, rx_bytes: bytes) -> None:
+                self._buf = bytearray(rx_bytes)
+                self.sent = bytearray()
+                self.closed = False
+
+            def settimeout(self, _t: float) -> None:
+                return None
+
+            def selected_alpn_protocol(self) -> str:
+                return "h2"
+
+            def sendall(self, data: bytes) -> None:
+                self.sent.extend(data)
+
+            def recv(self, n: int) -> bytes:
+                if not self._buf:
+                    return b""
+                chunk = bytes(self._buf[:n])
+                del self._buf[:n]
+                return chunk
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_raw = mock.MagicMock()
+        fake_tls = _FakeH2TlsSock(stream_1_reply + stream_3_reply)
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_tls
+
+        try:
+            with mock.patch.object(eh.socket, "create_connection", return_value=fake_raw) as mock_conn:
+                r1, e1 = eh.post_doh_http2_pinned("1.1.1.1", "cloudflare-dns.com", q1, ssl_ctx=fake_ctx)
+                r2, e2 = eh.post_doh_http2_pinned("1.1.1.1", "cloudflare-dns.com", q2, ssl_ctx=fake_ctx)
+            self.assertEqual(mock_conn.call_count, 1)  # Zweite Anfrage nutzt bestehende Keep-Alive-Session!
+            self.assertEqual(e1, "")
+            self.assertEqual(e2, "")
+            self.assertIsNotNone(r1)
+            self.assertIsNotNone(r2)
+            assert r1 is not None and r2 is not None
+            self.assertEqual(r1[:2], q1[:2])
+            self.assertEqual(r2[:2], q2[:2])
+            # Client muss SETTINGS + WINDOW_UPDATE-Frame (Typ 0x08) gesendet haben
+            sent_bytes = bytes(fake_tls.sent)
+            self.assertIn(eh._H2_PREFACE, sent_bytes)
+            self.assertIn(eh._h2_frame(0x08, 0x00, 0, struct.pack("!I", len(dns_resp1))), sent_bytes)
+        finally:
+            eh._SHARED_H2_POOL.close_all()
+
+    def test_disable_udp_connreset_windows_safe_on_mocks(self) -> None:
+        fake_sock = mock.MagicMock()
+        res = eh._disable_udp_connreset_windows(fake_sock)
+        self.assertIsInstance(res, bool)
+
+    def test_extract_min_answer_ttl_reads_real_rr_ttl_and_rfc2308_soa_negative_ttl(self) -> None:
+        # 1) Answer RR mit TTL=180s darf NICHT still durch NameError auf default_ttl=60 fallen!
+        q = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x5555)
+        ans_pkt = self._build_a_response(q, "93.184.216.34", ttl=180)
+        self.assertEqual(eh.extract_min_answer_ttl(ans_pkt, min_ttl=30, max_ttl=3600, default_ttl=60), 180)
+
+        # 2) Kurze TTL=12s wird sauber auf min_ttl=30 geclampt
+        ans_short = self._build_a_response(q, "93.184.216.34", ttl=12)
+        self.assertEqual(eh.extract_min_answer_ttl(ans_short, min_ttl=30, max_ttl=3600, default_ttl=60), 30)
+
+        # 3) RFC 2308 NXDOMAIN mit SOA MINIMUM=19s in Authority-Sektion
+        nx_hdr = struct.pack("!HHHHHH", 0x5555, 0x8183, 1, 0, 1, 0)
+        q_sec = q[12:]
+        soa_rdata = b"\x03ns1\xc0\x0c" + b"\x04host\xc0\x0c" + struct.pack("!IIIII", 1, 3600, 600, 86400, 19)
+        soa_rr = b"\xc0\x0c" + struct.pack("!HHIH", 6, 1, 45, len(soa_rdata)) + soa_rdata
+        self.assertEqual(eh.extract_min_answer_ttl(nx_hdr + q_sec + soa_rr, min_ttl=30, max_ttl=3600, default_ttl=60), 19)
+
+    def test_hpack_status_and_continuation_with_huffman_and_header_table_size_zero(self) -> None:
+        # 1) Huffman-kodiertes :status: 403 hinter einem anderen Header (server: ok)
+        # RFC 7541: literal without indexing name 'server' (Huffman), literal :status (idx 8) Huffman '403'
+        # Einfachere Huffman-Probe: Literal with Indexing name_idx=0 name=":status" (raw), value Huffman("403")
+        # Kodieren per HPACK-Trie-Umkehrtest:
+        def huff_enc(s: bytes) -> bytes:
+            by_len: dict[int, list[int]] = {}
+            for sym, bl in enumerate(eh._HPACK_HUFFMAN_LENGTHS):
+                by_len.setdefault(bl, []).append(sym)
+            tbl: dict[int, tuple[int, int]] = {}
+            c = prev = 0
+            for bl in sorted(by_len):
+                c <<= (bl - prev)
+                for sym in sorted(by_len[bl]):
+                    tbl[sym] = (c, bl)
+                    c += 1
+                prev = bl
+            bits = nbits = 0
+            out = bytearray()
+            for ch in s:
+                hc, hl = tbl[ch]
+                bits = (bits << hl) | hc
+                nbits += hl
+                while nbits >= 8:
+                    nbits -= 8
+                    out.append((bits >> nbits) & 0xFF)
+                    bits &= (1 << nbits) - 1
+            if nbits > 0:
+                out.append(((bits << (8 - nbits)) | ((1 << (8 - nbits)) - 1)) & 0xFF)
+            return bytes(out)
+
+        h_429 = huff_enc(b"429")
+        h_srv = huff_enc(b"cloudflare")
+        # Dynamic Table Size Update (0 -> 0x20), Custom Header (name_idx=54 'server'=0x0f 0x27, raw val 'edge'), dann :status=429 (idx 8 + Huffman)
+        block = (
+            b"\x20"
+            + b"\x0f\x27\x04edge"
+            + bytes([0x08, 0x80 | len(h_429)]) + h_429
+            + b"\x00\x06server" + bytes([0x80 | len(h_srv)]) + h_srv
+        )
+        self.assertEqual(eh._hpack_status_from_block(block), 429)
+
+        # 2) SETTINGS_HEADER_TABLE_SIZE=0 + split HEADERS(END_STREAM, ohne END_HEADERS) + CONTINUATION(END_HEADERS)
+        eh._SHARED_H2_POOL.close_all()
+        q1 = eh.build_dns_query_packet("example.net", qtype=1, tx_id=0x4444)
+        # HEADERS Frame mit END_STREAM (0x01), OHNE END_HEADERS (0x00), gefolgt von CONTINUATION (END_HEADERS 0x04) mit :status=404 (0x8D)
+        stream_reply = (
+            eh._h2_frame(0x04, 0x00, 0, b"")
+            + eh._h2_frame(0x01, 0x01, 1, b"\x0f\x27\x04edge")  # HEADERS (END_STREAM=1, END_HEADERS=0)
+            + eh._h2_frame(0x09, 0x04, 1, b"\x8d")  # CONTINUATION (END_HEADERS=1 -> :status=404!)
+        )
+
+        class _FakeTls:
+            def __init__(self, rx: bytes) -> None:
+                self._buf = bytearray(rx)
+                self.sent = bytearray()
+
+            def settimeout(self, _t: float) -> None:
+                return None
+
+            def selected_alpn_protocol(self) -> str:
+                return "h2"
+
+            def sendall(self, data: bytes) -> None:
+                self.sent.extend(data)
+
+            def recv(self, n: int) -> bytes:
+                chunk = bytes(self._buf[:n])
+                del self._buf[:n]
+                return chunk
+
+            def close(self) -> None:
+                return None
+
+        fake_tls = _FakeTls(stream_reply)
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_tls
+        try:
+            with mock.patch.object(eh.socket, "create_connection", return_value=mock.MagicMock()):
+                resp, err = eh.post_doh_http2_pinned("1.1.1.1", "cloudflare-dns.com", q1, ssl_ctx=fake_ctx)
+            self.assertIsNone(resp)
+            # Muss auf CONTINUATION gewartet und den exakten HTTP/2 Status 404 gemeldet haben!
+            self.assertIn("Status 404", err)
+            # Client muss SETTINGS_HEADER_TABLE_SIZE=0 (0x0001 00000000) gesendet haben
+            self.assertIn(struct.pack("!HI", 0x01, 0), bytes(fake_tls.sent))
+        finally:
+            eh._SHARED_H2_POOL.close_all()
+
+    def test_udp_loop_survives_wsaemsgsize_10040_and_restore_runs_netsh_unconditionally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+            q = eh.build_dns_query_packet("doubleclick.net", qtype=1, tx_id=0x8888)
+            fake_sock = mock.MagicMock()
+            sent_replies: list[bytes] = []
+            calls = {"n": 0}
+
+            def fake_recvfrom(_buf: int):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    err = OSError("WSAEMSGSIZE")
+                    err.winerror = 10040
+                    raise err
+                if calls["n"] == 2:
+                    return q, ("127.0.0.1", 55124)
+                svc._stop_event.set()
+                raise OSError("stopped")
+
+            fake_sock.recvfrom.side_effect = fake_recvfrom
+            fake_sock.sendto.side_effect = lambda data, _addr: sent_replies.append(data)
+            with (
+                mock.patch.object(svc, "_udp_sock", fake_sock),
+                mock.patch.object(svc, "_submit_dns_task", side_effect=lambda fn, *a: fn(*a) or True),
+            ):
+                svc._udp_loop()
+            self.assertEqual(len(sent_replies), 1)
+            self.assertEqual(struct.unpack("!H", sent_replies[0][:2])[0], 0x8888)
+
+            # restore_dns_from_backup fuehrt netsh ipv4 + ipv6 auch dann aus, wenn -ResetServerAddresses rc=0 liefert
+            ps_calls: list[str] = []
+
+            def fake_ps(script: str, timeout: int = 15):
+                ps_calls.append(script)
+                return 0, "", ""
+
+            mgr = eh.WindowsDnsRecoveryManager(Path(tmp) / "eh_backup.json", run_ps_fn=fake_ps)
+            mgr._write_backup_file(
+                {"Ethernet": {"ipv4_is_dhcp": True, "ipv4_servers": [], "ipv6_is_dhcp": True, "ipv6_servers": []}},
+                active=True,
+            )
+            with mock.patch.object(eh.os, "name", "nt"):
+                ok, _ = mgr.restore_dns_from_backup()
+            self.assertTrue(ok)
+            joined = "\n".join(ps_calls)
+            self.assertIn("-ResetServerAddresses", joined)
+            self.assertIn("interface ipv4 set dnsservers", joined)
+            self.assertIn("interface ipv6 set dnsservers", joined)
+            self.assertNotIn("-AddressFamily", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 
