@@ -1,54 +1,32 @@
-# Node / Web Companion
-node_modules/
-coverage/
+# 1. STANDARD: NICHTS darf zu GitHub (Whitelist-Modus)
+*
 
-# Python & Virtual Environments
-.venv_build/
-.venv/
-.venv*/
-venv/
-__pycache__/
-*.py[cod]
+# 2. FREIGABE: Nur der minimal lauffaehige Kern + Basis-Dateien
+!.gitignore
+!.gitattributes
+!README.md
+!LICENSE
 
-# PyInstaller & Build Artifacts
-build/
-dist/
-*.exe
-*.spec
-build_log.txt
-crash_log.txt
-crash_startup.log
-*.log
+!win11-netmax-ai-edition/
+!win11-netmax-ai-edition/.gitignore
+!win11-netmax-ai-edition/README.md
+!win11-netmax-ai-edition/LICENSE
 
-# Secrets & Environment Files
-.env
-.env.local
-.env*
-!.env.example
+!win11-netmax-ai-edition/win11_suite/
+!win11-netmax-ai-edition/win11_suite/netmax_wireguard_app.py
+!win11-netmax-ai-edition/win11_suite/auto_mtu_optimizer.py
+!win11-netmax-ai-edition/win11_suite/event_horizon_dns.py
+!win11-netmax-ai-edition/win11_suite/transactional_rollback.py
+!win11-netmax-ai-edition/win11_suite/requirements.txt
+!win11-netmax-ai-edition/win11_suite/Start_Direct_Admin.bat
+!win11-netmax-ai-edition/win11_suite/version_info.txt
+!win11-netmax-ai-edition/win11_suite/wireguard.example.conf
 
-# Local Runtime Configs & Backups
-user_config.json
-*.local.json
-config.json
-backups/
-profiles/
+!win11-netmax-ai-edition/win11_suite/tests/
+!win11-netmax-ai-edition/win11_suite/tests/*.py
 
-# WireGuard & Cryptographic Material (NEVER commit real configs or keys)
-*.conf
-!*.example.conf
-*.conf.bak
-*.wg
-!*.example.wg
-*.dpapi
-*.conf.dpapi
-*.key
-*.pem
-*.bak
-
-# OS, IDE & Agent Files
-Thumbs.db
-desktop.ini
-.DS_Store
-.vscode/
-.idea/
-.aistudio/
+!win11-netmax-ai-edition/build-exe/
+!win11-netmax-ai-edition/build-exe/app.manifest
+!win11-netmax-ai-edition/build-exe/BUILD_EXE.bat
+!win11-netmax-ai-edition/build-exe/build_exe.ps1
+!win11-netmax-ai-edition/build-exe/setup.iss

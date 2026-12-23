@@ -1,46 +1,27 @@
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Tiktakticus
-# Strict .gitignore for Win11 NetMax AI Edition (v2.4.0)
+# 1. STANDARD: NICHTS darf zu GitHub (Whitelist-Modus)
+*
 
-# Python & Virtual Environments
-.venv/
-.venv_build/
-venv/
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
+# 2. FREIGABE: Nur der minimal lauffaehige Kern + Basis-Dateien
+!.gitignore
+!.gitattributes
+!README.md
+!LICENSE
 
-# Build, Packaging & Executables
-build/
-dist/
-*.spec
-*.exe
-*.msi
-*.tmp
-pyinstaller_ver.tmp
-build-exe/app_icon.ico
-
-# Logs, Backups & Sensitive WireGuard / Runtime Artifacts
-*.log
-build_log.txt
-*.bak
-*.conf
-*.conf.bak
-*.conf.dpapi
-!wireguard.example.conf
+!win11_suite/
+!win11_suite/netmax_wireguard_app.py
+!win11_suite/auto_mtu_optimizer.py
+!win11_suite/event_horizon_dns.py
+!win11_suite/transactional_rollback.py
+!win11_suite/requirements.txt
+!win11_suite/Start_Direct_Admin.bat
+!win11_suite/version_info.txt
 !win11_suite/wireguard.example.conf
-user_config.json
-event_horizon_state.json
-event_horizon_ai_model.json
-event_horizon_dns_backup.json
-backups/
-SHA256SUMS.txt
-sbom.cdx.json
-sbom.spdx.json
 
-# OS & Editor Artifacts
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+!win11_suite/tests/
+!win11_suite/tests/*.py
+
+!build-exe/
+!build-exe/app.manifest
+!build-exe/BUILD_EXE.bat
+!build-exe/build_exe.ps1
+!build-exe/setup.iss
