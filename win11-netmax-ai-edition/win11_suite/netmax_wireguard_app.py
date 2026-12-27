@@ -9727,35 +9727,35 @@ TUTORIAL_WORKFLOW_STEPS: List[Tuple[str, str]] = [
         "lokale Benutzerpfade als C:\\Users\\[USER]\\.",
     ),
     (
-        "Schritt 4 von 6: Underlay-PMTUD, Live-MTU & VPN-Optimizer",
-        "Im Tab „VPN-Optimizer“ analysierst und optimierst du deine Tunnel-Verbindung wissenschaftlich:\n\n"
-        "• Echte Pfad-MTU (ping -f -l): Binäre Don't-Fragment-Suche mit Anti-Abwärtsspirale und RFC-8200-Untergrenze "
-        "(>= 1280 B) — typischerweise 1460 B Pfad-MTU minus 80 B WireGuard/IPv6-Reserve = 1380 B optimale Tunnel-MTU.\n"
-        "• Live-MTU Hot-Apply: Zieht die optimale MTU unterbrechungsfrei direkt am Wintun-Interface nach — auch bei "
-        "DPAPI-verschlüsselten Profilen (.conf.dpapi) des offiziellen WireGuard-Clients.\n"
-        "• Schutz vor Fremd-VPN-Konflikten: Fremde VPN-Dienste werden respektiert; vor Änderungen an .conf-Dateien "
-        "erstellt die App automatisch eine .conf.bak-Sicherung.",
+        "Schritt 4 von 6: Underlay-PMTUD, Live-MTU, Quarantäne & .conf.dpapi",
+        "Im Tab „VPN-Optimizer“ sowie während „Alles starten“ schützen dich messbasierte Prüfungen:\n\n"
+        "• Echte Pfad-MTU (ping -f -l): Binäre Don't-Fragment-Suche mit RFC-8899-Reprobe, Anti-Oszillationsschutz "
+        "(kein Pendeln 1380 ↔ 1360) und RFC-8200-Untergrenze (>= 1280 B) — z. B. 1460 B Pfad-MTU − 80 B Reserve = 1380 B.\n"
+        "• Official Sync & DPAPI-Metadaten-Cache: Zieht Live-MTU (IPv4/IPv6) am Wintun-Interface nach — auch bei "
+        ".conf.dpapi-Profilen — und stoppt Tunnel sauber mit 3-Wege-Verifikation (sc + wg + netsh).\n"
+        "• Datenebenen-Schutz: Ein Handshake allein genügt nicht — bricht TCP/443- & DNS-Durchsatz weg (TUNNEL_KEIN_INTERNET), "
+        "rollt NetMax sofort zurück und legt das Profil für dieses Netzwerk (Fingerprint) in Quarantäne.",
     ),
     (
-        "Schritt 5 von 6: Event Horizon DNS-Filter (127.0.0.1:53 · Zero-MITM)",
+        "Schritt 5 von 6: Event Horizon DNS (127.0.0.1:53 · LAN-Only & Kill-Switch)",
         "Im Tab „Event Horizon DNS“ schützt dich der lokale DNS-Filter ohne Root-Zertifikat (Zero-MITM):\n\n"
-        "• DoH/DoT-Upstreams & IPv6-Leak-Schutz: Leitet zulässige Anfragen verschlüsselt über Quad9, Cloudflare, "
-        "Mullvad oder deinen Tunnel-DNS weiter und blockiert Tracker, Werbung sowie DGA-Domains in < 2 ms.\n"
-        "• LAN-Only-Modus & smarter Kill-Switch: Wenn kein VPN aktiv ist (z. B. bei aktivem Heimnetz-Schutz), läuft "
-        "Event Horizon zuverlässig im LAN-Only-Modus. Der VPN-Kill-Switch wird erst scharf geschaltet, wenn ein "
-        "VPN-Tunnel nachweislich online verifiziert wurde.\n"
-        "• Port-53-Fail-Safe & lokale Online-KI: Bei belegtem Port 53 pausiert Event Horizon sicher statt dein "
-        "Internet zu trennen. Whitelist-/Blocklist-Klicks trainieren das lokale CPU-Modell sofort mit.",
+        "• Smartes Kill-Switch-Gating: Der VPN-Kill-Switch wird ausschließlich dann scharf geschaltet, wenn ein "
+        "WireGuard-Tunnel nachweislich VERIFIED_ONLINE ist. Im LAN-Only-Modus (Heimnetz-Schutz oder nach "
+        "Auto-Rollback) bleibt dein reguläres LAN-Internet immer erreichbar.\n"
+        "• DoH-Upstreams & Stabilität: Quad9, Cloudflare, Mullvad oder Tunnel-DNS mit RFC-8767 Serve-Stale-Fallback, "
+        "1.5s-Internet-Gate, Port-53-Fail-Safe und automatischem Crash-Recovery beim App-Start.\n"
+        "• Lokale Online-KI / QiML: Bewertet unbekannte Domains in < 2 ms rein lokal auf der CPU; Whitelist-/Blocklist-"
+        "Klicks trainieren das lokale Modell sofort mit (Circuit-Breaker schützt vor Fehlblockaden).",
     ),
     (
         "Schritt 6 von 6: Transaktionales Safe Rollback & Notfall-Skript",
-        "Jeder Eingriff in Netzwerk, DNS oder Energieplan ist vollständig umkehrbar:\n\n"
-        "• Atomare SHA-256 Pre-Flight-Snapshots: Vor jeder Änderung wird der exakte Ausgangszustand (DHCP/Static-DNS, "
-        "MTU, Metriken, Energieplan, Firewall) mit Prüfsumme lokal gespeichert.\n"
-        "• 1-Klick Safe Rollback: Stellt den verifizierten Urzustand (RESTORED_VERIFIED) inklusive Event-Horizon-Stopp "
-        "und Original-DNS wieder her.\n"
-        "• Eigenständiges Notfall-Skript: Gleichzeitig erzeugt NetMax lokal ein unabhängiges PowerShell-Notfallskript "
-        "(EMERGENCY_ROLLBACK.ps1 / .bat), das auch komplett ohne Python oder gestartete App jederzeit funktioniert.",
+        "Jeder Eingriff in Netzwerk, DNS oder Energieplan ist atomar umkehrbar:\n\n"
+        "• SHA-256 Pre-Flight-Snapshots: Sichern echten DHCP-/Static-DNS (TCPIP-Registry), IPv4/IPv6-MTU, Energieplan, "
+        "Firewall & binär-identische .conf-Dateien (inkl. Bereinigung von Nullbyte-/Loopback-Altlasten).\n"
+        "• Verifiziertes 1-Klick Safe Rollback: Stellt den Urzustand her und prüft jeden Adapter gegen den Snapshot "
+        "(RESTORED_VERIFIED; gestoppte Tunnel-Adapter gelten sauber als SKIPPED_INACTIVE).\n"
+        "• Eigenständiges Notfall-Skript: Bei jedem Lauf entsteht lokal EMERGENCY_ROLLBACK.ps1/.bat (PowerShell 5.1, "
+        "auf Wunsch auf dem Desktop speicherbar) — funktioniert komplett ohne Python oder gestartete App.",
     ),
 ]
 

@@ -8,6 +8,8 @@
 
 **Win11 NetMax AI Edition** ist eine lokal arbeitende Windows-11-Desktop-App zur stabilen, messbasierten Steuerung von **WireGuard-VPN-Tunneln** und dem integrierten **Event Horizon DNS-Filter (`127.0.0.1:53`)**. Statt riskanter Registry-Placebos setzt das Tool auf eine transaktionale **8-Schritte-Symbiont-Pipeline**, echte Pfad-MTU-Messung (PMTUD), intelligenten Heimnetz-/Loopback-Schutz sowie verifiziertes **Safe Rollback** mit SHA-256 Pre-Flight-Snapshots.
 
+> **Projektstatus & Hinweis:** Die Anwendung (inkl. EXE-Build) wird laufend weiter gehärtet und mit aktuellen Fehlerbehebungen aktualisiert. Da Eingriffe auf Windows-Adapter-, DNS- und WireGuard-Ebene je nach Systemkonfiguration variieren können, erfolgt die Nutzung stets **auf eigene Gefahr** (vor jeder Änderung wird automatisch ein SHA-256 Pre-Flight-Snapshot samt Offline-Notfall-Skript angelegt).
+
 ---
 
 ## Was macht das Tool? (Kernfunktionen)
@@ -142,6 +144,27 @@ netstat -ano | findstr ":53 "
 * **Kein MITM:** Event Horizon installiert niemals eigene Root-Zertifikate und entschlüsselt keinen HTTPS-Datenverkehr.
 * **Automatische Anonymisierung:** Beim Kopieren oder Exportieren von Logs werden `PrivateKey`, `PresharedKey`, Base64-Schlüssel und lokale Benutzerpfade automatisch durch `[REDACTED]` bzw. `C:\Users\[USER]\` ersetzt.
 * **Pre-Upload-Prüfung für Mitwirkende:** Vor jedem GitHub-Push kann das enthaltene Skript `scripts\check_before_github_upload.ps1` ausgeführt werden, um versehentliche Uploads von `.conf`-, `.dpapi`- oder `.log`-Dateien zuverlässig zu verhindern.
+
+---
+
+## Wichtigste umgesetzte Fixes & Härtungen (v2.5.0-tx / Symbiont-Architektur)
+
+Alle Details findest du im [`CHANGELOG.md`](CHANGELOG.md) sowie im [`docs/MANUAL_DE.md`](docs/MANUAL_DE.md). Kurzüberblick der zentralen Fehlerbehebungen:
+
+1. **Transaktionales Rollback & Windows-11-Nullbyte-Fix:**
+   * Rekursive Nullbyte-Bereinigung (`sanitize_win_str` in Python & `-replace '\x00'` statt `[char]0` in PowerShell) verhindert `RESTORE_FAILED`-Abbrüche bei Treiber-Rückgaben.
+   * Echte Erkennung von **DHCP vs. Statischem DNS** über die Windows-TCPIP-Registry (`NameServer`), binär-identischer `.conf`-Rollback (inkl. BOM/CRLF), Bereinigung alter `127.0.0.1`/`::1`-Loopback-Reste in Snapshots sowie sauberes `SKIPPED_INACTIVE` für gestoppte Tunnel-Adapter.
+2. **Echte Datenebenen-Verifikation, Quarantäne & synchrones Stoppen:**
+   * Handshake + Route reichen nicht bei totem Durchsatz: schlägt TCP/443 + uncached DNS fehl (`TUNNEL_KEIN_INTERNET`), erfolgt sofortiges Auto-Rollback samt netzwerkspezifischer Quarantäne (`quarantined_tunnels` pro `network_fingerprint`). Umgekehrt bleibt ein gesunder Tunnel bei reiner routerseitiger ICMP-Blockade online.
+   * Stoppen über `wireguard.exe /uninstalltunnelservice` mit **3-Wege-Verifikation (`sc` + `wg` + `netsh`)**, ehrliche UI-Synchronisation laufender Hintergrund-Tunnel und lokaler Metadaten-Cache (Endpoint, DNSv4/v6, Ziel-MTU) auch für DPAPI-verschlüsselte `.conf.dpapi`-Profile.
+3. **Smarter Heimnetz-Schutz & Watchdog-Härtung:**
+   * Zero-False-Positive-Erkennung eigener FRITZ!Box-/Heimnetz-Full-Tunnel (via Gateway/WAN-IPv4, IPv6-`/56`-Präfix oder IPv6-ULA-DNS; Split-Tunnel und fremde FRITZ!Boxen bleiben unangetastet).
+   * `AUTO_ROLLBACK_NO_INTERNET` und `HOME_SHIELD` werden niemals fälschlich als `INAKTIV (MANUELL GESTOPPT)` überschrieben; Watchdog ist standardmäßig passiv (`False`), prüft Quarantäne/Heimnetz *vor* manuellem Stopp-Status und begrenzt Fehlerversuche per Circuit-Breaker.
+4. **Event Horizon DNS (`127.0.0.1:53`) & Kill-Switch-Gating:**
+   * Explizites `vpn_killswitch_armed`-Flag: Der Kill-Switch schaltet **nur** bei nachweislich **`VERIFIED_ONLINE`** verifiziertem VPN scharf — im **LAN-Only-Modus** (Heimnetz-Schutz oder nach Auto-Rollback) bleibt reguläres LAN-Internet stets frei.
+   * DoH-Bootstrap ohne Endlosschleife, 1.5s-Internet-Gate, max. 2.5s Timeout, RFC-8767 Serve-Stale-Fallback, Fail-Open-Kette und Shutdown ohne Zombie-Logs.
+5. **Underlay-PMTUD, Read-Only-Scan & Non-Admin-Schutz:**
+   * Korrekte Layer-2-Medium-Erkennung (Ethernet wird nicht als Mobilfunk fehlklassifiziert), RFC-8899-Reprobe, Anti-Oszillationsschutz bei blockiertem ICMP-DF (`1380 ↔ 1360`), `RSS=null`-Behandlung, Überspringen geschützter DPAPI-Ordner ohne Adminrechte (`WinError 5`-Fix) sowie strikte Schlüssel-/Pfad-Maskierung (`[REDACTED]`).
 
 ---
 

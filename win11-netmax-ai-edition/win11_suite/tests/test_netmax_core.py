@@ -442,7 +442,9 @@ class TestReadonlySystemScan(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_scan_succeeds_without_wireguard_and_without_admin(self) -> None:
         ps_adapters_json = json.dumps(
@@ -558,7 +560,9 @@ class TestWireGuardOfficialServiceSync(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "sync_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_select_active_or_preferred_tunnel_prioritizes_running_official(self) -> None:
         tunnels = [
@@ -706,7 +710,9 @@ class TestScientificWireGuardOptimizer(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "sci_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_calculate_optimal_wg_mtu_ipv4_and_ipv6_reserve(self) -> None:
         # 1500 B Ethernet: pure IPv4 = 60 B Overhead -> 1440 B; Dual-Stack/IPv6-Reserve = 80 B -> 1420 B
@@ -961,7 +967,9 @@ class TestConflictResolutionV23(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "v23_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_external_third_party_vpn_mbvpn_not_hijacked_or_killed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1226,7 +1234,9 @@ class TestForensicAuditHardening(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "forensic_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_socket_imported_and_flag_injection_blocked_in_icmp_probes(self) -> None:
         self.assertTrue(hasattr(app, "socket"))
@@ -1339,7 +1349,9 @@ class TestLogAuditElevenFixes(unittest.TestCase):
     def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
         cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
         logger = app.AppLogger(Path(tmpdir) / "test.log")
-        return app.NetMaxEngine(config=cfg, logger=logger)
+        eng = app.NetMaxEngine(config=cfg, logger=logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_ast_zero_missing_engine_attributes(self) -> None:
         """BUG #1: Alle self.engine.<attr>-Zugriffe muessen auf NetMaxEngine existieren."""
@@ -1809,7 +1821,9 @@ class TestLog4RegressionFixes(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "log4_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_watchdog_skip_separates_tunnel_name_and_reason_without_colon_concat(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2053,7 +2067,9 @@ class TestMasterPromptScientificPipelineAndFixes(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "pipeline_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_already_running_tunnel_adopts_service_without_start_service_collision(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2359,7 +2375,9 @@ class TestSymbiontFourPhaseArchitectureAndBugFixes(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "symbiont_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_verify_tunnel_connectivity_diagnoses_dead_handshake_tunnel_as_tunnel_kein_internet(self) -> None:
         """Symbiont Bug #2: Handshake OK + Tunnel-Route, aber TCP/443 & DNS tot -> NIEMALS VERIFIED."""
@@ -2652,7 +2670,9 @@ class TestFollowUpFixes1To6Regression(unittest.TestCase):
         cfg = app.ConfigManager(base / "config.json")
         cfg.set("backup_dir", str(base / "backups"))
         logger = app.AppLogger(base / "netmax.log")
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_fix1_watchdog_default_off_manual_external_stop_and_quarantine_state_machine(self) -> None:
         # 1) Default fuer Auto-Reconnect ist explizit AUS (passiver Benachrichtigungsmodus)
@@ -3062,7 +3082,9 @@ class TestSystemCoordinator8StepPipeline(unittest.TestCase):
         cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
         logger = app.AppLogger(Path(tmpdir) / "pipeline_8step_test.log")
         self.addCleanup(logger.close)
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_step0_isolation_pauses_watchdog_automtu_polling_and_enforces_readonly_non_admin(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3436,7 +3458,9 @@ class TestTargetedFourFixesLog1055(unittest.TestCase):
     def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
         cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
         logger = app.AppLogger(Path(tmpdir) / "netmax_wg.log")
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_fix1_dpapi_routing_metadata_cache_ula_dns_and_quarantine_block_before_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3783,7 +3807,9 @@ class TestLog1120TargetedFixes1To4(unittest.TestCase):
         tmp = Path(tmpdir)
         cfg = app.ConfigManager(tmp / "user_config.json")
         logger = app.AppLogger(tmp / "netmax_wg.log")
-        return app.NetMaxEngine(cfg, logger)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
 
     def test_fix1_auto_rollback_and_lan_only_never_trigger_killswitch_even_when_enabled(self) -> None:
         """FIX 1: Auto-Rollback eines unverifizierten Tunnels + Event Horizon LAN-Only darf NIEMALS Kill-Switch ausloesen."""
