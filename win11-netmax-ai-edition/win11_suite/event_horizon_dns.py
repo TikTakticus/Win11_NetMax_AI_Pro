@@ -64,6 +64,57 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
+try:
+    from transactional_rollback import normalize_dns_list, normalize_ip_list, sanitize_win_str
+except Exception:
+    def sanitize_win_str(obj: Any) -> Any:
+        if obj is None:
+            return None
+        if isinstance(obj, (bytes, bytearray)):
+            return bytes(obj).decode("utf-8", errors="ignore").replace("\x00", "").strip()
+        if isinstance(obj, str):
+            return obj.replace("\x00", "").strip()
+        if isinstance(obj, list):
+            return [sanitize_win_str(x) for x in obj]
+        if isinstance(obj, tuple):
+            return tuple(sanitize_win_str(x) for x in obj)
+        if isinstance(obj, set):
+            return {sanitize_win_str(x) for x in obj}
+        if isinstance(obj, dict):
+            return {sanitize_win_str(k): sanitize_win_str(v) for k, v in obj.items()}
+        return obj
+
+    def normalize_ip_list(raw_values: Any) -> List[str]:
+        if raw_values is None:
+            return []
+        items = [raw_values] if isinstance(raw_values, (str, bytes, bytearray)) else list(raw_values)
+        out: List[str] = []
+        seen: Set[str] = set()
+        for item in items:
+            if item is None:
+                continue
+            txt = bytes(item).decode("utf-8", errors="ignore") if isinstance(item, (bytes, bytearray)) else str(item)
+            txt = txt.replace("\x00", " ").strip()
+            for part in re.split(r"[\s,;]+", txt):
+                tok = part.replace("\x00", "").strip().strip("[]")
+                if not tok:
+                    continue
+                try:
+                    tok = str(ipaddress.ip_address(tok))
+                except ValueError:
+                    pass
+                k = tok.casefold()
+                if k not in seen:
+                    seen.add(k)
+                    out.append(tok)
+        return out
+
+    def normalize_dns_list(raw_values: Any, drop_loopback: bool = False) -> List[str]:
+        vals = normalize_ip_list(raw_values)
+        if not drop_loopback:
+            return vals
+        return [ip for ip in vals if not is_loopback_or_self_ip(ip)]
+
 # ==============================================================================
 # KONSTANTEN, ENUMS & STANDARD-LISTEN (ZERO-BREAKAGE)
 # ==============================================================================
@@ -71,8 +122,9 @@ from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequenc
 EVENT_HORIZON_VERSION = "2.4.0-ml"
 DNS_PORT_DEFAULT = 53
 DNS_BIND_HOST = "127.0.0.1"
-DOH_TIMEOUT_SEC = 3.5
-UDP_UPSTREAM_TIMEOUT_SEC = 2.5
+DOH_TIMEOUT_SEC = 2.5
+UDP_UPSTREAM_TIMEOUT_SEC = 2.0
+INTERNET_GATE_TIMEOUT_SEC = 1.5
 
 # RFC 8914 Extended DNS Error Codes
 EDE_CODE_BLOCKED = 15
@@ -432,6 +484,8 @@ class BlackholeStats:
     wireguard_tunnel_name: str = ""
     wireguard_dns_active: bool = False
     kill_switch_auto_armed: bool = False
+    vpn_killswitch_armed: bool = False
+    lan_only_mode: bool = False
     backup_active: bool = False
     port_conflict_reason: str = ""
     in_maintenance: bool = False
@@ -1864,9 +1918,41 @@ def extract_min_answer_ttl(
         return default_ttl
 
 
+def classify_dns_error(error_text: str) -> str:
+    """Klassifiziert Pre-Flight-/Bind-Fehler eindeutig in 'port_conflict', 'network_timeout' oder 'upstream_error'."""
+    low = (error_text or "").replace("\x00", "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "port-konflikt",
+            "belegt durch",
+            "socket-bind",
+            "winerror 10013",
+            "winerror 10048",
+            "address already in use",
+            "eaddrinuse",
+            "sharedaccess",
+        )
+    ):
+        return "port_conflict"
+    if any(
+        tok in low
+        for tok in (
+            "timeouterror",
+            "socket.timeout",
+            "timed out",
+            "timeout",
+            "zeitüberschreitung",
+            "zeitueberschreitung",
+        )
+    ):
+        return "network_timeout"
+    return "upstream_error"
+
+
 def is_loopback_or_self_ip(ip_str: str, local_ips: Optional[Sequence[str]] = None) -> bool:
     """Strict Loop-Prevention-Guard: verweigert Weiterleitung an 127.0.0.0/8, ::1, 0.0.0.0 oder eigene Adapter-IPs."""
-    raw = (ip_str or "").strip()
+    raw = (ip_str or "").replace("\x00", "").strip()
     if not raw:
         return True
     try:
@@ -1878,7 +1964,8 @@ def is_loopback_or_self_ip(ip_str: str, local_ips: Optional[Sequence[str]] = Non
     if local_ips:
         for lip in local_ips:
             try:
-                if ipaddress.ip_address(str(lip).strip()) == ip_obj:
+                clean_lip = str(lip).replace("\x00", "").strip()
+                if clean_lip and ipaddress.ip_address(clean_lip) == ip_obj:
                     return True
             except ValueError:
                 continue
@@ -1931,7 +2018,9 @@ class DnsResponseCache:
         self._monotonic = monotonic_fn
         self._lock = threading.RLock()
         self._store: "collections.OrderedDict[Tuple[str, int, int], Tuple[float, bytes]]" = collections.OrderedDict()
+        self.stale_grace_sec: float = 900.0
         self.hits: int = 0
+        self.stale_hits: int = 0
         self.misses: int = 0
 
     def get(self, qname: str, qtype: int, qclass: int, query_packet: bytes) -> Optional[bytes]:
@@ -1944,11 +2033,27 @@ class DnsResponseCache:
                 return None
             expires_at, payload = entry
             if now >= expires_at:
-                self._store.pop(key, None)
+                if now >= expires_at + self.stale_grace_sec:
+                    self._store.pop(key, None)
                 self.misses += 1
                 return None
             self._store.move_to_end(key)
             self.hits += 1
+            return query_packet[:2] + payload[2:]
+
+    def get_stale(self, qname: str, qtype: int, qclass: int, query_packet: bytes) -> Optional[bytes]:
+        """RFC 8767 Serve-Stale Fallback: liefert kuerzlich abgelaufene Antworten bei Upstream-Ausfall."""
+        key = (qname, int(qtype), int(qclass))
+        now = self._monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            expires_at, payload = entry
+            if now >= expires_at + self.stale_grace_sec:
+                self._store.pop(key, None)
+                return None
+            self.stale_hits += 1
             return query_packet[:2] + payload[2:]
 
     def put(self, qname: str, qtype: int, qclass: int, response_packet: bytes) -> None:
@@ -2463,18 +2568,22 @@ def post_doh_http2_pinned(
     path: str = "/dns-query",
     timeout: float = DOH_TIMEOUT_SEC,
     ssl_ctx: Optional[ssl.SSLContext] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Tuple[Optional[bytes], str]:
     """
     RFC-8484-konformer HTTP/2-DoH-POST direkt an feste Bootstrap-IP `connect_ip` (Port 443)
     mit explizitem TLS-SNI `sni_host`, ALPN ['h2'], gepoolten Keep-Alive-Sessions und
     WINDOW_UPDATE-Flow-Control (RFC 7540/9113).
     """
+    eff_timeout = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
     last_err = ""
     for attempt in range(2):
+        if stop_event is not None and stop_event.is_set():
+            return None, "cancelled"
         sess, was_reused = (
-            _SHARED_H2_POOL.acquire(connect_ip, sni_host, port=443, timeout=timeout, ssl_ctx=ssl_ctx)
+            _SHARED_H2_POOL.acquire(connect_ip, sni_host, port=443, timeout=eff_timeout, ssl_ctx=ssl_ctx)
             if attempt == 0
-            else (_PinnedH2Session(connect_ip, sni_host, port=443, timeout=timeout, ssl_ctx=ssl_ctx), False)
+            else (_PinnedH2Session(connect_ip, sni_host, port=443, timeout=eff_timeout, ssl_ctx=ssl_ctx), False)
         )
         try:
             resp, err, retryable = sess.exchange(query_packet, path=path)
@@ -2484,7 +2593,7 @@ def post_doh_http2_pinned(
             last_err = err
             if retryable or was_reused:
                 sess.close()
-                if attempt == 0:
+                if attempt == 0 and not (stop_event is not None and stop_event.is_set()):
                     continue
             else:
                 if sess.is_alive:
@@ -2495,7 +2604,7 @@ def post_doh_http2_pinned(
         except Exception as exc:
             last_err = f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host}): {type(exc).__name__}: {exc}"
             sess.close()
-            if was_reused and attempt == 0:
+            if was_reused and attempt == 0 and not (stop_event is not None and stop_event.is_set()):
                 continue
             return None, last_err
     return None, last_err or f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host})"
@@ -2508,16 +2617,20 @@ def query_dot_pinned(
     port: int = 853,
     timeout: float = DOH_TIMEOUT_SEC,
     ssl_ctx: Optional[ssl.SSLContext] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Tuple[Optional[bytes], str]:
     """RFC-7858 DNS-over-TLS (Port 853) direkt an Bootstrap-IP mit TLS-SNI & Zertifikatspruefung."""
+    if stop_event is not None and stop_event.is_set():
+        return None, "cancelled"
+    eff_timeout = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
     ctx = ssl_ctx or ssl.create_default_context()
     raw_sock: Optional[socket.socket] = None
     tls_sock: Optional[ssl.SSLSocket] = None
     try:
-        raw_sock = socket.create_connection((connect_ip, port), timeout=timeout)
-        raw_sock.settimeout(timeout)
+        raw_sock = socket.create_connection((connect_ip, port), timeout=eff_timeout)
+        raw_sock.settimeout(eff_timeout)
         tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
-        tls_sock.settimeout(timeout)
+        tls_sock.settimeout(eff_timeout)
         tls_sock.sendall(struct.pack("!H", len(query_packet)) + query_packet)
         hdr = _recv_exact(tls_sock, 2)
         resp_len = struct.unpack("!H", hdr)[0]
@@ -2536,6 +2649,45 @@ def query_dot_pinned(
                     pass
 
 
+def probe_internet_tcp_gate(
+    targets: Sequence[Tuple[str, int]] = (("9.9.9.9", 443), ("1.1.1.1", 443)),
+    timeout: float = INTERNET_GATE_TIMEOUT_SEC,
+    stop_event: Optional[threading.Event] = None,
+) -> Tuple[bool, str]:
+    """
+    Schneller 1.5s-Internet-Pre-Check per TCP-Connect (kein System-DNS noetig)
+    gegen direkte Anycast-Ziele (9.9.9.9:443 / 1.1.1.1:443) vor jedem Event-Horizon-Start.
+    Bricht innerhalb < 2s deterministisch ab, wenn keine Internetverbindung besteht.
+    """
+    if stop_event is not None and stop_event.is_set():
+        return False, "Abgebrochen (Stop-Signal aktiv)"
+    clean_targets = list(targets) or [("9.9.9.9", 443), ("1.1.1.1", 443)]
+    budget = max(0.25, min(float(timeout), 2.5))
+    deadline = time.monotonic() + budget
+    per_target = max(0.2, budget / float(len(clean_targets)))
+    last_err = "Keine TCP-Antwort"
+    for host, port in clean_targets:
+        if stop_event is not None and stop_event.is_set():
+            return False, "Abgebrochen (Stop-Signal aktiv)"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        t_connect = min(per_target, remaining)
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.create_connection((host, int(port)), timeout=t_connect)
+            return True, f"Internet-Pre-Check OK ({host}:{port})"
+        except Exception as exc:
+            last_err = f"{host}:{port}: {type(exc).__name__}: {exc}"
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return False, f"Internet-Pre-Check fehlgeschlagen ({last_err})"
+
+
 class _HttpsKeepAlivePool:
     """
     Thread-sicherer DoH-Transport-Pool (max 4 persistente TLS-Sockets pro Endpunkt).
@@ -2544,7 +2696,13 @@ class _HttpsKeepAlivePool:
     und speichert die exakte Fehlerursache statt Exceptions still zu verschlucken.
     """
 
-    def __init__(self, ssl_ctx: ssl.SSLContext, max_per_host: int = 4, timeout: float = DOH_TIMEOUT_SEC) -> None:
+    def __init__(
+        self,
+        ssl_ctx: ssl.SSLContext,
+        max_per_host: int = 4,
+        timeout: float = DOH_TIMEOUT_SEC,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
         self._ssl_ctx = ssl_ctx
         self._h2_ssl_ctx = ssl.create_default_context()
         try:
@@ -2552,7 +2710,8 @@ class _HttpsKeepAlivePool:
         except Exception:
             pass
         self._max_per_host = max(1, int(max_per_host))
-        self._timeout = float(timeout)
+        self._timeout = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
+        self._stop_event: threading.Event = stop_event if stop_event is not None else threading.Event()
         self._lock = threading.Lock()
         self._pools: Dict[Tuple[str, str, int], Deque[http.client.HTTPSConnection]] = {}
         self._h2_preferred: Set[Tuple[str, str]] = {
@@ -2561,16 +2720,23 @@ class _HttpsKeepAlivePool:
         }
         self.last_error: str = ""
 
+    def set_stop_event(self, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+
+    def _is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
     def _new_conn(self, connect_ip: str, sni_host: str, port: int) -> http.client.HTTPSConnection:
+        eff_timeout = min(max(0.2, float(self._timeout)), DOH_TIMEOUT_SEC)
         if connect_ip:
             return _PinnedIpHttpsConnection(
                 connect_ip=connect_ip,
                 sni_host=sni_host,
                 port=port,
-                timeout=self._timeout,
+                timeout=eff_timeout,
                 context=self._ssl_ctx,
             )
-        return http.client.HTTPSConnection(sni_host, port, timeout=self._timeout, context=self._ssl_ctx)
+        return http.client.HTTPSConnection(sni_host, port, timeout=eff_timeout, context=self._ssl_ctx)
 
     def _acquire(self, connect_ip: str, sni_host: str, port: int) -> http.client.HTTPSConnection:
         key = (connect_ip, sni_host, port)
@@ -2587,6 +2753,12 @@ class _HttpsKeepAlivePool:
         return self._new_conn(connect_ip, sni_host, port)
 
     def _release(self, connect_ip: str, sni_host: str, port: int, conn: http.client.HTTPSConnection) -> None:
+        if self._is_stopped():
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
         key = (connect_ip, sni_host, port)
         with self._lock:
             dq = self._pools.setdefault(key, collections.deque())
@@ -2608,26 +2780,33 @@ class _HttpsKeepAlivePool:
         port: int = 443,
     ) -> Tuple[Optional[bytes], str]:
         """Fuehrt eine RFC-8484 DoH-POST-Anfrage gegen eine feste IP + TLS-SNI aus (H2 oder H1)."""
+        if self._is_stopped():
+            return None, "cancelled"
+        eff_timeout = min(max(0.2, float(self._timeout)), DOH_TIMEOUT_SEC)
         if port == 443 and (connect_ip, sni_host) in self._h2_preferred:
             resp_h2, err_h2 = post_doh_http2_pinned(
                 connect_ip=connect_ip,
                 sni_host=sni_host,
                 query_packet=query_packet,
                 path=path,
-                timeout=self._timeout,
+                timeout=eff_timeout,
                 ssl_ctx=self._h2_ssl_ctx,
+                stop_event=self._stop_event,
             )
             if resp_h2 is not None:
                 self.last_error = ""
                 return resp_h2, ""
+            if self._is_stopped():
+                return None, "cancelled"
             # DoT-Fallback (Port 853) fuer denselben Anbieter, falls 443/H2 gestoert ist
             resp_dot, err_dot = query_dot_pinned(
                 connect_ip=connect_ip,
                 sni_host=sni_host,
                 query_packet=query_packet,
                 port=853,
-                timeout=self._timeout,
+                timeout=eff_timeout,
                 ssl_ctx=self._ssl_ctx,
+                stop_event=self._stop_event,
             )
             if resp_dot is not None:
                 self.last_error = ""
@@ -2647,6 +2826,8 @@ class _HttpsKeepAlivePool:
 
         last_err = ""
         for attempt in range(2):
+            if self._is_stopped():
+                return None, "cancelled"
             conn = (
                 self._acquire(connect_ip, sni_host, port)
                 if attempt == 0
@@ -2668,6 +2849,8 @@ class _HttpsKeepAlivePool:
                 status = resp.status
                 reason = resp.reason
                 conn.close()
+                if self._is_stopped():
+                    return None, "cancelled"
                 if status == 505 and port == 443 and connect_ip:
                     # Server erzwingt HTTP/2 (z. B. Quad9 RFC 8484 §5.2) -> dauerhaft merken & sofort per H2 senden
                     with self._lock:
@@ -2677,16 +2860,47 @@ class _HttpsKeepAlivePool:
                         sni_host=sni_host,
                         query_packet=query_packet,
                         path=path,
-                        timeout=self._timeout,
+                        timeout=eff_timeout,
                         ssl_ctx=self._h2_ssl_ctx,
+                        stop_event=self._stop_event,
                     )
                     if resp_h2 is not None:
                         self.last_error = ""
                         return resp_h2, ""
+                    if self._is_stopped():
+                        return None, "cancelled"
                     last_err = f"HTTP 505 -> {err_h2}"
+                    if connect_ip:
+                        resp_dot, err_dot = query_dot_pinned(
+                            connect_ip=connect_ip,
+                            sni_host=sni_host,
+                            query_packet=query_packet,
+                            port=853,
+                            timeout=eff_timeout,
+                            ssl_ctx=self._ssl_ctx,
+                            stop_event=self._stop_event,
+                        )
+                        if resp_dot is not None:
+                            self.last_error = ""
+                            return resp_dot, ""
+                        last_err = f"{last_err} | DoT-Fallback: {err_dot}"
                     self.last_error = last_err
                     return None, last_err
                 last_err = f"HTTP {status} {reason} von {connect_ip or sni_host}:{port} ({sni_host})"
+                if port == 443 and connect_ip and not self._is_stopped():
+                    resp_dot, err_dot = query_dot_pinned(
+                        connect_ip=connect_ip,
+                        sni_host=sni_host,
+                        query_packet=query_packet,
+                        port=853,
+                        timeout=eff_timeout,
+                        ssl_ctx=self._ssl_ctx,
+                        stop_event=self._stop_event,
+                    )
+                    if resp_dot is not None:
+                        self.last_error = ""
+                        return resp_dot, ""
+                    last_err = f"{last_err} | DoT-Fallback: {err_dot}"
                 self.last_error = last_err
                 return None, last_err
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
@@ -2695,8 +2909,24 @@ class _HttpsKeepAlivePool:
                     conn.close()
                 except Exception:
                     pass
+                if self._is_stopped():
+                    return None, "cancelled"
                 if attempt == 0:
                     continue
+                if port == 443 and connect_ip:
+                    resp_dot, err_dot = query_dot_pinned(
+                        connect_ip=connect_ip,
+                        sni_host=sni_host,
+                        query_packet=query_packet,
+                        port=853,
+                        timeout=eff_timeout,
+                        ssl_ctx=self._ssl_ctx,
+                        stop_event=self._stop_event,
+                    )
+                    if resp_dot is not None:
+                        self.last_error = ""
+                        return resp_dot, ""
+                    last_err = f"{last_err} | DoT-Fallback: {err_dot}"
                 self.last_error = last_err
                 return None, last_err
         self.last_error = last_err or f"Unbekannter DoH-Fehler zu {connect_ip or sni_host}"
@@ -2763,10 +2993,11 @@ class EncryptedUpstreamResolver:
         user_agent: str = f"Win11NetMaxAI-EventHorizon/{EVENT_HORIZON_VERSION}",
         lan_dns_ip: str = "",
         local_ips: Optional[Sequence[str]] = None,
-        doh_rate_limit: float = 15.0,
-        lan_rate_limit: float = 5.0,
+        doh_rate_limit: float = 45.0,
+        lan_rate_limit: float = 15.0,
         monotonic_fn: Callable[[], float] = time.monotonic,
         log_fn: Optional[Callable[[str, str], None]] = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         self.provider = provider
         self.wireguard_dns_ip = wireguard_dns_ip.strip()
@@ -2775,10 +3006,16 @@ class EncryptedUpstreamResolver:
         self.user_agent = user_agent
         self._monotonic = monotonic_fn
         self._log_fn = log_fn
+        self._stop_event: threading.Event = stop_event if stop_event is not None else threading.Event()
         self._ssl_ctx = ssl.create_default_context()
-        self._https_pool = _HttpsKeepAlivePool(self._ssl_ctx, max_per_host=4, timeout=DOH_TIMEOUT_SEC)
-        self._doh_limiter = TokenBucketLimiter(rate_per_sec=doh_rate_limit, burst=max(10.0, doh_rate_limit * 1.6), monotonic_fn=monotonic_fn)
-        self._lan_limiter = TokenBucketLimiter(rate_per_sec=lan_rate_limit, burst=max(5.0, lan_rate_limit * 2.0), monotonic_fn=monotonic_fn)
+        self._https_pool = _HttpsKeepAlivePool(
+            self._ssl_ctx,
+            max_per_host=4,
+            timeout=DOH_TIMEOUT_SEC,
+            stop_event=self._stop_event,
+        )
+        self._doh_limiter = TokenBucketLimiter(rate_per_sec=doh_rate_limit, burst=max(30.0, doh_rate_limit * 2.0), monotonic_fn=monotonic_fn)
+        self._lan_limiter = TokenBucketLimiter(rate_per_sec=lan_rate_limit, burst=max(10.0, lan_rate_limit * 2.0), monotonic_fn=monotonic_fn)
         self._cb_lock = threading.Lock()
         self._consecutive_failures: int = 0
         self._circuit_open_until: float = 0.0
@@ -2787,7 +3024,21 @@ class EncryptedUpstreamResolver:
         self.last_error: str = ""
         self._last_err_log_ts: Dict[str, float] = {}
 
+    def set_stop_event(self, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+        self._https_pool.set_stop_event(stop_event)
+
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    def cancel_and_close(self) -> None:
+        """Setzt das Stop-Event sofort und schliesst alle Pools, um Zombie-Anfragen/Logs zu eliminieren."""
+        self._stop_event.set()
+        self._https_pool.close_all()
+
     def _log_upstream_error(self, key: str, msg: str, min_interval_sec: float = 5.0) -> None:
+        if self.is_stopped():
+            return
         self.last_error = msg
         if self._log_fn is None:
             return
@@ -2797,6 +3048,8 @@ class EncryptedUpstreamResolver:
             if (now - prev) < min_interval_sec:
                 return
             self._last_err_log_ts[key] = now
+        if self.is_stopped():
+            return
         try:
             self._log_fn("warn", f"[Upstream] {msg}")
         except Exception:
@@ -2835,6 +3088,8 @@ class EncryptedUpstreamResolver:
         Loest lokale LAN-/fritz.box-Anfragen ausschliesslich ueber den verifizierten
         physischen Gateway-DNS auf (mit Loop-Guard & Rate-Limit) — NIEMALS ueber oeffentliches DoH.
         """
+        if self.is_stopped():
+            return build_servfail_response(query_packet)
         if not self.lan_dns_ip or is_loopback_or_self_ip(self.lan_dns_ip, self.local_ips):
             return build_nxdomain_response(query_packet)
         if not self._lan_limiter.allow():
@@ -2846,27 +3101,125 @@ class EncryptedUpstreamResolver:
         return build_nxdomain_response(query_packet)
 
     def _resolve_provider_pinned(self, query_packet: bytes, provider: UpstreamProvider) -> Optional[bytes]:
+        if self.is_stopped():
+            return None
         endpoints = list(UPSTREAM_DOH_ENDPOINTS.get(provider, UPSTREAM_DOH_ENDPOINTS[UpstreamProvider.QUAD9_DOH]))
-        # Optionaler Fallback auf Cloudflare-Bootstrap-IP, falls Primaer-Anbieter komplett gestoert ist
+        # Multi-Upstream-Failover auf Cloudflare-Bootstrap-IPs (1.1.1.1 / 1.0.0.1), falls Primaer-Anbieter gestoert ist
         if provider != UpstreamProvider.CLOUDFLARE_DOH:
             endpoints.append(("1.1.1.1", "cloudflare-dns.com", "/dns-query"))
+            endpoints.append(("1.0.0.1", "cloudflare-dns.com", "/dns-query"))
+        else:
+            endpoints.append(("9.9.9.9", "dns.quad9.net", "/dns-query"))
 
         errors: List[str] = []
         for connect_ip, sni_host, path in endpoints:
+            if self.is_stopped():
+                return None
             url = f"https://{connect_ip}{path}"
             self._https_pool.last_error = ""
             resp = self._resolve_doh(query_packet, url)
+            if self.is_stopped():
+                return None
             if resp is not None:
                 self.last_error = ""
                 return resp
             err = self._https_pool.last_error or f"Keine gueltige DoH-Antwort von {connect_ip} ({sni_host})"
             errors.append(err)
             self._log_upstream_error(f"{connect_ip}:{sni_host}", err)
+
         if errors:
             self.last_error = " ; ".join(errors[:2])
         return None
 
+    def probe_upstream_chain(
+        self,
+        domain: str = "example.com",
+        timeout: float = DOH_TIMEOUT_SEC,
+    ) -> Tuple[bool, str, str]:
+        """
+        Mehrstufiger Pre-Flight-Upstream-Check (hartes Timeout <= 2.5s, sofort abbrechbar via stop_event):
+          1. DoH (HTTP/2 / HTTPS an Bootstrap-IPs des aktiven Providers)
+          2. DoT (Port 853 TLS an Bootstrap-IPs)
+          3. System-Resolver (socket.getaddrinfo) zur Diagnose, ob allgemeines Netz/DNS funktioniert
+        Rueckgabe: (ok, stage ['doh'|'dot'|'system_resolver'|'failed'], detail)
+        """
+        if self.is_stopped():
+            return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+        eff_timeout = min(max(0.25, float(timeout)), DOH_TIMEOUT_SEC)
+        pkt = build_dns_query_packet(domain, qtype=1, tx_id=random.randint(1, 65534))
+        endpoints = list(UPSTREAM_DOH_ENDPOINTS.get(self.provider, UPSTREAM_DOH_ENDPOINTS[UpstreamProvider.QUAD9_DOH]))
+        if self.provider != UpstreamProvider.CLOUDFLARE_DOH:
+            endpoints.append(("1.1.1.1", "cloudflare-dns.com", "/dns-query"))
+
+        # Stufe 1: DoH mit kleinem Retry + Jitter (respektiert stop_event & max 2.5s Timeout)
+        doh_errs: List[str] = []
+        old_timeout = getattr(self._https_pool, "_timeout", DOH_TIMEOUT_SEC)
+        try:
+            self._https_pool._timeout = eff_timeout
+            for attempt in range(2):
+                if self.is_stopped():
+                    return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+                for connect_ip, sni_host, path in endpoints:
+                    if self.is_stopped():
+                        return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+                    resp = self._resolve_doh(pkt, f"https://{connect_ip}{path}")
+                    if resp is not None and len(resp) >= 12 and (struct.unpack("!H", resp[2:4])[0] & 0x000F) == 0:
+                        self.last_error = ""
+                        return True, "doh", f"DoH aktiv ueber {connect_ip} ({sni_host})"
+                    if self._https_pool.last_error:
+                        doh_errs.append(self._https_pool.last_error)
+                if attempt == 0:
+                    if self._stop_event.wait(timeout=random.uniform(0.08, 0.18)):
+                        return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+        finally:
+            self._https_pool._timeout = old_timeout
+
+        if self.is_stopped():
+            return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+
+        # Stufe 2: DoT-Fallback (Port 853, hartes Timeout <= 2.5s)
+        dot_errs: List[str] = []
+        for connect_ip, sni_host, _path in endpoints:
+            if self.is_stopped():
+                return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+            resp_dot, err_dot = query_dot_pinned(
+                connect_ip=connect_ip,
+                sni_host=sni_host,
+                query_packet=pkt,
+                port=853,
+                timeout=eff_timeout,
+                ssl_ctx=self._ssl_ctx,
+                stop_event=self._stop_event,
+            )
+            if resp_dot is not None and len(resp_dot) >= 12 and (struct.unpack("!H", resp_dot[2:4])[0] & 0x000F) == 0:
+                self.last_error = ""
+                return True, "dot", f"DoT (Port 853) aktiv ueber {connect_ip} ({sni_host})"
+            if err_dot:
+                dot_errs.append(err_dot)
+
+        if self.is_stopped():
+            return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+
+        # Stufe 3: System-Resolver-Pruefung (Fail-Open-Diagnose)
+        try:
+            infos = socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+            if infos:
+                err_summary = (doh_errs[0] if doh_errs else (dot_errs[0] if dot_errs else "DoH/DoT Timeout"))
+                self.last_error = f"network_timeout: {err_summary}"
+                return True, "system_resolver", f"System-Resolver funktionsfaehig ({domain}), DoH/DoT blockiert ({err_summary})"
+        except Exception as exc:
+            sys_err = f"{type(exc).__name__}: {exc}"
+            err_summary = doh_errs[0] if doh_errs else (dot_errs[0] if dot_errs else sys_err)
+            self.last_error = f"network_timeout: {err_summary}"
+            return False, "failed", f"DoH, DoT und System-Resolver fehlgeschlagen ({err_summary} | System: {sys_err})"
+
+        err_summary = doh_errs[0] if doh_errs else "DoH/DoT Timeout"
+        self.last_error = f"network_timeout: {err_summary}"
+        return False, "failed", err_summary
+
     def resolve(self, query_packet: bytes) -> Optional[bytes]:
+        if self.is_stopped():
+            return None
         parsed = parse_dns_query(query_packet)
         if parsed is not None:
             qname = parsed[2]
@@ -2890,20 +3243,28 @@ class EncryptedUpstreamResolver:
                     self._record_upstream_outcome(True)
                     self.last_error = ""
                     return resp
+                if self.is_stopped():
+                    return None
                 self._log_upstream_error(
                     f"wg_dns:{self.wireguard_dns_ip}",
                     f"WireGuard-DNS {self.wireguard_dns_ip}:53 nicht erreichbar -> Fallback auf Quad9 DoH",
                 )
             fallback_resp = self._resolve_provider_pinned(query_packet, UpstreamProvider.QUAD9_DOH)
-            self._record_upstream_outcome(fallback_resp is not None)
+            if not self.is_stopped():
+                self._record_upstream_outcome(fallback_resp is not None)
             return fallback_resp
 
         resp = self._resolve_provider_pinned(query_packet, self.provider)
-        self._record_upstream_outcome(resp is not None)
+        if not self.is_stopped():
+            self._record_upstream_outcome(resp is not None)
         return resp
 
     def _resolve_doh(self, query_packet: bytes, url: str) -> Optional[bytes]:
+        if self.is_stopped():
+            return None
         resp = self._https_pool.post_doh(url, query_packet, self.user_agent)
+        if self.is_stopped():
+            return None
         if resp is None and self._https_pool.last_error:
             self._log_upstream_error(f"url:{url}", self._https_pool.last_error)
         return resp
@@ -2968,16 +3329,18 @@ class WindowsDnsRecoveryManager:
 
     @staticmethod
     def _normalize_adapter_entry(raw_val: Any) -> Dict[str, Any]:
-        """Normalisiert sowohl Legacy-Listeneintraege als auch v2-DHCP/IPv6-Eintraege."""
+        """Normalisiert sowohl Legacy-Listeneintraege als auch v2-DHCP/IPv6-Eintraege inkl. '\\x00'-Bereinigung."""
         if isinstance(raw_val, dict):
+            v4 = normalize_dns_list(raw_val.get("ipv4_servers") or [], drop_loopback=True)
+            v6 = normalize_dns_list(raw_val.get("ipv6_servers") or [], drop_loopback=True)
             return {
-                "ipv4_servers": [str(s) for s in (raw_val.get("ipv4_servers") or []) if str(s).strip()],
-                "ipv4_is_dhcp": bool(raw_val.get("ipv4_is_dhcp", not bool(raw_val.get("ipv4_servers")))),
-                "ipv6_servers": [str(s) for s in (raw_val.get("ipv6_servers") or []) if str(s).strip()],
-                "ipv6_is_dhcp": bool(raw_val.get("ipv6_is_dhcp", not bool(raw_val.get("ipv6_servers")))),
+                "ipv4_servers": v4,
+                "ipv4_is_dhcp": bool(raw_val.get("ipv4_is_dhcp", len(v4) == 0)) or (len(v4) == 0),
+                "ipv6_servers": v6,
+                "ipv6_is_dhcp": bool(raw_val.get("ipv6_is_dhcp", len(v6) == 0)) or (len(v6) == 0),
             }
         if isinstance(raw_val, list):
-            srvs = [str(s).strip() for s in raw_val if str(s).strip() and str(s).strip() != "127.0.0.1"]
+            srvs = normalize_dns_list(raw_val, drop_loopback=True)
             return {
                 "ipv4_servers": srvs,
                 "ipv4_is_dhcp": len(srvs) == 0,
@@ -2993,37 +3356,23 @@ class WindowsDnsRecoveryManager:
             f"$alias = {qname}; "
             "$ad = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue; "
             "$guid = if ($ad) { [string]$ad.InterfaceGuid } else { '' }; "
-            "$v4 = @((Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses); "
-            "$v6 = @((Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses); "
+            "$v4 = @(Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | ForEach-Object { ([string]$_ -replace '\\x00', '').Trim() } | Where-Object { $_ }); "
+            "$v6 = @(Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv6 -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | ForEach-Object { ([string]$_ -replace '\\x00', '').Trim() } | Where-Object { $_ }); "
             "$v4Dhcp = $true; $v6Dhcp = $true; "
             "if ($guid) { "
-            "  try { $ns4 = (Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\' + $guid) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns4 -and $ns4.Trim().Length -gt 0) { $v4Dhcp = $false } } catch {}; "
-            "  try { $ns6 = (Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\' + $guid) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns6 -and $ns6.Trim().Length -gt 0) { $v6Dhcp = $false } } catch {}; "
+            "  try { $ns4 = (Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\' + $guid) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns4) { $ns4 = ([string]$ns4 -replace '\\x00', '').Trim() }; if ($ns4 -and $ns4.Length -gt 0) { $v4Dhcp = $false } } catch {}; "
+            "  try { $ns6 = (Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\' + $guid) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns6) { $ns6 = ([string]$ns6 -replace '\\x00', '').Trim() }; if ($ns6 -and $ns6.Length -gt 0) { $v6Dhcp = $false } } catch {}; "
             "} elseif ($v4.Count -gt 0) { $v4Dhcp = $false }; "
             "[PSCustomObject]@{ ipv4_servers = $v4; ipv4_is_dhcp = $v4Dhcp; ipv6_servers = $v6; ipv6_is_dhcp = $v6Dhcp } | ConvertTo-Json -Compress"
         )
         rc, out, _ = self._run_ps(ps_get, 15)
         if rc == 0 and out.strip():
-            text = out.strip()
+            text = out.strip().replace("\x00", "")
             if text.startswith("{"):
                 try:
-                    parsed = json.loads(text)
-                    v4 = parsed.get("ipv4_servers") or []
-                    if isinstance(v4, str):
-                        v4 = [v4]
-                    v6 = parsed.get("ipv6_servers") or []
-                    if isinstance(v6, str):
-                        v6 = [v6]
-                    clean_v4 = [
-                        str(s).strip()
-                        for s in v4
-                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
-                    ]
-                    clean_v6 = [
-                        str(s).strip()
-                        for s in v6
-                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
-                    ]
+                    parsed = sanitize_win_str(json.loads(text))
+                    clean_v4 = normalize_dns_list(parsed.get("ipv4_servers") or [], drop_loopback=True)
+                    clean_v6 = normalize_dns_list(parsed.get("ipv6_servers") or [], drop_loopback=True)
                     return {
                         "ipv4_servers": clean_v4,
                         "ipv4_is_dhcp": bool(parsed.get("ipv4_is_dhcp", len(clean_v4) == 0)) or (len(clean_v4) == 0),
@@ -3032,11 +3381,7 @@ class WindowsDnsRecoveryManager:
                     }
                 except Exception:
                     pass
-            servers = [
-                s.strip()
-                for s in text.split(",")
-                if s.strip() and not is_loopback_or_self_ip(s.strip())
-            ]
+            servers = normalize_dns_list(text, drop_loopback=True)
             return {
                 "ipv4_servers": servers,
                 "ipv4_is_dhcp": len(servers) == 0,
@@ -3122,16 +3467,8 @@ class WindowsDnsRecoveryManager:
             if os.name == "nt" and self._run_ps is not None:
                 for name, entry in norm_adapters.items():
                     qname = self._ps_quote(name)
-                    clean_v4 = [
-                        str(s).strip()
-                        for s in (entry["ipv4_servers"] or [])
-                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
-                    ]
-                    clean_v6 = [
-                        str(s).strip()
-                        for s in (entry["ipv6_servers"] or [])
-                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
-                    ]
+                    clean_v4 = normalize_dns_list(entry.get("ipv4_servers") or [], drop_loopback=True)
+                    clean_v6 = normalize_dns_list(entry.get("ipv6_servers") or [], drop_loopback=True)
                     v4_dhcp = bool(entry["ipv4_is_dhcp"]) or not clean_v4
                     v6_dhcp = bool(entry["ipv6_is_dhcp"]) or not clean_v6
 
@@ -3168,6 +3505,43 @@ class WindowsDnsRecoveryManager:
             self._write_backup_file(norm_adapters, active=False)
             return True, f"Original-DNS (DHCP/Statisch + IPv6) wiederhergestellt ({', '.join(norm_adapters.keys())})."
 
+    def apply_fail_open_system_dns(
+        self,
+        adapter_names: Sequence[str],
+        doh_ips: Sequence[Tuple[str, str]] = (
+            ("9.9.9.9", "https://dns.quad9.net/dns-query"),
+            ("1.1.1.1", "https://cloudflare-dns.com/dns-query"),
+        ),
+    ) -> Tuple[bool, str]:
+        """
+        Fail-Open-Fallback: stellt sicher, dass kein 127.0.0.1/::1 auf Adaptern klebt,
+        stellt Original-/DHCP-DNS wieder her und aktiviert (sofern Windows 11 Build es unterstuetzt)
+        natives Windows-System-DNS mit DoH-Fallback — ohne harte Fehler bei aelteren Builds.
+        """
+        clean_names = [str(n).replace("\x00", "").strip() for n in adapter_names if str(n or "").strip()]
+        if self.has_active_backup():
+            self.restore_dns_from_backup()
+        if clean_names:
+            self.heal_stale_loopback_dns(clean_names)
+
+        if os.name == "nt" and self._run_ps is not None:
+            doh_cmds: List[str] = []
+            for ip_addr, tmpl in doh_ips:
+                qip = self._ps_quote(ip_addr)
+                qtmpl = self._ps_quote(tmpl)
+                doh_cmds.append(
+                    f"if (Get-Command Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue) {{ "
+                    f"$existing = Get-DnsClientDohServerAddress -ServerAddress {qip} -ErrorAction SilentlyContinue; "
+                    f"if (-not $existing) {{ Add-DnsClientDohServerAddress -ServerAddress {qip} -DohTemplate {qtmpl} -AllowFallbackToUdp $true -AutoUpgrade $true -ErrorAction SilentlyContinue }} "
+                    f"else {{ Set-DnsClientDohServerAddress -ServerAddress {qip} -DohTemplate {qtmpl} -AllowFallbackToUdp $true -AutoUpgrade $true -ErrorAction SilentlyContinue }} }}"
+                )
+            if doh_cmds:
+                self._run_ps("; ".join(doh_cmds), 12)
+            self._run_ps("Clear-DnsClientCache -ErrorAction SilentlyContinue", 10)
+
+        target_txt = ", ".join(clean_names) if clean_names else "System-Standard"
+        return True, f"Fail-Open auf System-DNS (Windows DoH-Fallback, kein 127.0.0.1-Deadlock) fuer: {target_txt}"
+
     def heal_stale_loopback_dns(self, adapter_names: Sequence[str]) -> Tuple[bool, str]:
         """Bereinigt verwaiste 127.0.0.1 / ::1 DNS-Eintraege pro Adressfamilie, wenn Event Horizon nicht laeuft."""
         clean_names = [str(n).strip() for n in adapter_names if str(n or "").strip()]
@@ -3203,16 +3577,8 @@ class WindowsDnsRecoveryManager:
                 rc_chk, out_chk, _ = self._run_ps(ps_check, 10)
                 if rc_chk == 0 and "STALE_LOOPBACK" in (out_chk or ""):
                     entry = saved_adapters.get(name, {})
-                    clean_v4 = [
-                        str(s).strip()
-                        for s in (entry.get("ipv4_servers") or [])
-                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
-                    ]
-                    clean_v6 = [
-                        str(s).strip()
-                        for s in (entry.get("ipv6_servers") or [])
-                        if str(s).strip() and not is_loopback_or_self_ip(str(s).strip())
-                    ]
+                    clean_v4 = normalize_dns_list(entry.get("ipv4_servers") or [], drop_loopback=True)
+                    clean_v6 = normalize_dns_list(entry.get("ipv6_servers") or [], drop_loopback=True)
                     v4_dhcp = bool(entry.get("ipv4_is_dhcp", True)) or not clean_v4
                     v6_dhcp = bool(entry.get("ipv6_is_dhcp", True)) or not clean_v6
                     cmds: List[str] = [
@@ -3442,6 +3808,8 @@ class EventHorizonDnsService:
         self._paused_until_ts = 0.0
         self.use_nxdomain = False
         self.auto_kill_switch_on_vpn_drop = False
+        self.vpn_killswitch_armed = False
+        self.lan_only_mode = False
         self._kill_switch_auto_triggered = False
 
         self._port_conflict_reason: str = ""
@@ -3459,7 +3827,10 @@ class EventHorizonDnsService:
         self.upstream = upstream_resolver or EncryptedUpstreamResolver(
             UpstreamProvider.QUAD9_DOH,
             log_fn=self._log,
+            stop_event=self._stop_event,
         )
+        if hasattr(self.upstream, "set_stop_event"):
+            self.upstream.set_stop_event(self._stop_event)
         self._servfail_last_log_ts: float = -1e9
         self.response_cache = DnsResponseCache(max_entries=2048, min_ttl=30, max_ttl=3600)
         self._inflight_lock = threading.Lock()
@@ -3586,13 +3957,71 @@ class EventHorizonDnsService:
         self._log("info", f"Verschlüsselter Upstream gesetzt: {UPSTREAM_LABELS.get(provider, provider.value)}")
 
     def set_auto_kill_switch(self, enabled: bool) -> None:
+        lifted = False
         with self._lock:
             self.auto_kill_switch_on_vpn_drop = bool(enabled)
+            if not enabled:
+                self.vpn_killswitch_armed = False
+                if self._kill_switch_auto_triggered and self.mode == BlackholeMode.KILL_SWITCH:
+                    fallback_mode = (
+                        self._mode_before_pause
+                        if self._mode_before_pause != BlackholeMode.KILL_SWITCH
+                        else BlackholeMode.SCIENTIFIC
+                    )
+                    self.mode = fallback_mode
+                    self._kill_switch_auto_triggered = False
+                    lifted = True
             self._save_persisted_state()
+        if lifted:
+            self._emit_kill_switch(False, "Auto-Kill-Switch vom Benutzer deaktiviert")
         self._log(
             "info",
             f"Automatischer WireGuard-Drop Kill-Switch: {'AKTIV' if enabled else 'AUS'}.",
         )
+
+    def arm_vpn_killswitch(self, tunnel_name: str = "") -> bool:
+        """
+        Schaltet den VPN-Kill-Switch NUR scharf, wenn der Benutzer Auto-Kill-Switch aktiviert hat
+        und ein WireGuard-Tunnel aktiv & verifiziert online (TCP=OK + DNS=OK) ist.
+        """
+        with self._lock:
+            if not self.auto_kill_switch_on_vpn_drop:
+                self.vpn_killswitch_armed = False
+                return False
+            self.lan_only_mode = False
+            self.vpn_killswitch_armed = True
+            if tunnel_name:
+                self._wg_tunnel_name = tunnel_name
+            self._wg_was_active = True
+            return True
+
+    def disarm_vpn_killswitch(self, reason: str = "", lan_only: Optional[bool] = None) -> bool:
+        """
+        Entschaerft den VPN-Kill-Switch sofort und hebt ein eventuell aktives Auto-Kill-Switch-Blackhole
+        unverzueglich auf (z. B. LAN-Only-Modus, Heimnetz-Schutz, Auto-Rollback, Quarantaene, manueller Stopp).
+        """
+        lifted = False
+        with self._lock:
+            self.vpn_killswitch_armed = False
+            self._wg_was_active = False
+            if lan_only is not None:
+                self.lan_only_mode = bool(lan_only)
+            if self.mode == BlackholeMode.KILL_SWITCH and (self._kill_switch_auto_triggered or bool(lan_only)):
+                fallback_mode = (
+                    self._mode_before_pause
+                    if self._mode_before_pause != BlackholeMode.KILL_SWITCH
+                    else BlackholeMode.SCIENTIFIC
+                )
+                self.mode = fallback_mode
+                self._kill_switch_auto_triggered = False
+                lifted = True
+        if lifted:
+            self._log(
+                "ok",
+                f"VPN-Kill-Switch sofort aufgehoben ({reason or 'LAN-Only / Tunnel nicht verifiziert aktiv'}).",
+            )
+            self._emit_kill_switch(False, reason or "VPN-Kill-Switch entschärft")
+        return lifted
 
     def pause_for_seconds(self, seconds: int = 300) -> None:
         with self._lock:
@@ -3744,6 +4173,10 @@ class EventHorizonDnsService:
         tunnel_name: str = "",
         tunnel_dns: str = "",
         tunnel_service_stopped: bool = True,
+        user_stopped: bool = False,
+        tunnel_verified: Optional[bool] = None,
+        disarm_killswitch: bool = False,
+        lan_only: bool = False,
     ) -> None:
         first_dns = ""
         if tunnel_dns:
@@ -3756,27 +4189,73 @@ class EventHorizonDnsService:
                 except ValueError:
                     continue
 
+        lift_reason = ""
+        trigger_reason = ""
         with self._lock:
             self._wg_tunnel_name = tunnel_name
             if first_dns:
                 self._wg_tunnel_dns = first_dns
                 self.upstream.wireguard_dns_ip = first_dns
 
+            if lan_only:
+                self.lan_only_mode = True
+            elif tunnel_active and tunnel_verified is True:
+                self.lan_only_mode = False
+
             was_active = self._wg_was_active
+            was_armed = self.vpn_killswitch_armed
             self._wg_was_active = bool(tunnel_active)
 
-            if self._maintenance_depth > 0:
-                return
+            # Manueller Stopp, explizites Entschärfen (Auto-Rollback/Quarantäne/Heimnetz-Schutz) oder LAN-Only:
+            # Kill-Switch SOFORT entschärfen und niemals auslösen!
+            if user_stopped or disarm_killswitch or lan_only:
+                self.vpn_killswitch_armed = False
+                if not tunnel_active:
+                    self._wg_was_active = False
+                if self.mode == BlackholeMode.KILL_SWITCH and (self._kill_switch_auto_triggered or lan_only):
+                    fallback_mode = (
+                        self._mode_before_pause
+                        if self._mode_before_pause != BlackholeMode.KILL_SWITCH
+                        else BlackholeMode.SCIENTIFIC
+                    )
+                    self.mode = fallback_mode
+                    self._kill_switch_auto_triggered = False
+                    lift_reason = (
+                        f"Tunnel '{tunnel_name}' manuell gestoppt"
+                        if user_stopped
+                        else ("Event Horizon LAN-Only-Modus aktiv" if lan_only else f"Kill-Switch entschärft ({tunnel_name or 'LAN'})")
+                    )
+            elif self._maintenance_depth > 0:
+                # Während Wartung (Start/Stop/Rollback) darf niemals ein Kill-Switch scharfgeschaltet oder ausgelöst werden
+                if not tunnel_active or tunnel_verified is False:
+                    self.vpn_killswitch_armed = False
+            elif tunnel_active:
+                if tunnel_verified is True:
+                    self.lan_only_mode = False
+                    self.vpn_killswitch_armed = bool(self.auto_kill_switch_on_vpn_drop)
+                elif tunnel_verified is False:
+                    # Unverifizierter Tunnel (z. B. startet noch oder KEIN INTERNET) darf Kill-Switch NIEMALS scharfschalten!
+                    self.vpn_killswitch_armed = False
+                else:
+                    # Abwaertskompatibel fuer Standalone-Aufrufer ohne tunnel_verified, aber niemals im LAN-Only-Modus
+                    if not self.lan_only_mode and self.auto_kill_switch_on_vpn_drop:
+                        self.vpn_killswitch_armed = True
 
-            if tunnel_active and self._kill_switch_auto_triggered and self.mode == BlackholeMode.KILL_SWITCH:
-                self.mode = self._mode_before_pause
-                self._kill_switch_auto_triggered = False
-                self._log("ok", f"WireGuard-Tunnel '{tunnel_name}' wieder aktiv – Notfall-Kill-Switch aufgehoben.")
-                self._emit_kill_switch(False, f"Tunnel '{tunnel_name}' wiederhergestellt")
+                if self._kill_switch_auto_triggered and self.mode == BlackholeMode.KILL_SWITCH:
+                    fallback_mode = (
+                        self._mode_before_pause
+                        if self._mode_before_pause != BlackholeMode.KILL_SWITCH
+                        else BlackholeMode.SCIENTIFIC
+                    )
+                    self.mode = fallback_mode
+                    self._kill_switch_auto_triggered = False
+                    lift_reason = f"Tunnel '{tunnel_name}' wiederhergestellt"
             elif (
                 not tunnel_active
                 and tunnel_service_stopped
                 and was_active
+                and was_armed
+                and not self.lan_only_mode
                 and self._running
                 and self.auto_kill_switch_on_vpn_drop
                 and self.mode != BlackholeMode.KILL_SWITCH
@@ -3784,12 +4263,18 @@ class EventHorizonDnsService:
                 self._mode_before_pause = self.mode if self.mode != BlackholeMode.PAUSED else self._mode_before_pause
                 self.mode = BlackholeMode.KILL_SWITCH
                 self._kill_switch_auto_triggered = True
-                self._log(
-                    "error",
-                    f"[KILL-SWITCH] WireGuard-Dienst '{tunnel_name}' gestoppt! "
-                    "Alle externen DNS-Anfragen werden sofort ins Blackhole (0.0.0.0) geleitet.",
-                )
-                self._emit_kill_switch(True, f"WireGuard-Tunnel '{tunnel_name}' gestoppt")
+                trigger_reason = f"WireGuard-Tunnel '{tunnel_name}' gestoppt"
+
+        if lift_reason:
+            self._log("ok", f"Notfall-Kill-Switch aufgehoben ({lift_reason}).")
+            self._emit_kill_switch(False, lift_reason)
+        elif trigger_reason:
+            self._log(
+                "error",
+                f"[KILL-SWITCH] WireGuard-Dienst '{tunnel_name}' gestoppt! "
+                "Alle externen DNS-Anfragen werden sofort ins Blackhole (0.0.0.0) geleitet.",
+            )
+            self._emit_kill_switch(True, trigger_reason)
 
     def evaluate_domain(
         self,
@@ -3905,6 +4390,8 @@ class EventHorizonDnsService:
         )
 
     def handle_dns_packet(self, query_packet: bytes) -> bytes:
+        if self._stop_event.is_set():
+            return b""
         t0 = time.perf_counter()
         parsed = parse_dns_query(query_packet)
         if not parsed:
@@ -3950,10 +4437,12 @@ class EventHorizonDnsService:
                 response = self.upstream.resolve_lan(query_packet)
             else:
                 upstream_resp = self._resolve_cached_and_coalesced(qname, qtype, _qclass, query_packet)
+                if self._stop_event.is_set():
+                    return b""
                 if upstream_resp is None:
                     cause = getattr(self.upstream, "last_error", "") or "Keine gueltige Antwort vom Upstream"
                     now_m = time.monotonic()
-                    if (now_m - getattr(self, "_servfail_last_log_ts", -1e9)) >= 5.0:
+                    if not self._stop_event.is_set() and (now_m - getattr(self, "_servfail_last_log_ts", -1e9)) >= 5.0:
                         self._servfail_last_log_ts = now_m
                         self._log("warn", f"SERVFAIL (RCODE=2) fuer '{qname}': {cause}")
                     reason = f"Upstream-Fehler -> SERVFAIL ({cause})"
@@ -4049,6 +4538,11 @@ class EventHorizonDnsService:
             resp = self.upstream.resolve(query_packet)
             if resp and len(resp) >= 12:
                 self.response_cache.put(qname, qtype, qclass, resp)
+            elif resp is None:
+                # RFC 8767 Serve-Stale Fallback: verhindert SERVFAIL-Kaskaden bei kurzem Upstream-Timeout/Rate-Limit
+                stale_resp = self.response_cache.get_stale(qname, qtype, qclass, query_packet)
+                if stale_resp is not None:
+                    resp = stale_resp
             holder[0] = resp
             return resp
         finally:
@@ -4115,10 +4609,30 @@ class EventHorizonDnsService:
             )
         return False, f"Pausiert (Port-Konflikt): {detail}"
 
-    def start(self, bind_adapters: Optional[Sequence[str]] = None) -> Tuple[bool, str]:
+    def start(
+        self,
+        bind_adapters: Optional[Sequence[str]] = None,
+        require_internet_gate: Optional[bool] = None,
+    ) -> Tuple[bool, str]:
         with self._lock:
             if self._running:
                 return True, f"Event Horizon läuft bereits auf {self.bind_host}:{self.bind_port}."
+
+        # Schnelles Internet-Pre-Check-Gate (< 2s) vor jedem Produktiv-Start (Port 53) bzw. explizit angefordert
+        use_gate = (
+            bool(require_internet_gate)
+            if require_internet_gate is not None
+            else bool(bind_adapters and self.bind_port != 0)
+        )
+        if use_gate:
+            gate_ok, gate_detail = probe_internet_tcp_gate(timeout=INTERNET_GATE_TIMEOUT_SEC)
+            if not gate_ok:
+                msg_gate = (
+                    f"[network_timeout] Kein funktionierendes Internet vor Event-Horizon-Start "
+                    f"({gate_detail}) – Start abgebrochen, Adapter-DNS bleibt unverändert."
+                )
+                self._log("warn", msg_gate)
+                return False, msg_gate
 
         if self.bind_port != 0:
             conflict, msg = check_port_conflict(
@@ -4129,7 +4643,11 @@ class EventHorizonDnsService:
             if conflict:
                 return self._enter_port_conflict_failsafe(msg)
 
-        self._stop_event.clear()
+        # Frisches Generation-Stop-Event erzeugen & an Upstream binden (eliminiert alte Zombie-Worker-Logs)
+        new_stop = threading.Event()
+        self._stop_event = new_stop
+        if hasattr(self.upstream, "set_stop_event"):
+            self.upstream.set_stop_event(new_stop)
         udp_sock: Optional[socket.socket] = None
         tcp_sock: Optional[socket.socket] = None
         udp6_sock: Optional[socket.socket] = None
@@ -4244,55 +4762,200 @@ class EventHorizonDnsService:
         )
         return True, f"Event Horizon aktiv auf {self.bind_host}:{self.bind_port}{adapter_note}"
 
-    def _run_local_bind_selftest(self, timeout: float = 3.5, verify_upstream: bool = True) -> Tuple[bool, str]:
+    def start_with_fail_open(
+        self,
+        bind_adapters: Optional[Sequence[str]] = None,
+        prefer_system_doh_on_failure: bool = True,
+        require_internet_gate: Optional[bool] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Resilienter Event-Horizon-Start mit schnellem 1.5s-Internet-Gate & Fallback-Kette:
+          0. Schneller TCP-Internet-Pre-Check (9.9.9.9:443 / 1.1.1.1:443, < 2s) -> bei Offline sofort abbrechen
+          1. Primaerer Upstream (DoH -> DoT Bootstrap-IP, max 2.5s Timeout)
+          2. Automatischer Upstream-Switch (Cloudflare <-> Quad9) bei Timeout/Upstream-Fehler
+          3. Bei Port-53-Konflikt: sicher pausiert, Adapter-DNS unveraendert
+          4. Bei durchgaengigem Timeout: Fail-Open auf System-DNS (Windows DoH),
+             sodass niemals 127.0.0.1-Deadlock oder Offline-Zustand entsteht.
+        """
+        orig_provider = self.upstream.provider
+        use_gate = (
+            bool(require_internet_gate)
+            if require_internet_gate is not None
+            else bool(bind_adapters and self.bind_port != 0)
+        )
+        if use_gate:
+            gate_ok, gate_detail = probe_internet_tcp_gate(timeout=INTERNET_GATE_TIMEOUT_SEC)
+            if not gate_ok:
+                abort_msg = (
+                    f"[network_timeout] Internet-Pre-Check fehlgeschlagen ({gate_detail}) – "
+                    "Event Horizon Start sofort abgebrochen, Adapter-DNS bleibt unverändert."
+                )
+                self._log("warn", abort_msg)
+                return False, abort_msg, {
+                    "mode": "offline_aborted",
+                    "provider": orig_provider.value,
+                    "classification": "network_timeout",
+                    "system_dns_ok": False,
+                }
+
+        ok, msg = self.start(bind_adapters=bind_adapters, require_internet_gate=False)
+        if ok:
+            return True, msg, {
+                "mode": "active",
+                "provider": self.upstream.provider.value,
+                "classification": "ok",
+            }
+
+        err_class = classify_dns_error(msg)
+        if err_class == "port_conflict":
+            return False, msg, {
+                "mode": "paused_port_conflict",
+                "provider": orig_provider.value,
+                "classification": "port_conflict",
+            }
+
+        # Automatischer Upstream-Switch fuer die Fallback-Anbieter
+        fallback_candidates: List[UpstreamProvider] = []
+        for cand in (UpstreamProvider.CLOUDFLARE_DOH, UpstreamProvider.QUAD9_DOH, UpstreamProvider.MULLVAD_DOH):
+            if cand != orig_provider and cand not in fallback_candidates:
+                fallback_candidates.append(cand)
+
+        for cand in fallback_candidates:
+            if self._stop_event.is_set():
+                break
+            self._log(
+                "warn",
+                f"Pre-Flight ({err_class}) fuer {UPSTREAM_LABELS.get(self.upstream.provider, self.upstream.provider.value)} "
+                f"-> automatischer Upstream-Switch auf {UPSTREAM_LABELS.get(cand, cand.value)}...",
+            )
+            with self._lock:
+                self.upstream.provider = cand
+            ok_fb, msg_fb = self.start(bind_adapters=bind_adapters, require_internet_gate=False)
+            if ok_fb:
+                self._save_persisted_state()
+                return True, msg_fb, {
+                    "mode": "active",
+                    "provider": cand.value,
+                    "classification": "fallback_switched",
+                }
+            if classify_dns_error(msg_fb) == "port_conflict":
+                with self._lock:
+                    self.upstream.provider = orig_provider
+                return False, msg_fb, {
+                    "mode": "paused_port_conflict",
+                    "provider": orig_provider.value,
+                    "classification": "port_conflict",
+                }
+
+        # Alle lokalen DoH/DoT-Upstreams gescheitert -> Urzustand-Provider beibehalten & Fail-Open auf System-DNS
+        with self._lock:
+            self.upstream.provider = orig_provider
+
+        chain_ok, stage, chain_detail = self.upstream.probe_upstream_chain(domain="example.com", timeout=DOH_TIMEOUT_SEC)
+        if prefer_system_doh_on_failure:
+            _, fail_open_msg = self.recovery.apply_fail_open_system_dns(bind_adapters or [])
+            full_msg = (
+                f"{fail_open_msg} | Ursache: {err_class} ({msg}) | Diagnose: {chain_detail}"
+            )
+            self._log("warn", full_msg)
+            return chain_ok, full_msg, {
+                "mode": "fail_open_system_dns",
+                "provider": orig_provider.value,
+                "classification": err_class,
+                "system_dns_ok": bool(chain_ok and stage in ("system_resolver", "doh", "dot")),
+                "stage": stage,
+            }
+
+        return False, msg, {
+            "mode": "failed",
+            "provider": orig_provider.value,
+            "classification": err_class,
+            "system_dns_ok": bool(chain_ok),
+        }
+
+    def _run_local_bind_selftest(
+        self,
+        timeout: float = 3.0,
+        verify_upstream: bool = True,
+        max_attempts: int = 2,
+    ) -> Tuple[bool, str]:
         """
         Prueft per realer UDP-Abfrage an 127.0.0.1:<port>:
           1) Lokaler Listener reagiert deterministisch (Blocklist-Probe).
           2) Bei verify_upstream=True: Echte Aufloesung von 'example.com' liefert RCODE=0 (NOERROR)
              ueber den konfigurierten DoH/DoT-Upstream, BEVOR Windows-Adapter-DNS umgestellt wird.
+             Nutzt bei Timeout 1x deterministischen Retry mit kleinem Jitter und liefert explizite
+             Fehlerklassifikation ('network_timeout' vs 'port_conflict' vs 'upstream_error').
         """
-        sock: Optional[socket.socket] = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(timeout)
+        attempts = max(1, int(max_attempts))
+        last_err = ""
+        for attempt in range(attempts):
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.settimeout(float(timeout))
 
-            tx_id = random.randint(1, 65534)
-            probe_local = build_dns_query_packet("doubleclick.net", qtype=1, tx_id=tx_id)
-            sock.sendto(probe_local, (self.bind_host, self.bind_port))
-            data, _ = sock.recvfrom(4096)
-            if len(data) < 12 or struct.unpack("!H", data[:2])[0] != tx_id:
-                return False, "Ungueltige DNS-Antwort vom lokalen Listener."
+                tx_id = random.randint(1, 65534)
+                probe_local = build_dns_query_packet("doubleclick.net", qtype=1, tx_id=tx_id)
+                sock.sendto(probe_local, (self.bind_host, self.bind_port))
+                data, _ = sock.recvfrom(4096)
+                if len(data) < 12 or struct.unpack("!H", data[:2])[0] != tx_id:
+                    return False, "[upstream_error] Ungueltige DNS-Antwort vom lokalen Listener."
 
-            if verify_upstream and self._effective_mode() != BlackholeMode.KILL_SWITCH:
-                tx_up = random.randint(1, 65534)
-                probe_up = build_dns_query_packet("example.com", qtype=1, tx_id=tx_up)
-                sock.sendto(probe_up, (self.bind_host, self.bind_port))
-                up_data, _ = sock.recvfrom(4096)
-                if len(up_data) < 12 or struct.unpack("!H", up_data[:2])[0] != tx_up:
-                    return False, "Ungueltige Upstream-Testantwort fuer example.com."
-                rcode = struct.unpack("!H", up_data[2:4])[0] & 0x000F
-                if rcode != 0:
-                    cause = getattr(self.upstream, "last_error", "") or "keine Detailursache"
-                    return (
-                        False,
-                        f"Upstream-Test fuer example.com lieferte RCODE={rcode} (erwartet 0/NOERROR) — Ursache: {cause}",
-                    )
-                return True, f"Lokaler Listener & Upstream (example.com -> RCODE=0) auf {self.bind_host}:{self.bind_port} OK."
+                if verify_upstream and self._effective_mode() != BlackholeMode.KILL_SWITCH:
+                    tx_up = random.randint(1, 65534)
+                    probe_up = build_dns_query_packet("example.com", qtype=1, tx_id=tx_up)
+                    sock.sendto(probe_up, (self.bind_host, self.bind_port))
+                    up_data, _ = sock.recvfrom(4096)
+                    if len(up_data) < 12 or struct.unpack("!H", up_data[:2])[0] != tx_up:
+                        return False, "[upstream_error] Ungueltige Upstream-Testantwort fuer example.com."
+                    rcode = struct.unpack("!H", up_data[2:4])[0] & 0x000F
+                    if rcode != 0:
+                        cause = getattr(self.upstream, "last_error", "") or "keine Detailursache"
+                        err_cls = classify_dns_error(cause)
+                        last_err = (
+                            f"[{err_cls}] Upstream-Test fuer example.com lieferte RCODE={rcode} "
+                            f"(erwartet 0/NOERROR) — Ursache: {cause}"
+                        )
+                        if attempt + 1 < attempts and err_cls == "network_timeout":
+                            time.sleep(random.uniform(0.12, 0.28))
+                            continue
+                        return False, last_err
+                    return True, f"Lokaler Listener & Upstream (example.com -> RCODE=0) auf {self.bind_host}:{self.bind_port} OK."
 
-            return True, f"Lokaler DNS-Listener auf {self.bind_host}:{self.bind_port} reagiert."
-        except Exception as exc:
-            cause = getattr(self.upstream, "last_error", "")
-            extra = f" (Upstream: {cause})" if cause else ""
-            return False, f"{type(exc).__name__}: {exc}{extra}"
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+                return True, f"Lokaler DNS-Listener auf {self.bind_host}:{self.bind_port} reagiert."
+            except (socket.timeout, TimeoutError) as exc:
+                cause = getattr(self.upstream, "last_error", "")
+                extra = f" (Upstream: {cause})" if cause else ""
+                last_err = f"[network_timeout] {type(exc).__name__}: {exc}{extra}"
+                if attempt + 1 < attempts:
+                    time.sleep(random.uniform(0.12, 0.28))
+                    continue
+                return False, last_err
+            except Exception as exc:
+                cause = getattr(self.upstream, "last_error", "")
+                extra = f" (Upstream: {cause})" if cause else ""
+                raw_msg = f"{type(exc).__name__}: {exc}{extra}"
+                return False, f"[{classify_dns_error(raw_msg)}] {raw_msg}"
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        return False, last_err or "[network_timeout] Pre-Flight-DNS-Timeout."
 
     def stop(self, restore_dns: bool = True) -> Tuple[bool, str]:
+        # 1) Stop-Signal SOFORT setzen & Upstream-Sockets abbrechen (verhindert alle Zombie-Threads/Logs)
         self._stop_event.set()
+        try:
+            if hasattr(self.upstream, "cancel_and_close"):
+                self.upstream.cancel_and_close()
+            else:
+                self.upstream.close()
+        except Exception:
+            pass
+
         with self._lock:
             was_running = self._running
             self._running = False
@@ -4325,11 +4988,6 @@ class EventHorizonDnsService:
                 pool.shutdown(wait=False, cancel_futures=True)
             except Exception:
                 pass
-
-        try:
-            self.upstream.close()
-        except Exception:
-            pass
 
         self.ai.online_model.save()
 
@@ -4473,6 +5131,8 @@ class EventHorizonDnsService:
                 wireguard_tunnel_name=self._wg_tunnel_name,
                 wireguard_dns_active=bool(self._wg_tunnel_dns),
                 kill_switch_auto_armed=self.auto_kill_switch_on_vpn_drop,
+                vpn_killswitch_armed=self.vpn_killswitch_armed,
+                lan_only_mode=self.lan_only_mode,
                 backup_active=self.recovery.has_active_backup(),
                 port_conflict_reason=self._port_conflict_reason,
                 in_maintenance=self._maintenance_depth > 0,

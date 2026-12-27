@@ -490,13 +490,14 @@ class AutoMtuOptimizerService:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._pause_depth: int = 0
 
         self._running_probe: bool = False
         self._tunnel_name: str = ""
         self._current_live_mtu: Optional[int] = None
         self._last_physical_pmtu: Optional[int] = None
         self._last_target_mtu: Optional[int] = None
-        self._last_status: str = "Bereit"
+        self._last_status: str = "Wartet (Inaktiv)"
         self._last_detail: str = "Wartet auf ersten Messzyklus."
         self._last_run_at: str = "—"
         self._last_cycle_mono: float = 0.0
@@ -651,6 +652,21 @@ class AutoMtuOptimizerService:
         with self._state_lock:
             return self._circuit_breaker_until_mono > self._monotonic()
 
+    def pause(self) -> None:
+        """Pausiert Auto-MTU-Timer & Netzwerkwechsel-Polling deterministisch (z. B. während SystemCoordinator Schritt 0-8)."""
+        with self._state_lock:
+            self._pause_depth += 1
+
+    def resume(self) -> None:
+        """Hebt eine Koordinator-Pause wieder auf."""
+        with self._state_lock:
+            if self._pause_depth > 0:
+                self._pause_depth -= 1
+
+    def is_paused(self) -> bool:
+        with self._state_lock:
+            return self._pause_depth > 0
+
     def _register_cycle_error(self) -> bool:
         """Erhoeht den Fehlerzaehler und oeffnet bei >= 2 Fehlern in Folge den 60-Min-Circuit-Breaker."""
         with self._state_lock:
@@ -677,6 +693,18 @@ class AutoMtuOptimizerService:
         now = self._monotonic()
 
         with self._state_lock:
+            if self._pause_depth > 0 and trigger != "Manuell":
+                entry = self._record_history(
+                    trigger,
+                    self._tunnel_name,
+                    None,
+                    None,
+                    self._current_live_mtu,
+                    AutoMtuStatus.LOCKED,
+                    "Pausiert während aktiver System-Pipeline (Schritt 0-8).",
+                )
+                self._emit_snapshot()
+                return entry
             if trigger == "Manuell":
                 self._consecutive_errors = 0
                 self._circuit_breaker_until_mono = 0.0
@@ -1151,7 +1179,7 @@ class AutoMtuOptimizerService:
             settings = self._get_settings().normalized()
             now = self._monotonic()
 
-            if settings.enabled:
+            if settings.enabled and not self.is_paused():
                 if settings.on_network_change and (now - last_net_poll >= 30.0):
                     last_net_poll = now
                     try:

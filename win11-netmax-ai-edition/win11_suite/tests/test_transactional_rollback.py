@@ -446,7 +446,7 @@ class TestBinaryIdenticalWgConfRollback(unittest.TestCase):
     def test_binary_identical_wg_conf_rollback_preserves_crlf_bom_and_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            conf = tmp_path / "wg_config.conf"
+            conf = tmp_path / "sample_wg_cfg.conf"
             raw_original = b"\xef\xbb\xbf[Interface]\r\nPrivateKey = AAAA\r\nListenPort = 51820\r\n\n[Peer]\r\nPublicKey = BBBB\r\n"
             conf.write_bytes(raw_original)
             expected_sha = tr.compute_bytes_sha256(raw_original)
@@ -680,7 +680,194 @@ class TestLoopbackSnapshotAndHealthCheckDeadlineFixes(unittest.TestCase):
             self.assertIn("Loopback", ver[0].detail)
 
 
+class TestNullbyteDnsAndSkippedInactiveTunnel(unittest.TestCase):
+    """Regressionstests fuer netmax_wg_6.log Bug #1: \\x00-Nullbyte-DNS & gestoppte Tunnel-Adapter."""
+
+    def test_normalize_dns_list_strips_nullbytes_from_arrays_and_scalars(self) -> None:
+        raw = ["192.168.178.1\x00", " 127.0.0.1\x00\x00 ", "fe80::1\x00", "\x00", "192.168.178.1"]
+        self.assertEqual(tr.normalize_dns_list(raw, drop_loopback=False), ["192.168.178.1", "127.0.0.1", "fe80::1"])
+        self.assertEqual(tr.normalize_dns_list(raw, drop_loopback=True), ["192.168.178.1", "fe80::1"])
+        self.assertEqual(tr.normalize_ip_list("192.168.178.1\x00, 1.1.1.1\x00\n"), ["192.168.178.1", "1.1.1.1"])
+
+    def test_capture_restore_and_verify_strip_nullbyte_dns_and_never_pass_nullbyte_to_powershell(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ps_scripts: list[str] = []
+
+            raw_json = json.dumps(
+                [
+                    {
+                        "Name": "Ethernet",
+                        "InterfaceIndex": 5,
+                        "InterfaceGuid": "{22222222-2222-2222-2222-222222222222}",
+                        "Ipv4Mtu": 1500,
+                        "Ipv6Mtu": 1500,
+                        "Ipv4DnsServers": ["192.168.178.1\x00"],
+                        "Ipv4DnsIsDhcp": False,
+                        "Ipv6DnsServers": ["fd00::1\x00"],
+                        "Ipv6DnsIsDhcp": False,
+                        "Ipv4Metric": 25,
+                        "Ipv6Metric": 25,
+                        "AutomaticMetricV4": True,
+                        "AutomaticMetricV6": True,
+                    }
+                ]
+            )
+
+            def fake_ps(script: str, timeout: int = 20):
+                ps_scripts.append(script)
+                if "ConvertTo-Json" in script:
+                    return 0, raw_json, ""
+                return 0, "", ""
+
+            snaps = tr.capture_windows_adapter_snapshots(
+                ["Ethernet"],
+                run_ps_fn=fake_ps,
+                ignore_loopback_dns=True,
+            )
+            self.assertEqual(len(snaps), 1)
+            self.assertEqual(snaps[0].ipv4_dns_servers, ["192.168.178.1"])
+            self.assertEqual(snaps[0].ipv6_dns_servers, ["fd00::1"])
+
+            engine = tr.TransactionalRollbackEngine(
+                snapshots_dir=tmp_path / "snaps",
+                app_dir=tmp_path / "app",
+                run_ps_fn=fake_ps,
+                is_windows_fn=lambda: True,
+            )
+            _snap, snap_path, _ps1 = engine.create_verified_preflight_snapshot(
+                operation="nullbyte_dns_test",
+                prebuilt_adapters=[
+                    tr.AdapterSnapshot(
+                        name="Ethernet",
+                        ipv4_dns_is_dhcp=False,
+                        ipv4_dns_servers=["192.168.178.1\x00"],
+                        ipv6_dns_is_dhcp=False,
+                        ipv6_dns_servers=["fd00::1\x00"],
+                        ipv4_mtu=1500,
+                        ipv6_mtu=1500,
+                    )
+                ],
+                capture_routes=False,
+            )
+            ps_scripts.clear()
+            rb = engine.rollback_from_snapshot(
+                snapshot_path=snap_path,
+                read_adapters_fn=lambda _names: [
+                    tr.AdapterSnapshot(
+                        name="Ethernet",
+                        ipv4_dns_is_dhcp=False,
+                        ipv4_dns_servers=["192.168.178.1"],
+                        ipv6_dns_is_dhcp=False,
+                        ipv6_dns_servers=["fd00::1"],
+                        ipv4_mtu=1500,
+                        ipv6_mtu=1500,
+                    )
+                ],
+            )
+            self.assertTrue(rb.all_verified)
+            joined_ps = "\n".join(ps_scripts)
+            self.assertNotIn("\x00", joined_ps)
+            self.assertIn("'192.168.178.1'", joined_ps)
+            self.assertIn("'fd00::1'", joined_ps)
+
+    def test_verify_rollback_marks_stopped_missing_tunnel_as_skipped_inactive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = tr.TransactionalRollbackEngine(
+                snapshots_dir=Path(tmp) / "snaps",
+                app_dir=Path(tmp) / "app",
+                is_windows_fn=lambda: False,
+            )
+            snap = tr.SystemSnapshot(
+                tx_id="tx_tunnel_skip",
+                created_at="2026-12-23T20:00:00",
+                operation="pipeline_ui",
+                adapters=[
+                    tr.AdapterSnapshot(
+                        name="Ethernet",
+                        ipv4_mtu=1500,
+                        ipv4_dns_is_dhcp=True,
+                        ipv4_dns_servers=["192.168.178.1"],
+                    ),
+                    tr.AdapterSnapshot(
+                        name="sample_wg_cfg",
+                        ipv4_mtu=1380,
+                        ipv4_dns_is_dhcp=False,
+                        ipv4_dns_servers=["192.168.178.1"],
+                        is_tunnel=True,
+                    ),
+                ],
+            )
+            verifs = engine.verify_rollback_against_snapshot(
+                snap,
+                read_adapters_fn=lambda _names: [
+                    tr.AdapterSnapshot(
+                        name="Ethernet",
+                        ipv4_mtu=1500,
+                        ipv4_dns_is_dhcp=True,
+                        ipv4_dns_servers=["192.168.178.1"],
+                    )
+                ],
+                inactive_tunnel_names=["sample_wg_cfg"],
+            )
+            by_target = {v.target: v for v in verifs}
+            self.assertEqual(by_target["Ethernet"].status, "RESTORED_VERIFIED")
+            self.assertEqual(by_target["sample_wg_cfg"].status, "SKIPPED_INACTIVE")
+
+
+class TestSymbiontPowerShellAndSanitizeWinStr(unittest.TestCase):
+    """Symbiont Bug #1: Rekursive Nullbyte-Bereinigung & Verbot von .Replace([char]0, '')."""
+
+    def test_sanitize_win_str_recursively_strips_nullbytes_across_types(self) -> None:
+        nested = {
+            "Name": "Ethernet\x00 ",
+            "Dns": ["192.168.178.1\x00", b"fd00::1\x00", {"raw": "abc\x00def"}],
+            "Count": 1500,
+            "Flag": True,
+            "Empty": None,
+        }
+        cleaned = tr.sanitize_win_str(nested)
+        self.assertEqual(cleaned["Name"], "Ethernet")
+        self.assertEqual(cleaned["Dns"][0], "192.168.178.1")
+        self.assertEqual(cleaned["Dns"][1], "fd00::1")
+        self.assertEqual(cleaned["Dns"][2]["raw"], "abcdef")
+        self.assertEqual(cleaned["Count"], 1500)
+        self.assertIs(cleaned["Flag"], True)
+        self.assertIsNone(cleaned["Empty"])
+
+    def test_zero_char0_replace_in_captured_powershell_and_emergency_rollback_script(self) -> None:
+        captured_ps: list[str] = []
+
+        def fake_ps(script: str, timeout: int = 20):
+            captured_ps.append(script)
+            return 0, "[]", ""
+
+        tr.capture_windows_adapter_snapshots(["Ethernet"], run_ps_fn=fake_ps)
+        self.assertTrue(captured_ps)
+        for ps in captured_ps:
+            self.assertNotIn("[char]0", ps)
+            self.assertNotIn(".Replace([char]0", ps)
+            self.assertNotIn("\x00", ps)
+            self.assertIn("-replace '\\x00'", ps)
+
+        ps1_txt = tr.generate_emergency_rollback_ps1(
+            tr.SystemSnapshot(tx_id="tx_test", created_at="2026-12-27T00:00:00", operation="test")
+        )
+        self.assertNotIn("[char]0", ps1_txt)
+        self.assertNotIn(".Replace([char]0", ps1_txt)
+        self.assertNotIn("\x00", ps1_txt)
+        self.assertIn("-replace '\\x00'", ps1_txt)
+
+        repo_ps1 = Path(__file__).resolve().parents[1] / "EMERGENCY_ROLLBACK.ps1"
+        if repo_ps1.exists():
+            repo_txt = repo_ps1.read_text(encoding="utf-8")
+            self.assertNotIn("[char]0", repo_txt)
+            self.assertNotIn(".Replace([char]0", repo_txt)
+            self.assertNotIn("\x00", repo_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 

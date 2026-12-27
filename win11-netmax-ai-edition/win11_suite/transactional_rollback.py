@@ -122,9 +122,88 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
                 pass
 
 
+def sanitize_win_str(obj: Any) -> Any:
+    """
+    Rekursive Windows-Datenbereinigung fuer PowerShell-, WMI- und Registry-Ausgaben:
+    entfernt eingebettete/angehaengte '\\x00'-Nullbytes und Whitespace aus Strings,
+    Bytes, Listen, Tupeln, Sets und Dicts (Keys & Values).
+    """
+    if obj is None:
+        return None
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj).decode("utf-8", errors="ignore").replace("\x00", "").strip()
+    if isinstance(obj, str):
+        return obj.replace("\x00", "").strip()
+    if isinstance(obj, list):
+        return [sanitize_win_str(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(sanitize_win_str(x) for x in obj)
+    if isinstance(obj, set):
+        return {sanitize_win_str(x) for x in obj}
+    if isinstance(obj, dict):
+        return {sanitize_win_str(k): sanitize_win_str(v) for k, v in obj.items()}
+    return obj
+
+
+def normalize_ip_list(raw_values: Any) -> List[str]:
+    """
+    Normalisiert IP-Listen aus Windows-Registry/WMI/netsh:
+    - entfernt eingebettete/angehaengte Nullbytes ('\\x00') und Whitespace
+    - zerlegt komma-/semikolon-/leerzeichengetrennte Strings
+    - normalisiert gueltige IPv4/IPv6-Literale kanonisch und dedupliziert in Reihenfolge.
+    """
+    if raw_values is None:
+        return []
+    if isinstance(raw_values, (bytes, bytearray)):
+        raw_items: List[Any] = [bytes(raw_values).decode("utf-8", errors="ignore")]
+    elif isinstance(raw_values, str):
+        raw_items = [raw_values]
+    elif isinstance(raw_values, (list, tuple, set)):
+        raw_items = list(raw_values)
+    else:
+        raw_items = [str(raw_values)]
+
+    cleaned: List[str] = []
+    seen = set()
+    for item in raw_items:
+        if item is None:
+            continue
+        if isinstance(item, (bytes, bytearray)):
+            text = bytes(item).decode("utf-8", errors="ignore")
+        else:
+            text = str(item)
+        text = text.replace("\x00", " ").strip()
+        if not text:
+            continue
+        for part in re.split(r"[\s,;]+", text):
+            tok = part.replace("\x00", "").strip().strip("[]")
+            if not tok:
+                continue
+            try:
+                tok = str(ipaddress.ip_address(tok))
+            except ValueError:
+                pass
+            key = tok.casefold()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(tok)
+    return cleaned
+
+
+def normalize_dns_list(raw_values: Any, drop_loopback: bool = False) -> List[str]:
+    """
+    Normalisiert DNS-Server-Listen (inkl. '\\x00'-Nullbyte-Bereinigung & Deduplizierung)
+    und entfernt optional verwaiste Loopback-Eintraege (127.0.0.1 / ::1).
+    """
+    items = normalize_ip_list(raw_values)
+    if not drop_loopback:
+        return items
+    return [ip for ip in items if not _is_loopback_dns_ip(ip)]
+
+
 def is_valid_host_or_ip(value: str) -> bool:
     """Lehnt leere Werte, fuehrende '-' Flags und ungueltige Hosts strikt ab."""
-    v = (value or "").strip()
+    v = (value or "").replace("\x00", "").strip()
     if not v or len(v) > 253 or v.startswith("-"):
         return False
     try:
@@ -159,6 +238,8 @@ class AdapterSnapshot:
     automatic_metric_v4: Optional[bool] = None
     automatic_metric_v6: Optional[bool] = None
     advanced_properties: Dict[str, str] = field(default_factory=dict)
+    is_tunnel: bool = False
+    is_present: bool = True
 
 
 @dataclass
@@ -262,7 +343,7 @@ class HealthCheckReport:
 class RollbackVerificationItem:
     subsystem: str
     target: str
-    status: str   # "RESTORED_VERIFIED" | "RESTORE_FAILED"
+    status: str   # "RESTORED_VERIFIED" | "SKIPPED_INACTIVE" | "RESTORE_FAILED"
     expected: str
     actual: str
     detail: str = ""
@@ -306,7 +387,7 @@ class TransactionOutcome:
 # ==============================================================================
 
 def _is_loopback_dns_ip(ip_str: str) -> bool:
-    raw = str(ip_str or "").strip()
+    raw = str(ip_str or "").replace("\x00", "").strip()
     if not raw:
         return True
     try:
@@ -316,13 +397,22 @@ def _is_loopback_dns_ip(ip_str: str) -> bool:
         return raw in ("127.0.0.1", "::1", "0.0.0.0", "::")
 
 
+def _looks_like_tunnel_adapter_name(name: str) -> bool:
+    low = (name or "").strip().casefold()
+    if not low:
+        return False
+    return bool(
+        re.search(r"(^wg[_-]|wireguard|wintun|tunnel|masterconfig|proton|mullvad|tailscale|mbvpn)", low)
+    )
+
+
 def capture_windows_adapter_snapshots(
     adapter_names: Sequence[str],
     run_ps_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
     ignore_loopback_dns: bool = True,
 ) -> List[AdapterSnapshot]:
     """
-    Erfasst pro Adapter IPv4/IPv6 MTU, DNS-Server, echtes DHCP-vs-Statisch-Flag
+    Erfasst pro Adapter IPv4/IPv6 MTU, DNS-Server (\\x00-bereinigt), echtes DHCP-vs-Statisch-Flag
     (aus HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip(6)\\Parameters\\Interfaces\\{Guid}\\NameServer)
     sowie InterfaceMetric und AutomaticMetric.
     Bei ignore_loopback_dns=True (Pre-Flight-Basis) werden verwaiste 127.0.0.1/::1-Eintraege
@@ -331,7 +421,7 @@ def capture_windows_adapter_snapshots(
     clean_names: List[str] = []
     seen = set()
     for n in adapter_names:
-        s = str(n or "").strip()
+        s = str(n or "").replace("\x00", "").strip()
         if s and s.casefold() not in seen:
             seen.add(s.casefold())
             clean_names.append(s)
@@ -339,7 +429,14 @@ def capture_windows_adapter_snapshots(
     if not clean_names:
         return []
     if run_ps_fn is None:
-        return [AdapterSnapshot(name=n) for n in clean_names]
+        return [
+            AdapterSnapshot(
+                name=n,
+                is_tunnel=_looks_like_tunnel_adapter_name(n),
+                is_present=True,
+            )
+            for n in clean_names
+        ]
 
     names_ps = ",".join(ps_quote(n) for n in clean_names)
     ps_script = f"""
@@ -352,7 +449,10 @@ foreach ($alias in $targets) {{
     $dns4 = Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue
     $dns6 = Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv6 -ErrorAction SilentlyContinue
 
-    $guid = if ($nic -and $nic.InterfaceGuid) {{ [string]$nic.InterfaceGuid }} else {{ '' }}
+    $guid = if ($nic -and $nic.InterfaceGuid) {{ ([string]$nic.InterfaceGuid -replace '\\x00', '').Trim() }} else {{ '' }}
+    $isPresent = ($null -ne $nic) -or ($null -ne $if4) -or ($null -ne $if6)
+    $isTunnel = $false
+    if ($nic -and $nic.InterfaceDescription -match 'WireGuard|Wintun|Tunnel|VPN|TAP') {{ $isTunnel = $true }}
     $v4StaticRaw = ''
     $v6StaticRaw = ''
     if ($guid) {{
@@ -360,11 +460,11 @@ foreach ($alias in $targets) {{
         $p6 = "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\$guid"
         try {{
             $v4Val = (Get-ItemProperty -Path $p4 -Name 'NameServer' -ErrorAction SilentlyContinue).NameServer
-            if ($v4Val) {{ $v4StaticRaw = [string]$v4Val }}
+            if ($v4Val) {{ $v4StaticRaw = ([string]$v4Val -replace '\\x00', ' ').Trim() }}
         }} catch {{}}
         try {{
             $v6Val = (Get-ItemProperty -Path $p6 -Name 'NameServer' -ErrorAction SilentlyContinue).NameServer
-            if ($v6Val) {{ $v6StaticRaw = [string]$v6Val }}
+            if ($v6Val) {{ $v6StaticRaw = ([string]$v6Val -replace '\\x00', ' ').Trim() }}
         }} catch {{}}
     }}
 
@@ -372,15 +472,15 @@ foreach ($alias in $targets) {{
     $v6Dhcp = [string]::IsNullOrWhiteSpace($v6StaticRaw)
     $v4Servers = @()
     if (-not $v4Dhcp) {{
-        $v4Servers = @($v4StaticRaw -split '[,\\s]+' | Where-Object {{ $_ }})
+        $v4Servers = @($v4StaticRaw -split '[,;\\s]+' | ForEach-Object {{ ([string]$_ -replace '\\x00', '').Trim() }} | Where-Object {{ $_ }})
     }} elseif ($dns4 -and $dns4.ServerAddresses) {{
-        $v4Servers = @($dns4.ServerAddresses | ForEach-Object {{ [string]$_ }})
+        $v4Servers = @($dns4.ServerAddresses | ForEach-Object {{ ([string]$_ -replace '\\x00', '').Trim() }} | Where-Object {{ $_ }})
     }}
     $v6Servers = @()
     if (-not $v6Dhcp) {{
-        $v6Servers = @($v6StaticRaw -split '[,\\s]+' | Where-Object {{ $_ }})
+        $v6Servers = @($v6StaticRaw -split '[,;\\s]+' | ForEach-Object {{ ([string]$_ -replace '\\x00', '').Trim() }} | Where-Object {{ $_ }})
     }} elseif ($dns6 -and $dns6.ServerAddresses) {{
-        $v6Servers = @($dns6.ServerAddresses | ForEach-Object {{ [string]$_ }})
+        $v6Servers = @($dns6.ServerAddresses | ForEach-Object {{ ([string]$_ -replace '\\x00', '').Trim() }} | Where-Object {{ $_ }})
     }}
 
     $out += [PSCustomObject]@{{
@@ -397,6 +497,8 @@ foreach ($alias in $targets) {{
         Ipv6Metric        = if ($if6 -and $null -ne $if6.InterfaceMetric) {{ [int]$if6.InterfaceMetric }} else {{ $null }}
         AutomaticMetricV4 = if ($if4) {{ ($if4.AutomaticMetric -eq 'Enabled') }} else {{ $null }}
         AutomaticMetricV6 = if ($if6) {{ ($if6.AutomaticMetric -eq 'Enabled') }} else {{ $null }}
+        IsTunnel          = $isTunnel
+        IsPresent         = $isPresent
     }}
 }}
 if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Depth 4 -Compress }}
@@ -405,19 +507,14 @@ if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Dep
     if rc != 0 or not out:
         raise PreflightSnapshotError(f"Adapter-Snapshot fehlgeschlagen (rc={rc}): {err or 'keine Ausgabe'}")
     try:
-        parsed = json.loads(out)
+        parsed = sanitize_win_str(json.loads(out))
         if isinstance(parsed, dict):
             parsed = [parsed]
         snaps: List[AdapterSnapshot] = []
         for item in parsed:
-            v4s = item.get("Ipv4DnsServers") or []
-            if isinstance(v4s, str):
-                v4s = [v4s]
-            v6s = item.get("Ipv6DnsServers") or []
-            if isinstance(v6s, str):
-                v6s = [v6s]
-            v4_raw = [str(x).strip() for x in v4s if str(x).strip()]
-            v6_raw = [str(x).strip() for x in v6s if str(x).strip()]
+            name_val = str(item.get("Name") or "").replace("\x00", "").strip()
+            v4_raw = normalize_dns_list(item.get("Ipv4DnsServers"), drop_loopback=False)
+            v6_raw = normalize_dns_list(item.get("Ipv6DnsServers"), drop_loopback=False)
             v4_dhcp = bool(item.get("Ipv4DnsIsDhcp", True))
             v6_dhcp = bool(item.get("Ipv6DnsIsDhcp", True))
             if ignore_loopback_dns:
@@ -430,11 +527,21 @@ if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Dep
             else:
                 v4_clean = v4_raw
                 v6_clean = v6_raw
+            has_any_handle = (
+                item.get("InterfaceIndex") is not None
+                or bool(str(item.get("InterfaceGuid") or "").strip())
+                or item.get("Ipv4Mtu") is not None
+                or item.get("Ipv6Mtu") is not None
+                or bool(v4_raw)
+                or bool(v6_raw)
+            )
+            is_present = bool(item.get("IsPresent", has_any_handle))
+            is_tunnel = bool(item.get("IsTunnel", _looks_like_tunnel_adapter_name(name_val)))
             snaps.append(
                 AdapterSnapshot(
-                    name=str(item.get("Name") or ""),
+                    name=name_val,
                     interface_index=item.get("InterfaceIndex"),
-                    interface_guid=str(item.get("InterfaceGuid") or ""),
+                    interface_guid=str(item.get("InterfaceGuid") or "").replace("\x00", "").strip(),
                     ipv4_mtu=item.get("Ipv4Mtu"),
                     ipv6_mtu=item.get("Ipv6Mtu"),
                     ipv4_dns_servers=v4_clean,
@@ -445,6 +552,8 @@ if ($out.Count -eq 0) {{ Write-Output '[]' }} else {{ $out | ConvertTo-Json -Dep
                     ipv6_metric=item.get("Ipv6Metric"),
                     automatic_metric_v4=item.get("AutomaticMetricV4"),
                     automatic_metric_v6=item.get("AutomaticMetricV6"),
+                    is_tunnel=is_tunnel,
+                    is_present=is_present,
                 )
             )
         return snaps
@@ -1070,8 +1179,8 @@ def generate_emergency_rollback_ps1(snapshot: SystemSnapshot) -> str:
         "    $alias = [string]$ad.name",
         "    Write-Host ('[Adapter] Restoring: ' + $alias) -ForegroundColor White",
         "    try {",
-        "        $safeV4 = @($ad.ipv4_dns_servers | Where-Object { $_ -and $_ -ne '127.0.0.1' -and $_ -ne '0.0.0.0' })",
-        "        $safeV6 = @($ad.ipv6_dns_servers | Where-Object { $_ -and $_ -ne '::1' -and $_ -ne '::' })",
+        "        $safeV4 = @($ad.ipv4_dns_servers | ForEach-Object { ([string]$_ -replace '\\x00', '').Trim() } | Where-Object { $_ -and $_ -ne '127.0.0.1' -and $_ -ne '0.0.0.0' })",
+        "        $safeV6 = @($ad.ipv6_dns_servers | ForEach-Object { ([string]$_ -replace '\\x00', '').Trim() } | Where-Object { $_ -and $_ -ne '::1' -and $_ -ne '::' })",
         "        Set-DnsClientServerAddress -InterfaceAlias $alias -ResetServerAddresses -ErrorAction SilentlyContinue",
         "        $staticDns = @()",
         "        if (-not $ad.ipv4_dns_is_dhcp -and $safeV4.Count -gt 0) { $staticDns += $safeV4 }",
@@ -1448,45 +1557,51 @@ class TransactionalRollbackEngine:
                 continue
             alias_q = ps_quote(ad.name)
             cmds: List[str] = []
-            safe_v4 = [s for s in ad.ipv4_dns_servers if not _is_loopback_dns_ip(s)]
-            safe_v6 = [s for s in ad.ipv6_dns_servers if not _is_loopback_dns_ip(s)]
+            safe_v4 = normalize_dns_list(ad.ipv4_dns_servers, drop_loopback=True)
+            safe_v6 = normalize_dns_list(ad.ipv6_dns_servers, drop_loopback=True)
             v4_dhcp = bool(ad.ipv4_dns_is_dhcp) or not safe_v4
             v6_dhcp = bool(ad.ipv6_dns_is_dhcp) or not safe_v6
             cmds.append(
-                f"Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ResetServerAddresses -ErrorAction SilentlyContinue"
+                f"$adCheck = Get-NetAdapter -Name {alias_q} -ErrorAction SilentlyContinue; "
+                f"$if4Check = Get-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
+                "if ($adCheck -or $if4Check) {"
+            )
+            cmds.append(
+                f"  Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ResetServerAddresses -ErrorAction SilentlyContinue"
             )
             static_all = ([] if v4_dhcp else safe_v4) + ([] if v6_dhcp else safe_v6)
             if static_all:
                 srvs = ",".join(ps_quote(s) for s in static_all)
                 cmds.append(
-                    f"Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ServerAddresses @({srvs}) -ErrorAction SilentlyContinue"
+                    f"  Set-DnsClientServerAddress -InterfaceAlias {alias_q} -ServerAddresses @({srvs}) -ErrorAction SilentlyContinue"
                 )
             if v4_dhcp:
                 cmds.append(
-                    f"& netsh.exe interface ipv4 set dnsservers name={alias_q} source=dhcp | Out-Null"
+                    f"  & netsh.exe interface ipv4 set dnsservers name={alias_q} source=dhcp | Out-Null"
                 )
             if v6_dhcp:
                 cmds.append(
-                    f"& netsh.exe interface ipv6 set dnsservers name={alias_q} source=dhcp | Out-Null"
+                    f"  & netsh.exe interface ipv6 set dnsservers name={alias_q} source=dhcp | Out-Null"
                 )
             if ad.ipv4_mtu is not None and ad.ipv4_mtu >= 1280:
                 cmds.append(
-                    f"& netsh.exe interface ipv4 set subinterface {alias_q} mtu={int(ad.ipv4_mtu)} store=active | Out-Null; "
+                    f"  & netsh.exe interface ipv4 set subinterface {alias_q} mtu={int(ad.ipv4_mtu)} store=active | Out-Null; "
                     f"Set-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv4 -NlMtuBytes {int(ad.ipv4_mtu)} -ErrorAction SilentlyContinue"
                 )
             if ad.ipv6_mtu is not None and ad.ipv6_mtu >= 1280:
                 cmds.append(
-                    f"& netsh.exe interface ipv6 set subinterface {alias_q} mtu={int(ad.ipv6_mtu)} store=active | Out-Null; "
+                    f"  & netsh.exe interface ipv6 set subinterface {alias_q} mtu={int(ad.ipv6_mtu)} store=active | Out-Null; "
                     f"Set-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv6 -NlMtuBytes {int(ad.ipv6_mtu)} -ErrorAction SilentlyContinue"
                 )
             if ad.automatic_metric_v4 is True:
                 cmds.append(
-                    f"Set-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv4 -AutomaticMetric Enabled -ErrorAction SilentlyContinue"
+                    f"  Set-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv4 -AutomaticMetric Enabled -ErrorAction SilentlyContinue"
                 )
             elif ad.automatic_metric_v4 is False and ad.ipv4_metric is not None:
                 cmds.append(
-                    f"Set-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric {int(ad.ipv4_metric)} -ErrorAction SilentlyContinue"
+                    f"  Set-NetIPInterface -InterfaceAlias {alias_q} -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric {int(ad.ipv4_metric)} -ErrorAction SilentlyContinue"
                 )
+            cmds.append("}")
             win_ps("\n".join(cmds), 20)
 
         # 3) Registry (exakter Wert/Typ oder Loeschen wenn existed == False)
@@ -1536,14 +1651,21 @@ class TransactionalRollbackEngine:
         read_adapters_fn: Optional[Callable[[Sequence[str]], List[AdapterSnapshot]]] = None,
         read_registry_fn: Optional[Callable[[Sequence[Tuple[str, str]]], List[RegistryKeySnapshot]]] = None,
         read_firewall_fn: Optional[Callable[[Sequence[str]], List[FirewallRuleSnapshot]]] = None,
+        inactive_tunnel_names: Optional[Sequence[str]] = None,
     ) -> List[RollbackVerificationItem]:
         """
         Post-Rollback-Verifizierung:
-        Liest alle betroffenen Werte erneut aus dem System aus und vergleicht 1:1 gegen den Snapshot.
-        Markiert jedes Element explizit als RESTORED_VERIFIED oder RESTORE_FAILED.
+        Liest alle betroffenen Werte erneut aus dem System aus und vergleicht 1:1 gegen den Snapshot
+        (nach zentraler \\x00-DNS-Normalisierung).
+        Markiert jedes Element explizit als RESTORED_VERIFIED, SKIPPED_INACTIVE oder RESTORE_FAILED.
         """
         items: List[RollbackVerificationItem] = []
         win_ps = self._run_ps if (self._is_windows() and self._run_ps is not None) else None
+        inactive_set = {
+            str(n).replace("\x00", "").strip().casefold()
+            for n in (inactive_tunnel_names or ())
+            if str(n).replace("\x00", "").strip()
+        }
 
         # 1) Adapter-Verifizierung
         if snap.adapters:
@@ -1559,7 +1681,7 @@ class TransactionalRollbackEngine:
                     )
                 else:
                     cur_list = list(snap.adapters)
-                actual_adapters = {a.name.casefold(): a for a in cur_list}
+                actual_adapters = {a.name.replace("\x00", "").strip().casefold(): a for a in cur_list}
             except Exception as exc:
                 for exp in snap.adapters:
                     items.append(
@@ -1570,8 +1692,27 @@ class TransactionalRollbackEngine:
                 actual_adapters = {}
 
             for exp in snap.adapters:
-                act = actual_adapters.get(exp.name.casefold())
-                if act is None:
+                norm_name = exp.name.replace("\x00", "").strip().casefold()
+                act = actual_adapters.get(norm_name)
+                is_tunnel_candidate = (
+                    bool(getattr(exp, "is_tunnel", False))
+                    or (norm_name in inactive_set)
+                    or _looks_like_tunnel_adapter_name(exp.name)
+                )
+                act_absent = (act is None) or (not getattr(act, "is_present", True))
+                if act_absent:
+                    if is_tunnel_candidate:
+                        items.append(
+                            RollbackVerificationItem(
+                                subsystem="Adapter",
+                                target=exp.name,
+                                status="SKIPPED_INACTIVE",
+                                expected="Tunnel aktiv",
+                                actual="Tunnel gestoppt / Wintun entfernt",
+                                detail="Gestoppter Tunnel-Adapter sauber uebersprungen",
+                            )
+                        )
+                        continue
                     if not any(i.target == exp.name and i.subsystem == "Adapter" for i in items):
                         items.append(
                             RollbackVerificationItem(
@@ -1579,18 +1720,21 @@ class TransactionalRollbackEngine:
                             )
                         )
                     continue
-                # DNS DHCP vs Static check (IPv4 + IPv6; verwaiste Loopback-Eintraege aus Alt-Snapshots bereinigen)
-                exp_v4_servers = [s for s in (exp.ipv4_dns_servers or []) if not _is_loopback_dns_ip(s)]
+
+                # DNS DHCP vs Static check (IPv4 + IPv6; \\x00-Nullbyte-bereinigt & Loopback-bereinigt)
+                raw_exp_v4 = normalize_dns_list(exp.ipv4_dns_servers, drop_loopback=False)
+                raw_exp_v6 = normalize_dns_list(exp.ipv6_dns_servers, drop_loopback=False)
+                exp_v4_servers = normalize_dns_list(raw_exp_v4, drop_loopback=True)
                 exp_v4_dhcp = bool(exp.ipv4_dns_is_dhcp) or (not exp_v4_servers)
-                exp_v6_servers = [s for s in (exp.ipv6_dns_servers or []) if not _is_loopback_dns_ip(s)]
+                exp_v6_servers = normalize_dns_list(raw_exp_v6, drop_loopback=True)
                 exp_v6_dhcp = bool(exp.ipv6_dns_is_dhcp) or (not exp_v6_servers)
                 had_loopback_in_exp = (
-                    len(exp_v4_servers) != len(exp.ipv4_dns_servers or [])
-                    or len(exp_v6_servers) != len(exp.ipv6_dns_servers or [])
+                    len(exp_v4_servers) != len(raw_exp_v4)
+                    or len(exp_v6_servers) != len(raw_exp_v6)
                 )
 
-                act_v4_servers = list(act.ipv4_dns_servers or [])
-                act_v6_servers = list(act.ipv6_dns_servers or [])
+                act_v4_servers = normalize_dns_list(act.ipv4_dns_servers, drop_loopback=False)
+                act_v6_servers = normalize_dns_list(act.ipv6_dns_servers, drop_loopback=False)
                 act_has_loopback = any(_is_loopback_dns_ip(s) for s in act_v4_servers + act_v6_servers)
 
                 v4_dns_ok = (act.ipv4_dns_is_dhcp == exp_v4_dhcp) and (
@@ -1746,12 +1890,13 @@ class TransactionalRollbackEngine:
         read_adapters_fn: Optional[Callable[[Sequence[str]], List[AdapterSnapshot]]] = None,
         read_registry_fn: Optional[Callable[[Sequence[Tuple[str, str]]], List[RegistryKeySnapshot]]] = None,
         read_firewall_fn: Optional[Callable[[Sequence[str]], List[FirewallRuleSnapshot]]] = None,
+        inactive_tunnel_names: Optional[Sequence[str]] = None,
     ) -> RollbackResult:
         """
         Fuehrt ein vollstaendiges Rollback aus:
         1. LIFO-Rueckbau der bereits ausgefuehrten Transaktionsschritte.
         2. System-Wiederherstellung aus verifiziertem SHA-256-Snapshot.
-        3. Explizite Post-Rollback-Verifizierung (RESTORED_VERIFIED / RESTORE_FAILED).
+        3. Explizite Post-Rollback-Verifizierung (RESTORED_VERIFIED / SKIPPED_INACTIVE / RESTORE_FAILED).
         """
         for step in reversed(list(extra_lifo_steps)):
             if step.applied and step.rollback_fn is not None:
@@ -1786,19 +1931,22 @@ class TransactionalRollbackEngine:
             read_adapters_fn=read_adapters_fn,
             read_registry_fn=read_registry_fn,
             read_firewall_fn=read_firewall_fn,
+            inactive_tunnel_names=inactive_tunnel_names,
         )
         ok_cnt = sum(1 for v in verifs if v.status == "RESTORED_VERIFIED")
-        fail_cnt = sum(1 for v in verifs if v.status != "RESTORED_VERIFIED")
+        skip_cnt = sum(1 for v in verifs if v.status == "SKIPPED_INACTIVE")
+        fail_cnt = sum(1 for v in verifs if v.status == "RESTORE_FAILED")
         all_ok = fail_cnt == 0
         for v in verifs:
-            lvl = "ok" if v.status == "RESTORED_VERIFIED" else "error"
+            lvl = "ok" if v.status == "RESTORED_VERIFIED" else ("info" if v.status == "SKIPPED_INACTIVE" else "error")
             self._log(
                 lvl,
                 f"[Post-Rollback] {v.status} | {v.subsystem}:{v.target} (Soll: {v.expected} | Ist: {v.actual})",
             )
 
+        skip_note = f", {skip_cnt} SKIPPED_INACTIVE" if skip_cnt else ""
         summary = (
-            f"Rollback ({snap.tx_id}) abgeschlossen: {ok_cnt} RESTORED_VERIFIED, {fail_cnt} RESTORE_FAILED."
+            f"Rollback ({snap.tx_id}) abgeschlossen: {ok_cnt} RESTORED_VERIFIED{skip_note}, {fail_cnt} RESTORE_FAILED."
         )
         res = RollbackResult(
             tx_id=snap.tx_id,

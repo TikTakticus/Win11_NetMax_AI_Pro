@@ -1430,8 +1430,341 @@ class TestLog4DoHBootstrapAndPreflightFixes(unittest.TestCase):
             self.assertNotIn("-AddressFamily", joined)
 
 
+class TestEventHorizonFailOpenAndFallbackChain(unittest.TestCase):
+    """Regressionstests fuer netmax_wg_6.log Bug #2: Pre-Flight-Fallback, Fehlerklassifizierung & Fail-Open."""
+
+    def test_classify_dns_error_distinguishes_port_conflict_timeout_and_upstream(self) -> None:
+        self.assertEqual(
+            eh.classify_dns_error("Port-Konflikt: UDP 53 ist belegt durch dnscache"),
+            "port_conflict",
+        )
+        self.assertEqual(
+            eh.classify_dns_error("Pre-Flight fehlgeschlagen: TimeoutError: timed out nach 6.0s"),
+            "network_timeout",
+        )
+        self.assertEqual(
+            eh.classify_dns_error("HTTP 505 HTTP Version Not Supported von 9.9.9.9"),
+            "upstream_error",
+        )
+
+    def test_probe_upstream_chain_falls_back_doh_to_dot_then_system_resolver(self) -> None:
+        resolver = eh.EncryptedUpstreamResolver(provider=eh.UpstreamProvider.QUAD9_DOH)
+        q_dummy = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x1010)
+        dot_ok_resp = struct.pack("!HHHHHH", 0x1010, 0x8180, 1, 1, 0, 0) + q_dummy[12:]
+
+        try:
+            # 1) DoH schlaegt fehl -> DoT (Port 853) uebernimmt sauber
+            with (
+                mock.patch.object(resolver, "_resolve_doh", return_value=None),
+                mock.patch.object(eh, "query_dot_pinned", return_value=(dot_ok_resp, "")) as mock_dot,
+                mock.patch.object(eh.time, "sleep", return_value=None),
+            ):
+                ok_dot, stage_dot, det_dot = resolver.probe_upstream_chain("example.com", timeout=3.0)
+            self.assertTrue(ok_dot)
+            self.assertEqual(stage_dot, "dot")
+            self.assertIn("DoT", det_dot)
+            self.assertGreaterEqual(mock_dot.call_count, 1)
+
+            # 2) DoH & DoT blockiert -> System-Resolver-Diagnose meldet system_resolver
+            with (
+                mock.patch.object(resolver, "_resolve_doh", return_value=None),
+                mock.patch.object(eh, "query_dot_pinned", return_value=(None, "TimeoutError: timed out")),
+                mock.patch.object(eh.time, "sleep", return_value=None),
+                mock.patch.object(
+                    eh.socket,
+                    "getaddrinfo",
+                    return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+                ),
+            ):
+                ok_sys, stage_sys, _det_sys = resolver.probe_upstream_chain("example.com", timeout=3.0)
+            self.assertTrue(ok_sys)
+            self.assertEqual(stage_sys, "system_resolver")
+        finally:
+            resolver.close()
+
+    def test_start_with_fail_open_switches_upstream_or_applies_system_dns_without_loopback_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+
+            # Fall 1: Port-53-Konflikt -> paused_port_conflict, kein Fail-Open-Overwrite & kein Adapter-DNS-Change
+            with (
+                mock.patch.object(svc, "start", return_value=(False, "Port-Konflikt: Port 53 belegt durch SharedAccess")),
+                mock.patch.object(svc.recovery, "apply_fail_open_system_dns") as mock_fail_open,
+            ):
+                ok_pc, _msg_pc, meta_pc = svc.start_with_fail_open(bind_adapters=["Ethernet"])
+            self.assertFalse(ok_pc)
+            self.assertEqual(meta_pc["mode"], "paused_port_conflict")
+            mock_fail_open.assert_not_called()
+
+            # Fall 2: Durchgaengiger Timeout auf DoH/DoT -> automatisches Fail-Open auf System-DNS
+            with (
+                mock.patch.object(svc, "start", return_value=(False, "TimeoutError: timed out bei example.com")),
+                mock.patch.object(
+                    svc.upstream,
+                    "probe_upstream_chain",
+                    return_value=(True, "system_resolver", "System-Resolver OK"),
+                ),
+                mock.patch.object(
+                    svc.recovery,
+                    "apply_fail_open_system_dns",
+                    return_value=(True, "Fail-Open aktiv"),
+                ) as mock_fail_open2,
+            ):
+                ok_fo, msg_fo, meta_fo = svc.start_with_fail_open(
+                    bind_adapters=["Ethernet"],
+                    prefer_system_doh_on_failure=True,
+                )
+            self.assertTrue(ok_fo)
+            self.assertEqual(meta_fo["mode"], "fail_open_system_dns")
+            self.assertTrue(meta_fo["system_dns_ok"])
+            self.assertIn("Fail-Open", msg_fo)
+            mock_fail_open2.assert_called_once_with(["Ethernet"])
+
+    def test_recovery_manager_normalizes_nullbytes_on_backup_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_scripts: list[str] = []
+
+            def fake_ps(script: str, timeout: int = 15):
+                ps_scripts.append(script)
+                return 0, "", ""
+
+            mgr = eh.WindowsDnsRecoveryManager(Path(tmp) / "eh_null_backup.json", run_ps_fn=fake_ps)
+            mgr._write_backup_file(
+                {
+                    "Ethernet": {
+                        "ipv4_is_dhcp": False,
+                        "ipv4_servers": ["192.168.178.1\x00"],
+                        "ipv6_is_dhcp": True,
+                        "ipv6_servers": ["fd00::1\x00"],
+                    }
+                },
+                active=True,
+            )
+            with mock.patch.object(eh.os, "name", "nt"):
+                ok, _msg = mgr.restore_dns_from_backup()
+            self.assertTrue(ok)
+            joined = "\n".join(ps_scripts)
+            self.assertNotIn("\x00", joined)
+            self.assertIn("'192.168.178.1'", joined)
+
+
+class TestSymbiontEventHorizonHardening(unittest.TestCase):
+    """Symbiont Bug #4: RFC 8767 Serve-Stale Fallback, USER_STOPPED Kill-Switch-Guard & Burst-Limit."""
+
+    @staticmethod
+    def _build_a_reply(query_packet: bytes, ipv4: str = "93.184.216.34", ttl: int = 30) -> bytes:
+        parsed = eh.parse_dns_query(query_packet)
+        assert parsed is not None
+        tx_id, req_flags, _qname, _qtype, qclass, q_end = parsed
+        question = query_packet[12:q_end]
+        header = struct.pack("!HHHHHH", tx_id, 0x8180 | (req_flags & 0x0100), 1, 1, 0, 0)
+        rdata = socket.inet_aton(ipv4)
+        answer = struct.pack("!HHHIH", 0xC00C, 1, qclass, ttl, len(rdata)) + rdata
+        return header + question + answer
+
+    def test_rfc8767_serve_stale_cache_returns_cached_answer_when_upstream_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            q1 = eh.build_dns_query_packet("stale-ok.example", qtype=1, tx_id=0x1111)
+            q2 = eh.build_dns_query_packet("stale-ok.example", qtype=1, tx_id=0x2222)
+            resp1 = self._build_a_reply(q1, ipv4="93.184.216.34", ttl=30)
+
+            with mock.patch.object(svc.upstream, "resolve", return_value=resp1):
+                first = svc.handle_dns_packet(q1)
+            self.assertEqual(struct.unpack("!H", first[2:4])[0] & 0x000F, 0)
+
+            # Eintrag im Cache knapp ueber Ablaufzeit setzen (innerhalb der 900s Stale-Grace-Period)
+            key = ("stale-ok.example", 1, 1)
+            with svc.response_cache._lock:
+                _exp, payload = svc.response_cache._store[key]
+                svc.response_cache._store[key] = (eh.time.monotonic() - 5.0, payload)
+
+            # Upstream faellt komplett aus -> RFC 8767 Serve-Stale liefert gecachte Antwort statt SERVFAIL
+            with mock.patch.object(svc.upstream, "resolve", return_value=None):
+                second = svc.handle_dns_packet(q2)
+            self.assertEqual(struct.unpack("!H", second[:2])[0], 0x2222)
+            self.assertEqual(struct.unpack("!H", second[2:4])[0] & 0x000F, 0)
+
+    def test_sync_wireguard_state_never_arms_kill_switch_when_user_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            svc._running = True
+            svc.set_auto_kill_switch(True)
+            svc.sync_wireguard_state(True, user_stopped=False)
+            self.assertNotEqual(svc.get_stats().mode, eh.BlackholeMode.KILL_SWITCH.value)
+
+            # Manueller Stopp (USER_STOPPED) darf Kill-Switch NIEMALS ausloesen
+            svc.sync_wireguard_state(False, user_stopped=True)
+            self.assertNotEqual(svc.get_stats().mode, eh.BlackholeMode.KILL_SWITCH.value)
+
+            # Ungeplanter Drop (user_stopped=False) darf Kill-Switch bei expliziter Aktivierung ausloesen
+            svc.sync_wireguard_state(True, user_stopped=False)
+            svc.sync_wireguard_state(False, user_stopped=False)
+            self.assertEqual(svc.get_stats().mode, eh.BlackholeMode.KILL_SWITCH.value)
+
+    def test_doh_rate_limit_burst_handles_system_burst_without_dropping_queries(self) -> None:
+        resolver = eh.EncryptedUpstreamResolver(eh.UpstreamProvider.QUAD9_DOH)
+        try:
+            self.assertGreaterEqual(resolver._doh_limiter.rate, 45.0)
+            self.assertGreaterEqual(resolver._doh_limiter.burst, 90.0)
+            # 60 parallele Burst-Queries duerfen nicht vom Token-Bucket verworfen werden
+            self.assertTrue(all(resolver._doh_limiter.allow() for _ in range(60)))
+        finally:
+            resolver.close()
+
+
+class TestEventHorizonFix5InternetGateAndZeroZombies(unittest.TestCase):
+    """Regressions-Tests fuer FIX 5: 1.5s Internet-Gate, max 2.5s Timeout & 0 Zombie-Logs nach stop()."""
+
+    def test_fix5_hard_timeout_constants_and_fast_internet_gate_abort_under_2s(self) -> None:
+        self.assertLessEqual(eh.DOH_TIMEOUT_SEC, 2.5)
+        self.assertLessEqual(eh.INTERNET_GATE_TIMEOUT_SEC, 1.5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _RecLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("info", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("warn", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("error", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("ok", msg))
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_RecLogger(), bind_port=0)
+            t0 = eh.time.monotonic()
+            with (
+                mock.patch.object(eh.socket, "create_connection", side_effect=OSError("Network unreachable")),
+                mock.patch.object(svc.recovery, "backup_and_apply_localhost_dns") as mock_apply_dns,
+                mock.patch.object(svc.upstream, "probe_upstream_chain") as mock_probe,
+            ):
+                ok, msg, meta = svc.start_with_fail_open(
+                    bind_adapters=["Ethernet"],
+                    require_internet_gate=True,
+                )
+            elapsed = eh.time.monotonic() - t0
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(meta["mode"], "offline_aborted")
+            self.assertIn("Internet-Pre-Check", msg)
+            mock_apply_dns.assert_not_called()
+            mock_probe.assert_not_called()
+            self.assertFalse(svc.is_running)
+
+    def test_fix5_stop_cancels_upstream_immediately_and_emits_zero_zombie_upstream_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _RecLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("info", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("warn", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("error", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("ok", msg))
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_RecLogger(), bind_port=0)
+            ok_start, _ = svc.start(bind_adapters=None, require_internet_gate=False)
+            self.assertTrue(ok_start)
+
+            # Stoppen -> muss stop_event sofort an Upstream durchreichen
+            svc.stop(restore_dns=False)
+            stop_idx = next(
+                (i for i, (_lvl, m) in enumerate(logs) if "Event Horizon DNS-Filter gestoppt" in m),
+                -1,
+            )
+            self.assertGreaterEqual(stop_idx, 0)
+            self.assertTrue(svc.upstream.is_stopped())
+
+            # Nach stop(): jeder Upstream-Versuch / Probe / Fehlerlog bricht sofort lautlos ab
+            q = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x4321)
+            with mock.patch.object(svc.upstream._https_pool, "post_doh") as mock_post:
+                self.assertIsNone(svc.upstream.resolve(q))
+                ok_p, stage_p, _ = svc.upstream.probe_upstream_chain("example.com", timeout=2.5)
+                self.assertFalse(ok_p)
+                self.assertEqual(stage_p, "cancelled")
+                svc.upstream._log_upstream_error("zombie_key", "HTTP/2-DoH-Fehler Zombie")
+                self.assertEqual(svc.handle_dns_packet(q), b"")
+                mock_post.assert_not_called()
+
+            # Null [Upstream]- oder SERVFAIL-Warnungen nach 'gestoppt'!
+            trailing = logs[stop_idx + 1 :]
+            self.assertEqual(trailing, [])
+
+
+class TestEventHorizonFix1KillSwitchGating(unittest.TestCase):
+    """FIX 1: Explizites vpn_killswitch_armed-Flag — niemals Kill-Switch im LAN-Only-Modus oder nach Auto-Rollback."""
+
+    def test_killswitch_never_arms_for_unverified_tunnel_or_lan_only_and_lifts_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            svc._running = True
+            svc.set_auto_kill_switch(True)
+            self.assertFalse(svc.vpn_killswitch_armed)
+
+            # 1) Unverifizierter Tunnel (z. B. startet noch oder KEIN INTERNET) darf Kill-Switch NIEMALS scharfschalten
+            svc.sync_wireguard_state(
+                tunnel_active=True,
+                tunnel_name="SampleClient",
+                tunnel_service_stopped=False,
+                tunnel_verified=False,
+            )
+            self.assertFalse(svc.vpn_killswitch_armed)
+
+            # Auto-Rollback / Stopp des unverifizierten Tunnels darf KEINEN Kill-Switch ausloesen
+            svc.sync_wireguard_state(
+                tunnel_active=False,
+                tunnel_name="SampleClient",
+                tunnel_service_stopped=True,
+                tunnel_verified=False,
+            )
+            self.assertFalse(svc.vpn_killswitch_armed)
+            self.assertNotEqual(svc.mode, eh.BlackholeMode.KILL_SWITCH)
+            act, _, _, _ = svc.evaluate_domain("example.com")
+            self.assertNotEqual(act, "KILL-SWITCH")
+
+            # 2) Erst wenn Tunnel VERIFIZIERT ONLINE ist, wird vpn_killswitch_armed=True
+            svc.sync_wireguard_state(
+                tunnel_active=True,
+                tunnel_name="ExternalVPN",
+                tunnel_service_stopped=False,
+                tunnel_verified=True,
+            )
+            self.assertTrue(svc.vpn_killswitch_armed)
+            self.assertTrue(svc.get_stats().vpn_killswitch_armed)
+
+            # Unerwarteter VPN-Drop nach verifiziertem Online-Betrieb -> Kill-Switch greift
+            svc.sync_wireguard_state(
+                tunnel_active=False,
+                tunnel_name="ExternalVPN",
+                tunnel_service_stopped=True,
+            )
+            self.assertEqual(svc.mode, eh.BlackholeMode.KILL_SWITCH)
+
+            # 3) Wechsel in LAN-Only / Heimnetz-Schutz / Auto-Rollback hebt Kill-Switch SOFORT auf!
+            lifted = svc.disarm_vpn_killswitch(reason="LAN-Only Ethernet", lan_only=True)
+            self.assertTrue(lifted)
+            self.assertFalse(svc.vpn_killswitch_armed)
+            self.assertTrue(svc.lan_only_mode)
+            self.assertEqual(svc.mode, eh.BlackholeMode.SCIENTIFIC)
+            act2, _, _, _ = svc.evaluate_domain("example.com")
+            self.assertEqual(act2, "ALLOWED")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
 
 
 
