@@ -1761,8 +1761,158 @@ class TestEventHorizonFix1KillSwitchGating(unittest.TestCase):
             self.assertEqual(act2, "ALLOWED")
 
 
+class TestV240EventHorizonVpnAndFreezeFixes(unittest.TestCase):
+    """Verifiziert v2.4.0 FIX 1 (IPv4-First/WireGuard-DNS/[::1]-Probe) und FIX 3 (Stop-Reihenfolge & 2s Query-Timeout)."""
+
+    def test_ipv4_only_vpn_enforces_af_inet_and_logs_structured_upstream_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _RecLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("info", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("warn", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("error", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("ok", msg))
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_RecLogger())
+            resolver = svc.upstream
+            resolver.set_force_ipv4(True)
+            self.assertTrue(resolver.force_ipv4)
+
+            # 1) IPv6-Ziel muss bei force_ipv4=True sofort abgewiesen werden (kein IPv6-Socket-Versuch)
+            with mock.patch.object(eh.socket, "create_connection") as mock_conn:
+                with self.assertRaises(OSError) as ctx_v6:
+                    eh._create_socket_connection("2620:fe::fe", 443, timeout=2.5, force_ipv4=True, protocol="DoH")
+            mock_conn.assert_not_called()
+            self.assertIn("IPv6", str(ctx_v6.exception))
+            self.assertIn("DoH", str(ctx_v6.exception))
+
+            # 2) IPv4-Ziel nutzt socket.AF_INET und formatiert strukturierte Exception (IP, Port, IPv4, Protokoll)
+            with (
+                mock.patch.object(
+                    eh.socket,
+                    "getaddrinfo",
+                    return_value=[(eh.socket.AF_INET, eh.socket.SOCK_STREAM, 6, "", ("9.9.9.9", 443))],
+                ) as mock_gai,
+                mock.patch.object(eh.socket, "create_connection", side_effect=TimeoutError("timed out")),
+            ):
+                with self.assertRaises(OSError) as ctx_v4:
+                    eh._create_socket_connection("dns.quad9.net", 443, timeout=2.5, force_ipv4=True, protocol="DoH")
+            self.assertEqual(mock_gai.call_args[0][2], eh.socket.AF_INET)
+            err_msg = str(ctx_v4.exception)
+            self.assertIn("9.9.9.9:443", err_msg)
+            self.assertIn("IPv4", err_msg)
+            self.assertIn("DoH", err_msg)
+            self.assertIn("TimeoutError", err_msg)
+
+    def test_wireguard_tunnel_dns_uses_direct_udp53_with_tcp53_fallback_never_doh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp))
+            svc.set_upstream(eh.UpstreamProvider.WIREGUARD_DNS, wireguard_dns_ip="10.2.0.1")
+            resolver = svc.upstream
+            q = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x1234)
+            ok_resp = eh.build_blackhole_response(q, use_nxdomain=False)
+
+            with (
+                mock.patch.object(eh, "post_doh_http2_pinned") as mock_h2,
+                mock.patch.object(resolver._https_pool, "post_doh") as mock_h1,
+                mock.patch.object(resolver, "_resolve_udp_with_detail", return_value=(None, "Timeout UDP/53")),
+                mock.patch.object(resolver, "_resolve_tcp_with_detail", return_value=(ok_resp, "")) as mock_tcp,
+            ):
+                ok_probe, stage, detail = resolver.probe_upstream_chain("example.com", timeout=2.5)
+                resolved = resolver.resolve(q)
+
+            self.assertTrue(ok_probe)
+            self.assertEqual(stage, "wireguard_dns")
+            self.assertIn("10.2.0.1:53", detail)
+            self.assertIn("UDP/TCP", detail)
+            self.assertEqual(resolved, ok_resp)
+            self.assertGreaterEqual(mock_tcp.call_count, 2)
+            mock_h2.assert_not_called()
+            mock_h1.assert_not_called()
+
+    def test_ipv6_loopback_ready_requires_live_probe_and_stop_restores_dns_before_socket_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+
+            # 1) Wenn IPv6-Loopback-Probe fehlschlaegt -> _ipv6_loopback_ready bleibt False
+            with (
+                mock.patch.object(svc, "_run_local_bind_selftest", return_value=(True, "OK")),
+                mock.patch.object(svc, "_probe_ipv6_loopback_listener", return_value=False),
+            ):
+                ok_s, _ = svc.start(bind_adapters=None, require_internet_gate=False)
+            self.assertTrue(ok_s)
+            self.assertFalse(svc.recovery._ipv6_loopback_ready)
+
+            # 2) stop(restore_dns=True) muss restore_dns_from_backup() VOR Schliessen der Sockets aufrufen
+            call_order: list[str] = []
+            orig_udp_close = svc._udp_sock.close if svc._udp_sock is not None else None
+
+            class _SockProxy:
+                def __init__(self, real_sock: Any, name: str) -> None:
+                    self._real = real_sock
+                    self._name = name
+
+                def close(self) -> None:
+                    call_order.append(f"close_{self._name}")
+                    if self._real is not None:
+                        self._real.close()
+
+                def __getattr__(self, item: str) -> Any:
+                    return getattr(self._real, item)
+
+            if svc._udp_sock is not None:
+                svc._udp_sock = _SockProxy(svc._udp_sock, "udp")  # type: ignore[assignment]
+            if svc._tcp_sock is not None:
+                svc._tcp_sock = _SockProxy(svc._tcp_sock, "tcp")  # type: ignore[assignment]
+
+            def _rec_restore() -> tuple[bool, str]:
+                call_order.append("restore_dns")
+                return True, "Restored"
+
+            with (
+                mock.patch.object(svc.recovery, "has_active_backup", return_value=True),
+                mock.patch.object(svc.recovery, "restore_dns_from_backup", side_effect=_rec_restore),
+            ):
+                svc.stop(restore_dns=True)
+            _ = orig_udp_close
+            self.assertIn("restore_dns", call_order)
+            self.assertIn("close_udp", call_order)
+            self.assertLess(call_order.index("restore_dns"), call_order.index("close_udp"))
+
+    def test_dns_query_max_timeout_returns_servfail_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+            svc._running = True
+            q = eh.build_dns_query_packet("slow.example.com", qtype=1, tx_id=0x55AA)
+
+            def _slow_upstream(_raw: bytes) -> bytes:
+                eh.time.sleep(0.5)
+                return eh.build_blackhole_response(q, use_nxdomain=False)
+
+            with (
+                mock.patch.object(eh, "DNS_QUERY_MAX_TIMEOUT_SEC", 0.12),
+                mock.patch.object(svc.upstream, "resolve", side_effect=_slow_upstream),
+            ):
+                t0 = eh.time.monotonic()
+                resp = svc.handle_dns_packet(q)
+                elapsed = eh.time.monotonic() - t0
+            self.assertLess(elapsed, 0.45)
+            # Muss RCODE=2 (SERVFAIL) liefern
+            self.assertGreaterEqual(len(resp), 12)
+            self.assertEqual(resp[3] & 0x0F, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

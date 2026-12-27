@@ -833,18 +833,44 @@ def probe_gateway_reachable(
         else:
             sec_timeout = max(1, min(3, int(round(timeout_sec * 0.6))))
             cmd = [shutil.which("ping") or "ping", "-c", "1", "-W", str(sec_timeout), gw]
-        run_kwargs: Dict[str, Any] = {
-            "capture_output": True,
+        eff_timeout = max(1.5, min(4.0, timeout_sec))
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "stdin": subprocess.DEVNULL,
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "timeout": max(1.5, min(4.0, timeout_sec)),
             "shell": False,
         }
         if is_win:
-            run_kwargs["creationflags"] = _no_window_flags()
-        proc = subprocess.run(cmd, **run_kwargs)
-        if proc.returncode == 0:
+            popen_kwargs["creationflags"] = _no_window_flags()
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            _out_p, _err_p = proc.communicate(timeout=eff_timeout)
+        except subprocess.TimeoutExpired:
+            if is_win and getattr(proc, "pid", None):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=3,
+                        shell=False,
+                        check=False,
+                        creationflags=_no_window_flags(),
+                    )
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=1.0)
+            except Exception:
+                pass
+            proc = None
+        if proc is not None and proc.returncode == 0:
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
             return True, f"Gateway ICMP {gw} OK ({ms} ms)"
     except Exception:
@@ -869,18 +895,43 @@ def probe_gateway_reachable(
             arp_exe = shutil.which("arp.exe") or os.path.join(
                 os.environ.get("SystemRoot", r"C:\Windows"), "System32", "arp.exe"
             )
-            proc_arp = subprocess.run(
+            proc_arp = subprocess.Popen(
                 [arp_exe, "-a", gw],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=2.5,
                 shell=False,
                 creationflags=_no_window_flags(),
             )
-            if proc_arp.returncode == 0 and gw in (proc_arp.stdout or ""):
-                if re.search(r"([0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}", proc_arp.stdout or ""):
+            try:
+                arp_out, _arp_err = proc_arp.communicate(timeout=2.5)
+            except subprocess.TimeoutExpired:
+                if getattr(proc_arp, "pid", None):
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc_arp.pid)],
+                            capture_output=True,
+                            timeout=3,
+                            shell=False,
+                            check=False,
+                            creationflags=_no_window_flags(),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    proc_arp.kill()
+                except Exception:
+                    pass
+                try:
+                    proc_arp.communicate(timeout=1.0)
+                except Exception:
+                    pass
+                arp_out = ""
+            if proc_arp.returncode == 0 and gw in (arp_out or ""):
+                if re.search(r"([0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}", arp_out or ""):
                     return True, f"Gateway ARP-Cache {gw} OK"
         except Exception:
             pass

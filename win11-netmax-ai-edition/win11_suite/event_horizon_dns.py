@@ -124,6 +124,7 @@ DNS_PORT_DEFAULT = 53
 DNS_BIND_HOST = "127.0.0.1"
 DOH_TIMEOUT_SEC = 2.5
 UDP_UPSTREAM_TIMEOUT_SEC = 2.0
+DNS_QUERY_MAX_TIMEOUT_SEC = 2.0
 INTERNET_GATE_TIMEOUT_SEC = 1.5
 
 # RFC 8914 Extended DNS Error Codes
@@ -2091,6 +2092,100 @@ class DnsResponseCache:
             return len(self._store)
 
 
+def _format_upstream_socket_error(
+    target_ip: str,
+    port: int,
+    family_str: str,
+    protocol: str,
+    exc: BaseException,
+) -> str:
+    return f"[{protocol} -> {target_ip}:{int(port)} | {family_str}] {type(exc).__name__}: {exc}"
+
+
+def _create_socket_connection(
+    host: str,
+    port: int,
+    timeout: float,
+    force_ipv4: bool = False,
+    protocol: str = "TCP",
+) -> Tuple[socket.socket, str, str]:
+    """
+    Erstellt einen TCP-Socket mit striktem IPv4-Only-Schutz (falls `force_ipv4=True`)
+    und eindeutiger Diagnose (Ziel-IP, Port, IPv4/IPv6, Protokoll, Exception).
+    """
+    clean_host = (host or "").strip().strip("[]")
+    target_port = int(port)
+    eff_timeout = max(0.2, float(timeout))
+
+    # 1) Direkte IP-Adresse (Bootstrap-IP -> kein System-DNS-Lookup!)
+    try:
+        ip_obj = ipaddress.ip_address(clean_host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        family_str = "IPv6" if ip_obj.version == 6 else "IPv4"
+        if force_ipv4 and ip_obj.version == 6:
+            raise OSError(
+                errno.ENETUNREACH,
+                _format_upstream_socket_error(
+                    str(ip_obj),
+                    target_port,
+                    "IPv6",
+                    protocol,
+                    OSError("IPv6 im IPv4-Only WireGuard-Tunnel deaktiviert"),
+                ),
+            )
+        try:
+            sock = socket.create_connection((str(ip_obj), target_port), eff_timeout)
+            return sock, str(ip_obj), family_str
+        except OSError as exc:
+            raise OSError(
+                getattr(exc, "errno", errno.ECONNABORTED) or errno.ECONNABORTED,
+                _format_upstream_socket_error(str(ip_obj), target_port, family_str, protocol, exc),
+            ) from exc
+
+    # 2) Hostname-Fallback: bei force_ipv4 strikt socket.AF_INET erzwingen
+    req_family = socket.AF_INET if force_ipv4 else socket.AF_UNSPEC
+    try:
+        infos = socket.getaddrinfo(clean_host, target_port, req_family, socket.SOCK_STREAM)
+    except OSError as exc:
+        fam_label = "IPv4" if force_ipv4 else "IPv4/IPv6"
+        raise OSError(
+            getattr(exc, "errno", errno.EHOSTUNREACH) or errno.EHOSTUNREACH,
+            _format_upstream_socket_error(clean_host, target_port, fam_label, protocol, exc),
+        ) from exc
+
+    if force_ipv4:
+        infos = [info for info in infos if info[0] == socket.AF_INET]
+    if not infos:
+        raise OSError(
+            errno.EHOSTUNREACH,
+            _format_upstream_socket_error(
+                clean_host,
+                target_port,
+                "IPv4" if force_ipv4 else "IPv4/IPv6",
+                protocol,
+                OSError("Keine passende Zieladresse"),
+            ),
+        )
+
+    last_exc: Optional[OSError] = None
+    for af, _stype, _proto, _canon, sockaddr in infos:
+        resolved_ip = str(sockaddr[0])
+        fam_str = "IPv6" if af == socket.AF_INET6 else "IPv4"
+        try:
+            sock = socket.create_connection((resolved_ip, target_port), eff_timeout)
+            return sock, resolved_ip, fam_str
+        except OSError as exc:
+            last_exc = OSError(
+                getattr(exc, "errno", errno.ECONNABORTED) or errno.ECONNABORTED,
+                _format_upstream_socket_error(resolved_ip, target_port, fam_str, protocol, exc),
+            )
+    assert last_exc is not None
+    raise last_exc
+
+
 class _PinnedIpHttpsConnection(http.client.HTTPSConnection):
     """
     HTTPSConnection mit fester Bootstrap-IP (KEIN System-DNS-Lookup!) und
@@ -2104,24 +2199,38 @@ class _PinnedIpHttpsConnection(http.client.HTTPSConnection):
         port: int = 443,
         timeout: float = DOH_TIMEOUT_SEC,
         context: Optional[ssl.SSLContext] = None,
+        force_ipv4: bool = False,
     ) -> None:
         super().__init__(sni_host, port=port, timeout=timeout, context=context)
         self._connect_ip = connect_ip
         self._sni_host = sni_host
+        self._force_ipv4 = bool(force_ipv4)
 
     def connect(self) -> None:
-        raw_sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        raw_sock, resolved_ip, fam_str = _create_socket_connection(
+            self._connect_ip or self._sni_host,
+            self.port,
+            timeout=self.timeout if self.timeout is not None else DOH_TIMEOUT_SEC,
+            force_ipv4=self._force_ipv4,
+            protocol="DoH",
+        )
         try:
             if self._tunnel_host:
                 self.sock = raw_sock
                 self._tunnel()
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
-        except Exception:
+        except Exception as exc:
             try:
                 raw_sock.close()
             except Exception:
                 pass
-            raise
+            if isinstance(exc, ssl.SSLError):
+                raise ssl.SSLError(
+                    _format_upstream_socket_error(resolved_ip, self.port, fam_str, "DoH", exc)
+                ) from exc
+            raise OSError(
+                _format_upstream_socket_error(resolved_ip, self.port, fam_str, "DoH", exc)
+            ) from exc
 
 
 def _h2_frame(frame_type: int, flags: int, stream_id: int, payload: bytes) -> bytes:
@@ -2348,11 +2457,13 @@ class _PinnedH2Session:
         port: int = 443,
         timeout: float = DOH_TIMEOUT_SEC,
         ssl_ctx: Optional[ssl.SSLContext] = None,
+        force_ipv4: bool = False,
     ) -> None:
         self.connect_ip = connect_ip
         self.sni_host = sni_host
         self.port = int(port)
         self.timeout = float(timeout)
+        self.force_ipv4 = bool(force_ipv4)
         self._ssl_ctx = ssl_ctx
         self._raw_sock: Optional[socket.socket] = None
         self._tls_sock: Optional[ssl.SSLSocket] = None
@@ -2369,7 +2480,13 @@ class _PinnedH2Session:
         if ctx is None:
             ctx = ssl.create_default_context()
             ctx.set_alpn_protocols(["h2"])
-        raw_sock = socket.create_connection((self.connect_ip, self.port), timeout=self.timeout)
+        raw_sock, resolved_ip, fam_str = _create_socket_connection(
+            self.connect_ip,
+            self.port,
+            timeout=self.timeout,
+            force_ipv4=self.force_ipv4,
+            protocol="DoH",
+        )
         try:
             raw_sock.settimeout(self.timeout)
             try:
@@ -2381,7 +2498,9 @@ class _PinnedH2Session:
             alpn = tls_sock.selected_alpn_protocol()
             if alpn != "h2":
                 tls_sock.close()
-                raise ssl.SSLError(f"HTTP/2 ALPN von {self.connect_ip} ({self.sni_host}) nicht ausgehandelt (ALPN={alpn!r})")
+                raise ssl.SSLError(
+                    f"[DoH -> {resolved_ip}:{self.port} | {fam_str}] HTTP/2 ALPN ({self.sni_host}) nicht ausgehandelt (ALPN={alpn!r})"
+                )
             # Client Connection Preface + SETTINGS (HEADER_TABLE_SIZE=0 deaktiviert Dynamic-Table-Refs, MAX_CONCURRENT_STREAMS=64, INITIAL_WINDOW_SIZE=131072)
             settings_payload = struct.pack("!HIHIHI", 0x01, 0, 0x03, 64, 0x04, 131072)
             tls_sock.sendall(_H2_PREFACE + _h2_frame(0x04, 0x00, 0, settings_payload))
@@ -2523,6 +2642,7 @@ class _PinnedH2Pool:
         port: int = 443,
         timeout: float = DOH_TIMEOUT_SEC,
         ssl_ctx: Optional[ssl.SSLContext] = None,
+        force_ipv4: bool = False,
     ) -> Tuple[_PinnedH2Session, bool]:
         key = (connect_ip, sni_host, int(port))
         now = time.monotonic()
@@ -2530,11 +2650,12 @@ class _PinnedH2Pool:
             dq = self._idle.get(key)
             while dq:
                 sess = dq.pop()
-                if sess.is_alive and (now - sess.last_used_mono) <= self._max_idle_sec:
+                if sess.is_alive and (not force_ipv4 or ":" not in sess.connect_ip) and (now - sess.last_used_mono) <= self._max_idle_sec:
                     sess.timeout = float(timeout)
+                    sess.force_ipv4 = bool(force_ipv4)
                     return sess, True
                 sess.close()
-        return _PinnedH2Session(connect_ip, sni_host, port=port, timeout=timeout, ssl_ctx=ssl_ctx), False
+        return _PinnedH2Session(connect_ip, sni_host, port=port, timeout=timeout, ssl_ctx=ssl_ctx, force_ipv4=force_ipv4), False
 
     def release(self, sess: _PinnedH2Session) -> None:
         if not sess.is_alive:
@@ -2569,6 +2690,7 @@ def post_doh_http2_pinned(
     timeout: float = DOH_TIMEOUT_SEC,
     ssl_ctx: Optional[ssl.SSLContext] = None,
     stop_event: Optional[threading.Event] = None,
+    force_ipv4: bool = False,
 ) -> Tuple[Optional[bytes], str]:
     """
     RFC-8484-konformer HTTP/2-DoH-POST direkt an feste Bootstrap-IP `connect_ip` (Port 443)
@@ -2576,24 +2698,32 @@ def post_doh_http2_pinned(
     WINDOW_UPDATE-Flow-Control (RFC 7540/9113).
     """
     eff_timeout = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
+    fam_str = "IPv6" if ":" in (connect_ip or "") else "IPv4"
     last_err = ""
     for attempt in range(2):
         if stop_event is not None and stop_event.is_set():
             return None, "cancelled"
         sess, was_reused = (
-            _SHARED_H2_POOL.acquire(connect_ip, sni_host, port=443, timeout=eff_timeout, ssl_ctx=ssl_ctx)
+            _SHARED_H2_POOL.acquire(
+                connect_ip, sni_host, port=443, timeout=eff_timeout, ssl_ctx=ssl_ctx, force_ipv4=force_ipv4
+            )
             if attempt == 0
-            else (_PinnedH2Session(connect_ip, sni_host, port=443, timeout=eff_timeout, ssl_ctx=ssl_ctx), False)
+            else (
+                _PinnedH2Session(
+                    connect_ip, sni_host, port=443, timeout=eff_timeout, ssl_ctx=ssl_ctx, force_ipv4=force_ipv4
+                ),
+                False,
+            )
         )
         try:
             resp, err, retryable = sess.exchange(query_packet, path=path)
             if resp is not None:
                 _SHARED_H2_POOL.release(sess)
                 return resp, ""
-            last_err = err
-            if retryable or was_reused:
+            last_err = err if err.startswith("[DoH") else f"[DoH -> {connect_ip}:443 | {fam_str}] {err}"
+            if (retryable or was_reused) and attempt == 0:
                 sess.close()
-                if attempt == 0 and not (stop_event is not None and stop_event.is_set()):
+                if not (stop_event is not None and stop_event.is_set()):
                     continue
             else:
                 if sess.is_alive:
@@ -2602,12 +2732,17 @@ def post_doh_http2_pinned(
                     sess.close()
             return None, last_err
         except Exception as exc:
-            last_err = f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host}): {type(exc).__name__}: {exc}"
+            err_txt = str(exc)
+            last_err = (
+                err_txt
+                if err_txt.startswith("[DoH ->")
+                else _format_upstream_socket_error(connect_ip, 443, fam_str, "DoH", exc)
+            )
             sess.close()
             if was_reused and attempt == 0 and not (stop_event is not None and stop_event.is_set()):
                 continue
             return None, last_err
-    return None, last_err or f"HTTP/2-DoH-Fehler zu {connect_ip} ({sni_host})"
+    return None, last_err or f"[DoH -> {connect_ip}:443 | {fam_str}] HTTP/2-DoH-Fehler ({sni_host})"
 
 
 def query_dot_pinned(
@@ -2618,6 +2753,7 @@ def query_dot_pinned(
     timeout: float = DOH_TIMEOUT_SEC,
     ssl_ctx: Optional[ssl.SSLContext] = None,
     stop_event: Optional[threading.Event] = None,
+    force_ipv4: bool = False,
 ) -> Tuple[Optional[bytes], str]:
     """RFC-7858 DNS-over-TLS (Port 853) direkt an Bootstrap-IP mit TLS-SNI & Zertifikatspruefung."""
     if stop_event is not None and stop_event.is_set():
@@ -2626,8 +2762,16 @@ def query_dot_pinned(
     ctx = ssl_ctx or ssl.create_default_context()
     raw_sock: Optional[socket.socket] = None
     tls_sock: Optional[ssl.SSLSocket] = None
+    fam_str = "IPv6" if ":" in (connect_ip or "") else "IPv4"
+    resolved_ip = connect_ip
     try:
-        raw_sock = socket.create_connection((connect_ip, port), timeout=eff_timeout)
+        raw_sock, resolved_ip, fam_str = _create_socket_connection(
+            connect_ip,
+            port,
+            timeout=eff_timeout,
+            force_ipv4=force_ipv4,
+            protocol="DoT",
+        )
         raw_sock.settimeout(eff_timeout)
         tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
         tls_sock.settimeout(eff_timeout)
@@ -2635,11 +2779,14 @@ def query_dot_pinned(
         hdr = _recv_exact(tls_sock, 2)
         resp_len = struct.unpack("!H", hdr)[0]
         if resp_len < 12 or resp_len > 65535:
-            return None, f"Ungueltige DoT-Antwortlaenge ({resp_len} B) von {connect_ip}:{port}"
+            return None, f"[DoT -> {resolved_ip}:{port} | {fam_str}] Ungueltige Antwortlaenge ({resp_len} B, {sni_host})"
         data = _recv_exact(tls_sock, resp_len)
         return query_packet[:2] + data[2:], ""
     except Exception as exc:
-        return None, f"DoT-Fehler zu {connect_ip}:{port} ({sni_host}): {type(exc).__name__}: {exc}"
+        err_txt = str(exc)
+        if err_txt.startswith("[DoT ->"):
+            return None, err_txt
+        return None, _format_upstream_socket_error(resolved_ip, port, fam_str, "DoT", exc)
     finally:
         for s in (tls_sock, raw_sock):
             if s is not None:
@@ -2653,6 +2800,7 @@ def probe_internet_tcp_gate(
     targets: Sequence[Tuple[str, int]] = (("9.9.9.9", 443), ("1.1.1.1", 443)),
     timeout: float = INTERNET_GATE_TIMEOUT_SEC,
     stop_event: Optional[threading.Event] = None,
+    force_ipv4: bool = False,
 ) -> Tuple[bool, str]:
     """
     Schneller 1.5s-Internet-Pre-Check per TCP-Connect (kein System-DNS noetig)
@@ -2661,7 +2809,13 @@ def probe_internet_tcp_gate(
     """
     if stop_event is not None and stop_event.is_set():
         return False, "Abgebrochen (Stop-Signal aktiv)"
-    clean_targets = list(targets) or [("9.9.9.9", 443), ("1.1.1.1", 443)]
+    raw_targets = list(targets) or [("9.9.9.9", 443), ("1.1.1.1", 443)]
+    if force_ipv4:
+        clean_targets = [(h, p) for (h, p) in raw_targets if ":" not in str(h)]
+        if not clean_targets:
+            clean_targets = [("9.9.9.9", 443), ("1.1.1.1", 443)]
+    else:
+        clean_targets = raw_targets
     budget = max(0.25, min(float(timeout), 2.5))
     deadline = time.monotonic() + budget
     per_target = max(0.2, budget / float(len(clean_targets)))
@@ -2674,11 +2828,19 @@ def probe_internet_tcp_gate(
             break
         t_connect = min(per_target, remaining)
         sock: Optional[socket.socket] = None
+        fam_str = "IPv6" if ":" in str(host) else "IPv4"
         try:
-            sock = socket.create_connection((host, int(port)), timeout=t_connect)
-            return True, f"Internet-Pre-Check OK ({host}:{port})"
+            sock, resolved_ip, fam_str = _create_socket_connection(
+                host,
+                int(port),
+                timeout=t_connect,
+                force_ipv4=force_ipv4,
+                protocol="TCP",
+            )
+            return True, f"Internet-Pre-Check OK ({resolved_ip}:{port} | {fam_str})"
         except Exception as exc:
-            last_err = f"{host}:{port}: {type(exc).__name__}: {exc}"
+            err_txt = str(exc)
+            last_err = err_txt if err_txt.startswith("[TCP ->") else _format_upstream_socket_error(host, int(port), fam_str, "TCP", exc)
         finally:
             if sock is not None:
                 try:
@@ -2702,6 +2864,7 @@ class _HttpsKeepAlivePool:
         max_per_host: int = 4,
         timeout: float = DOH_TIMEOUT_SEC,
         stop_event: Optional[threading.Event] = None,
+        force_ipv4: bool = False,
     ) -> None:
         self._ssl_ctx = ssl_ctx
         self._h2_ssl_ctx = ssl.create_default_context()
@@ -2712,6 +2875,7 @@ class _HttpsKeepAlivePool:
         self._max_per_host = max(1, int(max_per_host))
         self._timeout = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
         self._stop_event: threading.Event = stop_event if stop_event is not None else threading.Event()
+        self.force_ipv4: bool = bool(force_ipv4)
         self._lock = threading.Lock()
         self._pools: Dict[Tuple[str, str, int], Deque[http.client.HTTPSConnection]] = {}
         self._h2_preferred: Set[Tuple[str, str]] = {
@@ -2720,37 +2884,48 @@ class _HttpsKeepAlivePool:
         }
         self.last_error: str = ""
 
+    def set_force_ipv4(self, enabled: bool) -> None:
+        self.force_ipv4 = bool(enabled)
+
     def set_stop_event(self, stop_event: threading.Event) -> None:
         self._stop_event = stop_event
 
     def _is_stopped(self) -> bool:
         return self._stop_event.is_set()
 
-    def _new_conn(self, connect_ip: str, sni_host: str, port: int) -> http.client.HTTPSConnection:
-        eff_timeout = min(max(0.2, float(self._timeout)), DOH_TIMEOUT_SEC)
-        if connect_ip:
+    def _new_conn(self, connect_ip: str, sni_host: str, port: int, timeout_override: Optional[float] = None) -> http.client.HTTPSConnection:
+        base_to = self._timeout if timeout_override is None else timeout_override
+        eff_timeout = min(max(0.2, float(base_to)), DOH_TIMEOUT_SEC)
+        if connect_ip or self.force_ipv4:
             return _PinnedIpHttpsConnection(
                 connect_ip=connect_ip,
                 sni_host=sni_host,
                 port=port,
                 timeout=eff_timeout,
                 context=self._ssl_ctx,
+                force_ipv4=self.force_ipv4,
             )
         return http.client.HTTPSConnection(sni_host, port, timeout=eff_timeout, context=self._ssl_ctx)
 
-    def _acquire(self, connect_ip: str, sni_host: str, port: int) -> http.client.HTTPSConnection:
+    def _acquire(self, connect_ip: str, sni_host: str, port: int, timeout_override: Optional[float] = None) -> Tuple[http.client.HTTPSConnection, bool]:
         key = (connect_ip, sni_host, port)
         with self._lock:
             dq = self._pools.get(key)
             while dq:
                 conn = dq.pop()
                 if conn.sock is not None:
-                    return conn
+                    if timeout_override is not None:
+                        try:
+                            conn.timeout = float(timeout_override)
+                            conn.sock.settimeout(float(timeout_override))
+                        except Exception:
+                            pass
+                    return conn, True
                 try:
                     conn.close()
                 except Exception:
                     pass
-        return self._new_conn(connect_ip, sni_host, port)
+        return self._new_conn(connect_ip, sni_host, port, timeout_override=timeout_override), False
 
     def _release(self, connect_ip: str, sni_host: str, port: int, conn: http.client.HTTPSConnection) -> None:
         if self._is_stopped():
@@ -2778,11 +2953,14 @@ class _HttpsKeepAlivePool:
         query_packet: bytes,
         user_agent: str,
         port: int = 443,
+        timeout_override: Optional[float] = None,
     ) -> Tuple[Optional[bytes], str]:
         """Fuehrt eine RFC-8484 DoH-POST-Anfrage gegen eine feste IP + TLS-SNI aus (H2 oder H1)."""
         if self._is_stopped():
             return None, "cancelled"
-        eff_timeout = min(max(0.2, float(self._timeout)), DOH_TIMEOUT_SEC)
+        eff_timeout = min(max(0.2, float(self._timeout if timeout_override is None else timeout_override)), DOH_TIMEOUT_SEC)
+        fam_str = "IPv6" if ":" in (connect_ip or "") else "IPv4"
+        target_lbl = connect_ip or sni_host
         if port == 443 and (connect_ip, sni_host) in self._h2_preferred:
             resp_h2, err_h2 = post_doh_http2_pinned(
                 connect_ip=connect_ip,
@@ -2792,6 +2970,7 @@ class _HttpsKeepAlivePool:
                 timeout=eff_timeout,
                 ssl_ctx=self._h2_ssl_ctx,
                 stop_event=self._stop_event,
+                force_ipv4=self.force_ipv4,
             )
             if resp_h2 is not None:
                 self.last_error = ""
@@ -2807,11 +2986,12 @@ class _HttpsKeepAlivePool:
                 timeout=eff_timeout,
                 ssl_ctx=self._ssl_ctx,
                 stop_event=self._stop_event,
+                force_ipv4=self.force_ipv4,
             )
             if resp_dot is not None:
                 self.last_error = ""
                 return resp_dot, ""
-            combined = f"{err_h2} | DoT-Fallback: {err_dot}"
+            combined = f"{err_h2} | {err_dot}"
             self.last_error = combined
             return None, combined
 
@@ -2828,11 +3008,10 @@ class _HttpsKeepAlivePool:
         for attempt in range(2):
             if self._is_stopped():
                 return None, "cancelled"
-            conn = (
-                self._acquire(connect_ip, sni_host, port)
-                if attempt == 0
-                else self._new_conn(connect_ip, sni_host, port)
-            )
+            if attempt == 0:
+                conn, was_reused = self._acquire(connect_ip, sni_host, port, timeout_override=eff_timeout)
+            else:
+                conn, was_reused = self._new_conn(connect_ip, sni_host, port, timeout_override=eff_timeout), False
             try:
                 conn.request("POST", path, body=query_packet, headers=headers)
                 resp = conn.getresponse()
@@ -2863,6 +3042,7 @@ class _HttpsKeepAlivePool:
                         timeout=eff_timeout,
                         ssl_ctx=self._h2_ssl_ctx,
                         stop_event=self._stop_event,
+                        force_ipv4=self.force_ipv4,
                     )
                     if resp_h2 is not None:
                         self.last_error = ""
@@ -2879,14 +3059,15 @@ class _HttpsKeepAlivePool:
                             timeout=eff_timeout,
                             ssl_ctx=self._ssl_ctx,
                             stop_event=self._stop_event,
+                            force_ipv4=self.force_ipv4,
                         )
                         if resp_dot is not None:
                             self.last_error = ""
                             return resp_dot, ""
-                        last_err = f"{last_err} | DoT-Fallback: {err_dot}"
+                        last_err = f"{last_err} | {err_dot}"
                     self.last_error = last_err
                     return None, last_err
-                last_err = f"HTTP {status} {reason} von {connect_ip or sni_host}:{port} ({sni_host})"
+                last_err = f"[DoH -> {target_lbl}:{port} | {fam_str}] HTTP {status} {reason} ({sni_host})"
                 if port == 443 and connect_ip and not self._is_stopped():
                     resp_dot, err_dot = query_dot_pinned(
                         connect_ip=connect_ip,
@@ -2896,22 +3077,28 @@ class _HttpsKeepAlivePool:
                         timeout=eff_timeout,
                         ssl_ctx=self._ssl_ctx,
                         stop_event=self._stop_event,
+                        force_ipv4=self.force_ipv4,
                     )
                     if resp_dot is not None:
                         self.last_error = ""
                         return resp_dot, ""
-                    last_err = f"{last_err} | DoT-Fallback: {err_dot}"
+                    last_err = f"{last_err} | {err_dot}"
                 self.last_error = last_err
                 return None, last_err
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
-                last_err = f"DoH-Fehler zu {connect_ip or sni_host}:{port} ({sni_host}): {type(exc).__name__}: {exc}"
+                err_txt = str(exc)
+                last_err = (
+                    err_txt
+                    if err_txt.startswith("[DoH ->")
+                    else _format_upstream_socket_error(target_lbl, port, fam_str, "DoH", exc)
+                )
                 try:
                     conn.close()
                 except Exception:
                     pass
                 if self._is_stopped():
                     return None, "cancelled"
-                if attempt == 0:
+                if attempt == 0 and was_reused:
                     continue
                 if port == 443 and connect_ip:
                     resp_dot, err_dot = query_dot_pinned(
@@ -2922,17 +3109,24 @@ class _HttpsKeepAlivePool:
                         timeout=eff_timeout,
                         ssl_ctx=self._ssl_ctx,
                         stop_event=self._stop_event,
+                        force_ipv4=self.force_ipv4,
                     )
                     if resp_dot is not None:
                         self.last_error = ""
                         return resp_dot, ""
-                    last_err = f"{last_err} | DoT-Fallback: {err_dot}"
+                    last_err = f"{last_err} | {err_dot}"
                 self.last_error = last_err
                 return None, last_err
-        self.last_error = last_err or f"Unbekannter DoH-Fehler zu {connect_ip or sni_host}"
+        self.last_error = last_err or f"[DoH -> {target_lbl}:{port} | {fam_str}] Unbekannter DoH-Fehler ({sni_host})"
         return None, self.last_error
 
-    def post_doh(self, url: str, query_packet: bytes, user_agent: str) -> Optional[bytes]:
+    def post_doh(
+        self,
+        url: str,
+        query_packet: bytes,
+        user_agent: str,
+        timeout_override: Optional[float] = None,
+    ) -> Optional[bytes]:
         parsed = urllib.parse.urlsplit(url)
         host = parsed.hostname or ""
         port = parsed.port or 443
@@ -2961,6 +3155,7 @@ class _HttpsKeepAlivePool:
             query_packet=query_packet,
             user_agent=user_agent,
             port=port,
+            timeout_override=timeout_override,
         )
         return resp
 
@@ -2998,6 +3193,7 @@ class EncryptedUpstreamResolver:
         monotonic_fn: Callable[[], float] = time.monotonic,
         log_fn: Optional[Callable[[str, str], None]] = None,
         stop_event: Optional[threading.Event] = None,
+        force_ipv4: bool = False,
     ) -> None:
         self.provider = provider
         self.wireguard_dns_ip = wireguard_dns_ip.strip()
@@ -3007,12 +3203,15 @@ class EncryptedUpstreamResolver:
         self._monotonic = monotonic_fn
         self._log_fn = log_fn
         self._stop_event: threading.Event = stop_event if stop_event is not None else threading.Event()
+        self.force_ipv4: bool = bool(force_ipv4)
+        self._tls_state = threading.local()
         self._ssl_ctx = ssl.create_default_context()
         self._https_pool = _HttpsKeepAlivePool(
             self._ssl_ctx,
             max_per_host=4,
             timeout=DOH_TIMEOUT_SEC,
             stop_event=self._stop_event,
+            force_ipv4=self.force_ipv4,
         )
         self._doh_limiter = TokenBucketLimiter(rate_per_sec=doh_rate_limit, burst=max(30.0, doh_rate_limit * 2.0), monotonic_fn=monotonic_fn)
         self._lan_limiter = TokenBucketLimiter(rate_per_sec=lan_rate_limit, burst=max(10.0, lan_rate_limit * 2.0), monotonic_fn=monotonic_fn)
@@ -3023,6 +3222,20 @@ class EncryptedUpstreamResolver:
         self._cb_cooldown_sec: float = 15.0
         self.last_error: str = ""
         self._last_err_log_ts: Dict[str, float] = {}
+
+    def set_force_ipv4(self, enabled: bool) -> None:
+        self.force_ipv4 = bool(enabled)
+        if hasattr(self._https_pool, "set_force_ipv4"):
+            self._https_pool.set_force_ipv4(self.force_ipv4)
+
+    def _remaining_query_budget(self, default_timeout: float) -> Optional[float]:
+        deadline = getattr(self._tls_state, "query_deadline", None)
+        if deadline is None:
+            return min(float(default_timeout), DOH_TIMEOUT_SEC)
+        rem = float(deadline) - time.monotonic()
+        if rem <= 0.05:
+            return None
+        return min(float(default_timeout), rem)
 
     def set_stop_event(self, stop_event: threading.Event) -> None:
         self._stop_event = stop_event
@@ -3095,10 +3308,53 @@ class EncryptedUpstreamResolver:
         if not self._lan_limiter.allow():
             self._log_upstream_error("lan_ratelimit", "LAN-DNS-Rate-Limit erreicht -> SERVFAIL")
             return build_servfail_response(query_packet)
-        resp = self._resolve_udp(query_packet, self.lan_dns_ip, 53, timeout=1.5)
+        if self.force_ipv4 and ":" in (self.lan_dns_ip or ""):
+            return build_nxdomain_response(query_packet)
+        resp = self._resolve_udp(
+            query_packet,
+            self.lan_dns_ip,
+            53,
+            timeout=1.5,
+        )
         if resp is not None:
             return resp
         return build_nxdomain_response(query_packet)
+
+    def _resolve_wireguard_dns_direct(
+        self,
+        query_packet: bytes,
+        timeout: float = UDP_UPSTREAM_TIMEOUT_SEC,
+    ) -> Tuple[Optional[bytes], str]:
+        """Loest Anfragen direkt ueber die aktive WireGuard-Tunnel-DNS-IP per UDP/53 (+ TCP/53-Fallback) auf."""
+        target_ip = (self.wireguard_dns_ip or "").strip()
+        if not target_ip:
+            return None, "[UDP -> <nicht gesetzt>:53 | IPv4] Keine aktive WireGuard Tunnel-DNS-IP ermittelt"
+        if is_loopback_or_self_ip(target_ip, self.local_ips):
+            return None, f"[UDP -> {target_ip}:53 | IPv4] Loopback/Self-IP als Tunnel-DNS abgelehnt"
+        eff_to = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
+        resp_udp, err_udp = self._resolve_udp_with_detail(
+            query_packet,
+            target_ip,
+            53,
+            timeout=eff_to,
+            force_ipv4=self.force_ipv4,
+        )
+        if resp_udp is not None and len(resp_udp) >= 12:
+            flags = struct.unpack("!H", resp_udp[2:4])[0]
+            if not (flags & 0x0200):  # Kein TC=1 Truncated-Bit
+                return resp_udp, ""
+        # TCP/53-Fallback (auch bei Truncated TC=1 oder blockiertem UDP/53)
+        resp_tcp, err_tcp = self._resolve_tcp_with_detail(
+            query_packet,
+            target_ip,
+            53,
+            timeout=eff_to,
+            force_ipv4=self.force_ipv4,
+        )
+        if resp_tcp is not None and len(resp_tcp) >= 12:
+            return resp_tcp, ""
+        detail = f"{err_udp} | TCP/53-Fallback: {err_tcp}" if err_udp else err_tcp
+        return None, detail
 
     def _resolve_provider_pinned(self, query_packet: bytes, provider: UpstreamProvider) -> Optional[bytes]:
         if self.is_stopped():
@@ -3115,15 +3371,22 @@ class EncryptedUpstreamResolver:
         for connect_ip, sni_host, path in endpoints:
             if self.is_stopped():
                 return None
+            if self.force_ipv4 and ":" in connect_ip:
+                continue
+            budget = self._remaining_query_budget(DOH_TIMEOUT_SEC)
+            if budget is None:
+                errors.append("[DoH -> Budget erschoepft | IPv4] TimeoutError: Query-Limit (2.0s) erreicht")
+                break
             url = f"https://{connect_ip}{path}"
             self._https_pool.last_error = ""
-            resp = self._resolve_doh(query_packet, url)
+            resp = self._resolve_doh(query_packet, url, timeout_override=budget)
             if self.is_stopped():
                 return None
             if resp is not None:
                 self.last_error = ""
                 return resp
-            err = self._https_pool.last_error or f"Keine gueltige DoH-Antwort von {connect_ip} ({sni_host})"
+            fam_str = "IPv6" if ":" in connect_ip else "IPv4"
+            err = self._https_pool.last_error or f"[DoH -> {connect_ip}:443 | {fam_str}] Keine gueltige Antwort ({sni_host})"
             errors.append(err)
             self._log_upstream_error(f"{connect_ip}:{sni_host}", err)
 
@@ -3137,40 +3400,62 @@ class EncryptedUpstreamResolver:
         timeout: float = DOH_TIMEOUT_SEC,
     ) -> Tuple[bool, str, str]:
         """
-        Mehrstufiger Pre-Flight-Upstream-Check (hartes Timeout <= 2.5s, sofort abbrechbar via stop_event):
-          1. DoH (HTTP/2 / HTTPS an Bootstrap-IPs des aktiven Providers)
-          2. DoT (Port 853 TLS an Bootstrap-IPs)
-          3. System-Resolver (socket.getaddrinfo) zur Diagnose, ob allgemeines Netz/DNS funktioniert
-        Rueckgabe: (ok, stage ['doh'|'dot'|'system_resolver'|'failed'], detail)
+        Mehrstufiger Pre-Flight-Upstream-Check (hartes Timeout <= 2.5s pro Einzelversuch, sofort abbrechbar via stop_event):
+          - Bei UpstreamProvider.WIREGUARD_DNS: direkter UDP/53 + TCP/53-Check gegen aktive Tunnel-DNS-IP (NIEMALS DoH/443!)
+          - Bei DoH-Providern:
+              1. DoH (HTTP/2 / HTTPS an direkte IPv4 Bootstrap-IPs mit TLS-SNI)
+              2. DoT (Port 853 TLS an Bootstrap-IPs mit TLS-SNI)
+              3. System-Resolver (socket.getaddrinfo) zur Diagnose, ob allgemeines Netz/DNS funktioniert
+        Rueckgabe: (ok, stage ['wireguard_dns'|'doh'|'dot'|'system_resolver'|'failed'], detail)
         """
         if self.is_stopped():
             return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
         eff_timeout = min(max(0.25, float(timeout)), DOH_TIMEOUT_SEC)
         pkt = build_dns_query_packet(domain, qtype=1, tx_id=random.randint(1, 65534))
+
+        # Spezialpfad FIX 1.2: WireGuard Tunnel-DNS (z. B. 10.2.0.1) strikt per UDP/53 + TCP/53 testen
+        if self.provider == UpstreamProvider.WIREGUARD_DNS:
+            resp_wg, err_wg = self._resolve_wireguard_dns_direct(pkt, timeout=eff_timeout)
+            if resp_wg is not None and len(resp_wg) >= 12 and (struct.unpack("!H", resp_wg[2:4])[0] & 0x000F) == 0:
+                self.last_error = ""
+                return True, "wireguard_dns", f"WireGuard Tunnel-DNS aktiv ueber {self.wireguard_dns_ip}:53 (UDP/TCP)"
+            if self.is_stopped():
+                return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+            self.last_error = err_wg
+            self._log_upstream_error(f"wg_dns_probe:{self.wireguard_dns_ip or 'none'}", err_wg)
+            try:
+                infos = (
+                    socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)
+                    if self.force_ipv4
+                    else socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+                )
+                if infos:
+                    return True, "system_resolver", f"System-Resolver funktionsfaehig ({domain}), WireGuard Tunnel-DNS nicht erreichbar ({err_wg})"
+            except Exception as exc:
+                sys_err = _format_upstream_socket_error(domain, 443, "IPv4" if self.force_ipv4 else "IPv4/IPv6", "SystemDNS", exc)
+                return False, "failed", f"WireGuard Tunnel-DNS und System-Resolver fehlgeschlagen ({err_wg} | {sys_err})"
+            return False, "failed", err_wg
+
         endpoints = list(UPSTREAM_DOH_ENDPOINTS.get(self.provider, UPSTREAM_DOH_ENDPOINTS[UpstreamProvider.QUAD9_DOH]))
         if self.provider != UpstreamProvider.CLOUDFLARE_DOH:
             endpoints.append(("1.1.1.1", "cloudflare-dns.com", "/dns-query"))
+        if self.force_ipv4:
+            endpoints = [ep for ep in endpoints if ":" not in ep[0]]
 
-        # Stufe 1: DoH mit kleinem Retry + Jitter (respektiert stop_event & max 2.5s Timeout)
+        # Stufe 1: DoH mit hartem Einzelversuch-Timeout <= 2.5s
         doh_errs: List[str] = []
         old_timeout = getattr(self._https_pool, "_timeout", DOH_TIMEOUT_SEC)
         try:
             self._https_pool._timeout = eff_timeout
-            for attempt in range(2):
+            for connect_ip, sni_host, path in endpoints:
                 if self.is_stopped():
                     return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
-                for connect_ip, sni_host, path in endpoints:
-                    if self.is_stopped():
-                        return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
-                    resp = self._resolve_doh(pkt, f"https://{connect_ip}{path}")
-                    if resp is not None and len(resp) >= 12 and (struct.unpack("!H", resp[2:4])[0] & 0x000F) == 0:
-                        self.last_error = ""
-                        return True, "doh", f"DoH aktiv ueber {connect_ip} ({sni_host})"
-                    if self._https_pool.last_error:
-                        doh_errs.append(self._https_pool.last_error)
-                if attempt == 0:
-                    if self._stop_event.wait(timeout=random.uniform(0.08, 0.18)):
-                        return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
+                resp = self._resolve_doh(pkt, f"https://{connect_ip}{path}", timeout_override=eff_timeout)
+                if resp is not None and len(resp) >= 12 and (struct.unpack("!H", resp[2:4])[0] & 0x000F) == 0:
+                    self.last_error = ""
+                    return True, "doh", f"DoH aktiv ueber {connect_ip} ({sni_host})"
+                if self._https_pool.last_error:
+                    doh_errs.append(self._https_pool.last_error)
         finally:
             self._https_pool._timeout = old_timeout
 
@@ -3190,25 +3475,31 @@ class EncryptedUpstreamResolver:
                 timeout=eff_timeout,
                 ssl_ctx=self._ssl_ctx,
                 stop_event=self._stop_event,
+                force_ipv4=self.force_ipv4,
             )
             if resp_dot is not None and len(resp_dot) >= 12 and (struct.unpack("!H", resp_dot[2:4])[0] & 0x000F) == 0:
                 self.last_error = ""
                 return True, "dot", f"DoT (Port 853) aktiv ueber {connect_ip} ({sni_host})"
             if err_dot:
                 dot_errs.append(err_dot)
+                self._log_upstream_error(f"dot_probe:{connect_ip}", err_dot)
 
         if self.is_stopped():
             return False, "cancelled", "Abgebrochen (Event Horizon gestoppt)"
 
         # Stufe 3: System-Resolver-Pruefung (Fail-Open-Diagnose)
         try:
-            infos = socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+            infos = (
+                socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)
+                if self.force_ipv4
+                else socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+            )
             if infos:
                 err_summary = (doh_errs[0] if doh_errs else (dot_errs[0] if dot_errs else "DoH/DoT Timeout"))
                 self.last_error = f"network_timeout: {err_summary}"
                 return True, "system_resolver", f"System-Resolver funktionsfaehig ({domain}), DoH/DoT blockiert ({err_summary})"
         except Exception as exc:
-            sys_err = f"{type(exc).__name__}: {exc}"
+            sys_err = _format_upstream_socket_error(domain, 443, "IPv4" if self.force_ipv4 else "IPv4/IPv6", "SystemDNS", exc)
             err_summary = doh_errs[0] if doh_errs else (dot_errs[0] if dot_errs else sys_err)
             self.last_error = f"network_timeout: {err_summary}"
             return False, "failed", f"DoH, DoT und System-Resolver fehlgeschlagen ({err_summary} | System: {sys_err})"
@@ -3227,6 +3518,8 @@ class EncryptedUpstreamResolver:
                 return self.resolve_lan(query_packet)
             bootstrap_ip = DOH_BOOTSTRAP_HOSTS.get(qname)
             if bootstrap_ip and not is_loopback_or_self_ip(bootstrap_ip, self.local_ips):
+                if self.force_ipv4:
+                    return self._resolve_udp(query_packet, bootstrap_ip, 53, force_ipv4=True)
                 return self._resolve_udp(query_packet, bootstrap_ip, 53)
 
         if self.is_circuit_open():
@@ -3237,18 +3530,18 @@ class EncryptedUpstreamResolver:
             return None
 
         if self.provider == UpstreamProvider.WIREGUARD_DNS and self.wireguard_dns_ip:
-            if not is_loopback_or_self_ip(self.wireguard_dns_ip, self.local_ips):
-                resp = self._resolve_udp(query_packet, self.wireguard_dns_ip, 53)
-                if resp:
-                    self._record_upstream_outcome(True)
-                    self.last_error = ""
-                    return resp
-                if self.is_stopped():
-                    return None
-                self._log_upstream_error(
-                    f"wg_dns:{self.wireguard_dns_ip}",
-                    f"WireGuard-DNS {self.wireguard_dns_ip}:53 nicht erreichbar -> Fallback auf Quad9 DoH",
-                )
+            wg_budget = self._remaining_query_budget(UDP_UPSTREAM_TIMEOUT_SEC) or 0.5
+            resp, wg_err = self._resolve_wireguard_dns_direct(query_packet, timeout=wg_budget)
+            if resp:
+                self._record_upstream_outcome(True)
+                self.last_error = ""
+                return resp
+            if self.is_stopped():
+                return None
+            self._log_upstream_error(
+                f"wg_dns:{self.wireguard_dns_ip}",
+                f"WireGuard-DNS fehlgeschlagen ({wg_err}) -> Fallback auf Quad9 DoH",
+            )
             fallback_resp = self._resolve_provider_pinned(query_packet, UpstreamProvider.QUAD9_DOH)
             if not self.is_stopped():
                 self._record_upstream_outcome(fallback_resp is not None)
@@ -3259,10 +3552,15 @@ class EncryptedUpstreamResolver:
             self._record_upstream_outcome(resp is not None)
         return resp
 
-    def _resolve_doh(self, query_packet: bytes, url: str) -> Optional[bytes]:
+    def _resolve_doh(
+        self,
+        query_packet: bytes,
+        url: str,
+        timeout_override: Optional[float] = None,
+    ) -> Optional[bytes]:
         if self.is_stopped():
             return None
-        resp = self._https_pool.post_doh(url, query_packet, self.user_agent)
+        resp = self._https_pool.post_doh(url, query_packet, self.user_agent, timeout_override=timeout_override)
         if self.is_stopped():
             return None
         if resp is None and self._https_pool.last_error:
@@ -3273,32 +3571,99 @@ class EncryptedUpstreamResolver:
         self._https_pool.close_all()
 
     @staticmethod
-    def _resolve_udp(
+    def _resolve_udp_with_detail(
         query_packet: bytes,
         server_ip: str,
         port: int = 53,
         timeout: float = UDP_UPSTREAM_TIMEOUT_SEC,
-    ) -> Optional[bytes]:
-        if is_loopback_or_self_ip(server_ip):
-            return None
+        force_ipv4: bool = False,
+    ) -> Tuple[Optional[bytes], str]:
+        clean_ip = (server_ip or "").strip().strip("[]")
+        if not clean_ip or is_loopback_or_self_ip(clean_ip):
+            return None, f"[UDP -> {clean_ip or '<empty>'}:{port} | IPv4] Ungueltige/Loopback-Ziel-IP"
+        is_v6 = ":" in clean_ip
+        fam_str = "IPv6" if is_v6 else "IPv4"
+        if force_ipv4 and is_v6:
+            return None, _format_upstream_socket_error(
+                clean_ip, port, fam_str, "UDP", OSError("IPv6 im IPv4-Only WireGuard-Tunnel deaktiviert")
+            )
         sock: Optional[socket.socket] = None
         try:
-            family = socket.AF_INET6 if ":" in server_ip else socket.AF_INET
+            family = socket.AF_INET6 if is_v6 else socket.AF_INET
             sock = socket.socket(family, socket.SOCK_DGRAM)
-            sock.settimeout(timeout)
-            sock.sendto(query_packet, (server_ip, port))
+            sock.settimeout(min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC))
+            sock.sendto(query_packet, (clean_ip, int(port)))
             data, _ = sock.recvfrom(4096)
             if data and len(data) >= 12:
-                return query_packet[:2] + data[2:]
-        except Exception:
-            return None
+                return query_packet[:2] + data[2:], ""
+            return None, f"[UDP -> {clean_ip}:{port} | {fam_str}] Leere/zu kurze DNS-Antwort"
+        except Exception as exc:
+            return None, _format_upstream_socket_error(clean_ip, port, fam_str, "UDP", exc)
         finally:
             if sock is not None:
                 try:
                     sock.close()
                 except Exception:
                     pass
-        return None
+
+    @staticmethod
+    def _resolve_udp(
+        query_packet: bytes,
+        server_ip: str,
+        port: int = 53,
+        timeout: float = UDP_UPSTREAM_TIMEOUT_SEC,
+        force_ipv4: bool = False,
+    ) -> Optional[bytes]:
+        resp, _err = EncryptedUpstreamResolver._resolve_udp_with_detail(
+            query_packet,
+            server_ip,
+            port=port,
+            timeout=timeout,
+            force_ipv4=force_ipv4,
+        )
+        return resp
+
+    @staticmethod
+    def _resolve_tcp_with_detail(
+        query_packet: bytes,
+        server_ip: str,
+        port: int = 53,
+        timeout: float = UDP_UPSTREAM_TIMEOUT_SEC,
+        force_ipv4: bool = False,
+    ) -> Tuple[Optional[bytes], str]:
+        clean_ip = (server_ip or "").strip().strip("[]")
+        if not clean_ip or is_loopback_or_self_ip(clean_ip):
+            return None, f"[TCP -> {clean_ip or '<empty>'}:{port} | IPv4] Ungueltige/Loopback-Ziel-IP"
+        sock: Optional[socket.socket] = None
+        fam_str = "IPv6" if ":" in clean_ip else "IPv4"
+        try:
+            eff_to = min(max(0.2, float(timeout)), DOH_TIMEOUT_SEC)
+            sock, resolved_ip, fam_str = _create_socket_connection(
+                clean_ip,
+                int(port),
+                timeout=eff_to,
+                force_ipv4=force_ipv4,
+                protocol="TCP",
+            )
+            sock.settimeout(eff_to)
+            sock.sendall(struct.pack("!H", len(query_packet)) + query_packet)
+            hdr = _recv_exact(sock, 2)
+            rlen = struct.unpack("!H", hdr)[0]
+            if rlen < 12 or rlen > 65535:
+                return None, f"[TCP -> {resolved_ip}:{port} | {fam_str}] Ungueltige DNS-Laenge ({rlen} B)"
+            data = _recv_exact(sock, rlen)
+            return query_packet[:2] + data[2:], ""
+        except Exception as exc:
+            err_txt = str(exc)
+            if err_txt.startswith("[TCP ->"):
+                return None, err_txt
+            return None, _format_upstream_socket_error(clean_ip, port, fam_str, "TCP", exc)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
 
 # ==============================================================================
@@ -3711,26 +4076,42 @@ foreach ($procId in $pids) {{
             pass
 
     if sys.platform == "win32":
+        proc: Optional[subprocess.Popen[str]] = None
         try:
-            kwargs: Dict[str, Any] = {
-                "capture_output": True,
+            popen_kwargs: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "stdin": subprocess.DEVNULL,
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
-                "timeout": 8,
+                "shell": False,
             }
             if hasattr(subprocess, "CREATE_NO_WINDOW"):
-                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            proc = subprocess.run(["netstat.exe", "-ano"], **kwargs)
-            if proc.returncode == 0 and proc.stdout:
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.Popen(["netstat.exe", "-ano"], **popen_kwargs)
+            stdout_txt, _ = proc.communicate(timeout=8)
+            if proc.returncode == 0 and stdout_txt:
                 found_pids: List[str] = []
                 pat = re.compile(rf"^\s*(?:UDP|TCP)\s+\S+:{int(port)}\s+.*?(\d+)\s*$", re.IGNORECASE)
-                for line in proc.stdout.splitlines():
+                for line in stdout_txt.splitlines():
                     m = pat.match(line)
                     if m and m.group(1) not in found_pids and m.group(1) != "0":
                         found_pids.append(m.group(1))
                 if found_pids:
                     return ", ".join(f"PID {pid}" for pid in found_pids[:3])
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    if os.name == "nt":
+                        tk_kw: Dict[str, Any] = {"capture_output": True, "timeout": 3}
+                        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                            tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], **tk_kw)
+                    proc.kill()
+                    proc.communicate(timeout=1)
+                except Exception:
+                    pass
         except Exception:
             pass
     return ""
@@ -3953,8 +4334,20 @@ class EventHorizonDnsService:
             self.upstream.provider = provider
             if wireguard_dns_ip:
                 self.upstream.wireguard_dns_ip = wireguard_dns_ip.strip()
+                self._wg_tunnel_dns = wireguard_dns_ip.strip()
             self._save_persisted_state()
         self._log("info", f"Verschlüsselter Upstream gesetzt: {UPSTREAM_LABELS.get(provider, provider.value)}")
+
+    def set_force_ipv4(self, enabled: bool) -> None:
+        with self._lock:
+            if hasattr(self.upstream, "set_force_ipv4"):
+                self.upstream.set_force_ipv4(bool(enabled))
+
+    def set_wireguard_dns_ip(self, wireguard_dns_ip: str) -> None:
+        clean = (wireguard_dns_ip or "").strip()
+        with self._lock:
+            self._wg_tunnel_dns = clean
+            self.upstream.wireguard_dns_ip = clean
 
     def set_auto_kill_switch(self, enabled: bool) -> None:
         lifted = False
@@ -4397,6 +4790,8 @@ class EventHorizonDnsService:
         if not parsed:
             return b""
         _tx, _flags, qname, qtype, _qclass, _qend = parsed
+        if qname == "__eh_ipv6_probe__.invalid":
+            return build_blackhole_response(query_packet, use_nxdomain=False)
         qtype_str = QTYPE_NAMES.get(qtype, str(qtype))
 
         action, source, reason, ai_res = self.evaluate_domain(qname, record_query=True, qtype=qtype)
@@ -4527,15 +4922,51 @@ class EventHorizonDnsService:
                 ev, holder = existing
                 self._coalesced_queries += 1
 
+        max_q_timeout = max(0.05, float(DNS_QUERY_MAX_TIMEOUT_SEC))
         if not is_leader:
-            ev.wait(timeout=DOH_TIMEOUT_SEC + 1.0)
+            ev.wait(timeout=max_q_timeout)
             shared = holder[0]
             if shared and len(shared) >= 12:
                 return query_packet[:2] + shared[2:]
             return None
 
+        result_holder: List[Optional[bytes]] = [None]
+        done_ev = threading.Event()
+
+        def _run_upstream_with_deadline() -> None:
+            tls_state = getattr(self.upstream, "_tls_state", None)
+            prev_deadline = getattr(tls_state, "query_deadline", None) if tls_state is not None else None
+            if tls_state is not None:
+                tls_state.query_deadline = time.monotonic() + max_q_timeout
+            try:
+                result_holder[0] = self.upstream.resolve(query_packet)
+            except Exception as exc:
+                try:
+                    self.upstream.last_error = f"{type(exc).__name__}: {exc}"
+                except Exception:
+                    pass
+                result_holder[0] = None
+            finally:
+                if tls_state is not None:
+                    tls_state.query_deadline = prev_deadline
+                done_ev.set()
+
         try:
-            resp = self.upstream.resolve(query_packet)
+            worker = threading.Thread(
+                target=_run_upstream_with_deadline,
+                daemon=True,
+                name="EHQueryTimeout",
+            )
+            worker.start()
+            finished = done_ev.wait(timeout=max_q_timeout)
+            resp = result_holder[0] if finished else None
+            if not finished:
+                try:
+                    self.upstream.last_error = (
+                        f"[network_timeout] DNS-Query-Limit ({max_q_timeout:.2f}s) ueberschritten -> SERVFAIL"
+                    )
+                except Exception:
+                    pass
             if resp and len(resp) >= 12:
                 self.response_cache.put(qname, qtype, qclass, resp)
             elif resp is None:
@@ -4625,7 +5056,10 @@ class EventHorizonDnsService:
             else bool(bind_adapters and self.bind_port != 0)
         )
         if use_gate:
-            gate_ok, gate_detail = probe_internet_tcp_gate(timeout=INTERNET_GATE_TIMEOUT_SEC)
+            gate_ok, gate_detail = probe_internet_tcp_gate(
+                timeout=INTERNET_GATE_TIMEOUT_SEC,
+                force_ipv4=bool(getattr(self.upstream, "force_ipv4", False)),
+            )
             if not gate_ok:
                 msg_gate = (
                     f"[network_timeout] Kein funktionierendes Internet vor Event-Horizon-Start "
@@ -4682,7 +5116,7 @@ class EventHorizonDnsService:
             )
             return self._enter_port_conflict_failsafe(detail)
 
-        # Dual-Stack-IPv6-Loopback (::1) best-effort mitbinden -> verhindert Windows IPv6-DNS-Leaks
+        # Dual-Stack-IPv6-Loopback (::1) best-effort mitbinden -> Freigabe fuer ::1 erfolgt ERST nach echtem Pre-Flight-Probe!
         ipv6_ok = False
         if self.bind_host == "127.0.0.1" and socket.has_ipv6:
             try:
@@ -4719,7 +5153,8 @@ class EventHorizonDnsService:
             self._udp6_sock = udp6_sock
             self._tcp6_sock = tcp6_sock
             self._ipv6_bound = ipv6_ok
-            self.recovery._ipv6_loopback_ready = ipv6_ok
+            # FIX 1.3: ::1 erst freigeben, wenn [::1]:<port> im Pre-Flight aktiv geantwortet hat
+            self.recovery._ipv6_loopback_ready = False
             self._worker_pool = concurrent.futures.ThreadPoolExecutor(
                 max_workers=24, thread_name_prefix="EHDnsWorker"
             )
@@ -4739,14 +5174,17 @@ class EventHorizonDnsService:
             self._udp6_thread.start()
             self._tcp6_thread.start()
 
-        # Pre-Apply lokaler + echter Upstream-Selbsttest auf 127.0.0.1:<port>
-        # BEVOR Windows-Adapter-DNS auf 127.0.0.1 umgebogen wird (verhindert Blind-Umschaltung bei DoH-Fehler)!
+        # Pre-Apply lokaler + echter Upstream-Selbsttest auf 127.0.0.1:<port> (und ::1:<port> falls gebunden)
+        # BEVOR Windows-Adapter-DNS umgebogen wird (verhindert Blind-Umschaltung bei DoH-/IPv6-Fehler)!
         if bind_adapters:
             ok_self, self_msg = self._run_local_bind_selftest(verify_upstream=True)
             if not ok_self:
                 self.stop(restore_dns=False)
                 self._log("error", f"Pre-Flight-DNS-Selbsttest fehlgeschlagen – Adapter-DNS bleibt unveraendert: {self_msg}")
                 return False, f"Pre-Flight-DNS-Selbsttest fehlgeschlagen: {self_msg}"
+        elif ipv6_ok:
+            # Ohne Adapter-Bindung ebenfalls verifizieren, ob ::1 wirklich antwortet
+            self.recovery._ipv6_loopback_ready = self._probe_ipv6_loopback_listener(timeout=1.0)
 
         adapter_note = ""
         if bind_adapters:
@@ -4771,7 +5209,7 @@ class EventHorizonDnsService:
         """
         Resilienter Event-Horizon-Start mit schnellem 1.5s-Internet-Gate & Fallback-Kette:
           0. Schneller TCP-Internet-Pre-Check (9.9.9.9:443 / 1.1.1.1:443, < 2s) -> bei Offline sofort abbrechen
-          1. Primaerer Upstream (DoH -> DoT Bootstrap-IP, max 2.5s Timeout)
+          1. Primaerer Upstream (DoH -> DoT Bootstrap-IP, max 2.5s Timeout; bei WireGuard-DNS UDP/TCP:53)
           2. Automatischer Upstream-Switch (Cloudflare <-> Quad9) bei Timeout/Upstream-Fehler
           3. Bei Port-53-Konflikt: sicher pausiert, Adapter-DNS unveraendert
           4. Bei durchgaengigem Timeout: Fail-Open auf System-DNS (Windows DoH),
@@ -4784,7 +5222,10 @@ class EventHorizonDnsService:
             else bool(bind_adapters and self.bind_port != 0)
         )
         if use_gate:
-            gate_ok, gate_detail = probe_internet_tcp_gate(timeout=INTERNET_GATE_TIMEOUT_SEC)
+            gate_ok, gate_detail = probe_internet_tcp_gate(
+                timeout=INTERNET_GATE_TIMEOUT_SEC,
+                force_ipv4=bool(getattr(self.upstream, "force_ipv4", False)),
+            )
             if not gate_ok:
                 abort_msg = (
                     f"[network_timeout] Internet-Pre-Check fehlgeschlagen ({gate_detail}) – "
@@ -4873,6 +5314,28 @@ class EventHorizonDnsService:
             "system_dns_ok": bool(chain_ok),
         }
 
+    def _probe_ipv6_loopback_listener(self, timeout: float = 1.2) -> bool:
+        """Prueft aktiv per UDP-IPv6-Query auf [::1]:<port>, ob der IPv6-Listener tatsaechlich antwortet."""
+        if not self._ipv6_bound or not socket.has_ipv6:
+            return False
+        sock6: Optional[socket.socket] = None
+        try:
+            sock6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            sock6.settimeout(max(0.3, min(float(timeout), 2.0)))
+            tx6 = random.randint(1, 65534)
+            pkt6 = build_dns_query_packet("__eh_ipv6_probe__.invalid", qtype=1, tx_id=tx6)
+            sock6.sendto(pkt6, ("::1", self.bind_port))
+            data6, _ = sock6.recvfrom(4096)
+            return len(data6) >= 12 and struct.unpack("!H", data6[:2])[0] == tx6
+        except Exception:
+            return False
+        finally:
+            if sock6 is not None:
+                try:
+                    sock6.close()
+                except Exception:
+                    pass
+
     def _run_local_bind_selftest(
         self,
         timeout: float = 3.0,
@@ -4880,20 +5343,20 @@ class EventHorizonDnsService:
         max_attempts: int = 2,
     ) -> Tuple[bool, str]:
         """
-        Prueft per realer UDP-Abfrage an 127.0.0.1:<port>:
+        Prueft per realer UDP-Abfrage an 127.0.0.1:<port> (und [::1]:<port> falls gebunden):
           1) Lokaler Listener reagiert deterministisch (Blocklist-Probe).
           2) Bei verify_upstream=True: Echte Aufloesung von 'example.com' liefert RCODE=0 (NOERROR)
-             ueber den konfigurierten DoH/DoT-Upstream, BEVOR Windows-Adapter-DNS umgestellt wird.
-             Nutzt bei Timeout 1x deterministischen Retry mit kleinem Jitter und liefert explizite
-             Fehlerklassifikation ('network_timeout' vs 'port_conflict' vs 'upstream_error').
+             ueber den konfigurierten Upstream, BEVOR Windows-Adapter-DNS umgestellt wird.
+          3) FIX 1.3: recovery._ipv6_loopback_ready wird NUR True, wenn [::1]:<port> gebunden ist UND antwortet.
         """
         attempts = max(1, int(max_attempts))
         last_err = ""
+        sock_timeout = max(float(timeout), DOH_TIMEOUT_SEC + 1.0) if verify_upstream else float(timeout)
         for attempt in range(attempts):
             sock: Optional[socket.socket] = None
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.settimeout(float(timeout))
+                sock.settimeout(sock_timeout)
 
                 tx_id = random.randint(1, 65534)
                 probe_local = build_dns_query_packet("doubleclick.net", qtype=1, tx_id=tx_id)
@@ -4918,24 +5381,26 @@ class EventHorizonDnsService:
                             f"(erwartet 0/NOERROR) — Ursache: {cause}"
                         )
                         if attempt + 1 < attempts and err_cls == "network_timeout":
-                            time.sleep(random.uniform(0.12, 0.28))
+                            time.sleep(random.uniform(0.08, 0.16))
                             continue
                         return False, last_err
+                    self.recovery._ipv6_loopback_ready = self._probe_ipv6_loopback_listener(timeout=1.2)
                     return True, f"Lokaler Listener & Upstream (example.com -> RCODE=0) auf {self.bind_host}:{self.bind_port} OK."
 
+                self.recovery._ipv6_loopback_ready = self._probe_ipv6_loopback_listener(timeout=1.2)
                 return True, f"Lokaler DNS-Listener auf {self.bind_host}:{self.bind_port} reagiert."
             except (socket.timeout, TimeoutError) as exc:
                 cause = getattr(self.upstream, "last_error", "")
                 extra = f" (Upstream: {cause})" if cause else ""
-                last_err = f"[network_timeout] {type(exc).__name__}: {exc}{extra}"
+                last_err = f"[network_timeout] [UDP -> {self.bind_host}:{self.bind_port} | IPv4] {type(exc).__name__}: {exc}{extra}"
                 if attempt + 1 < attempts:
-                    time.sleep(random.uniform(0.12, 0.28))
+                    time.sleep(random.uniform(0.08, 0.16))
                     continue
                 return False, last_err
             except Exception as exc:
                 cause = getattr(self.upstream, "last_error", "")
                 extra = f" (Upstream: {cause})" if cause else ""
-                raw_msg = f"{type(exc).__name__}: {exc}{extra}"
+                raw_msg = f"[{self.bind_host}:{self.bind_port} | IPv4] {type(exc).__name__}: {exc}{extra}"
                 return False, f"[{classify_dns_error(raw_msg)}] {raw_msg}"
             finally:
                 if sock is not None:
@@ -4943,10 +5408,16 @@ class EventHorizonDnsService:
                         sock.close()
                     except Exception:
                         pass
-        return False, last_err or "[network_timeout] Pre-Flight-DNS-Timeout."
+        return False, last_err or f"[network_timeout] [UDP -> {self.bind_host}:{self.bind_port} | IPv4] Pre-Flight-DNS-Timeout."
 
     def stop(self, restore_dns: bool = True) -> Tuple[bool, str]:
-        # 1) Stop-Signal SOFORT setzen & Upstream-Sockets abbrechen (verhindert alle Zombie-Threads/Logs)
+        # FIX 3.4: ZUERST Original-DNS wiederherstellen, SOLANGE der lokale DNS-Socket noch laeuft/gebunden ist!
+        restore_msg = ""
+        if restore_dns and self.recovery.has_active_backup():
+            _, r_msg = self.recovery.restore_dns_from_backup()
+            restore_msg = f" | {r_msg}"
+
+        # Danach Stop-Signal setzen & Upstream-Sockets abbrechen (eliminiert Zombie-Threads/Logs)
         self._stop_event.set()
         try:
             if hasattr(self.upstream, "cancel_and_close"):
@@ -4990,11 +5461,6 @@ class EventHorizonDnsService:
                 pass
 
         self.ai.online_model.save()
-
-        restore_msg = ""
-        if restore_dns and self.recovery.has_active_backup():
-            _, r_msg = self.recovery.restore_dns_from_backup()
-            restore_msg = f" | {r_msg}"
 
         if was_running:
             self._log("info", f"Event Horizon DNS-Filter gestoppt{restore_msg}")

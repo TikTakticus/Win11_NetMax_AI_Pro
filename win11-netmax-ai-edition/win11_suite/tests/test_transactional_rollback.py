@@ -384,15 +384,17 @@ class TestHealthCheckDeadMansSwitchAndEmergencyScript(unittest.TestCase):
 
     def test_probe_gateway_reachable_uses_icmp_arp_tcp80_443_and_never_tcp53(self) -> None:
         # 1) Erfolg ueber ICMP
-        fake_ok = mock.Mock(returncode=0, stdout="Reply", stderr="")
-        with mock.patch.object(tr.subprocess, "run", return_value=fake_ok):
+        fake_proc_ok = mock.MagicMock(pid=4321, returncode=0)
+        fake_proc_ok.communicate.return_value = ("Reply", "")
+        with mock.patch.object(tr.subprocess, "Popen", return_value=fake_proc_ok):
             ok, det = tr.probe_gateway_reachable("192.168.178.1", timeout_sec=2.0)
         self.assertTrue(ok)
         self.assertIn("ICMP", det)
 
         # 2) ICMP schlaegt fehl -> Fallback auf ARP/Neighbor via run_ps_fn
-        fake_fail = mock.Mock(returncode=1, stdout="", stderr="")
-        with mock.patch.object(tr.subprocess, "run", return_value=fake_fail):
+        fake_proc_fail = mock.MagicMock(pid=4322, returncode=1)
+        fake_proc_fail.communicate.return_value = ("", "")
+        with mock.patch.object(tr.subprocess, "Popen", return_value=fake_proc_fail):
             ok_arp, det_arp = tr.probe_gateway_reachable(
                 "192.168.178.1",
                 timeout_sec=2.0,
@@ -409,7 +411,7 @@ class TestHealthCheckDeadMansSwitchAndEmergencyScript(unittest.TestCase):
             return False, f"TCP {host}:{port} timeout"
 
         with (
-            mock.patch.object(tr.subprocess, "run", return_value=fake_fail),
+            mock.patch.object(tr.subprocess, "Popen", return_value=fake_proc_fail),
             mock.patch.object(tr, "probe_tcp_socket", side_effect=fake_tcp),
         ):
             ok_none, _det_none = tr.probe_gateway_reachable(

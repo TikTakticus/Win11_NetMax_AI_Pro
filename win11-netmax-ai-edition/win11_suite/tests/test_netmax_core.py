@@ -538,18 +538,35 @@ class TestReadonlySystemScan(unittest.TestCase):
             self.assertEqual(by_key["backup"].status, "OK")
 
     def test_run_cmd_sets_utf8_and_platform_creationflags(self) -> None:
-        fake_completed = mock.Mock(returncode=0, stdout="ok", stderr="")
-        with mock.patch.object(app.subprocess, "run", return_value=fake_completed) as mock_run:
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate.return_value = ("ok", "")
+        with mock.patch.object(app.subprocess, "Popen", return_value=fake_proc) as mock_popen:
             rc, out, err = app.run_cmd(["dummy_tool", "--version"], timeout=5)
             self.assertEqual((rc, out, err), (0, "ok", ""))
-            _, kwargs = mock_run.call_args
+            _, kwargs = mock_popen.call_args
             self.assertEqual(kwargs["encoding"], "utf-8")
             self.assertEqual(kwargs["errors"], "replace")
-            self.assertEqual(kwargs["timeout"], 5)
+            fake_proc.communicate.assert_called_once_with(timeout=5)
             if sys.platform == "win32":
                 self.assertIn("creationflags", kwargs)
             else:
                 self.assertNotIn("creationflags", kwargs)
+
+        # TimeoutExpired muss Prozessbaum beenden (taskkill /F /T /PID unter Windows + proc.kill()) und rc=124 liefern
+        hanging_proc = mock.MagicMock()
+        hanging_proc.pid = 42424
+        hanging_proc.communicate.side_effect = [app.subprocess.TimeoutExpired(cmd=["dummy"], timeout=5), ("", "")]
+        with (
+            mock.patch.object(app.subprocess, "Popen", return_value=hanging_proc),
+            mock.patch.object(app.sys, "platform", "win32"),
+            mock.patch.object(app.subprocess, "run") as mock_tk,
+        ):
+            rc_to, _out_to, err_to = app.run_cmd(["dummy_tool", "--hang"], timeout=5)
+        self.assertEqual(rc_to, 124)
+        self.assertIn("Timeout", err_to)
+        hanging_proc.kill.assert_called_once()
+        self.assertEqual(mock_tk.call_args[0][0], ["taskkill", "/F", "/T", "/PID", "42424"])
 
 
 class TestWireGuardOfficialServiceSync(unittest.TestCase):
@@ -2007,13 +2024,14 @@ class TestLog4RegressionFixes(unittest.TestCase):
             engine = self._build_engine(tmpdir)
             fake_proc = mock.MagicMock()
             fake_proc.returncode = 0
-            fake_proc.stdout = (
-                b"Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)\r\n"
+            fake_proc.communicate.return_value = (
+                b"Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)\r\n",
+                b"",
             )
             with (
                 mock.patch.object(app, "is_windows", return_value=True),
                 mock.patch.object(app, "run_powershell", return_value=(1, "", "CIM unavailable")),
-                mock.patch.object(app.subprocess, "run", return_value=fake_proc) as mock_sub,
+                mock.patch.object(app.subprocess, "Popen", return_value=fake_proc) as mock_sub,
             ):
                 guid, name = engine.get_active_power_scheme()
             self.assertEqual(guid, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
@@ -4069,8 +4087,304 @@ class TestLog1120TargetedFixes1To4(unittest.TestCase):
                 engine.logger.close()
 
 
+class TestV240SymbiontAndConcurrencyFixes(unittest.TestCase):
+    """v2.4.0 Verifikation: Live DPAPI Tunnel-DNS/IPv4-Only, Step 8 Teil-Erfolg, Watchdog Edge-Triggering & Parallel-Click Stress Test."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "v240_test.log")
+        self.addCleanup(logger.close)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
+
+    def test_fix1_live_dpapi_tunnel_dns_and_ipv4_only_wired_into_event_horizon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            dpapi_conf = Path(tmpdir) / "wg-NL-FREE-92.conf.dpapi"
+            dpapi_conf.write_bytes(b"DPAPI")
+            tunnel = app.TunnelInfo(
+                name="wg-NL-FREE-92",
+                service_name="WireGuardTunnel$wg-NL-FREE-92",
+                service_exists=True,
+                service_status="Running",
+                wintun_up=True,
+                live_mtu=1380,
+                conf_path=dpapi_conf,
+                is_official=True,
+                is_dpapi=True,
+                dns="",
+                management_mode="live_only_managed",
+            )
+            nic_eth = {"Name": "Ethernet", "Gateway": "192.168.178.1"}
+
+            def _fake_ps(script: str, timeout: int = 8) -> tuple[int, str, str]:
+                if "Get-DnsClientServerAddress" in script and "-AddressFamily IPv4" in script:
+                    return (0, '["10.2.0.1"]', "")
+                if "Get-NetRoute" in script and "DestinationPrefix" in script:
+                    return (0, "IPV4_ONLY", "")
+                return (0, "", "")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(app, "is_windows", return_value=True))
+                stack.enter_context(mock.patch.object(app, "is_admin", return_value=True))
+                stack.enter_context(mock.patch.object(app, "run_powershell", side_effect=_fake_ps))
+                stack.enter_context(mock.patch.object(engine, "detect_physical_nic", return_value=nic_eth))
+                stack.enter_context(mock.patch.object(engine, "detect_default_gateway", return_value="192.168.178.1"))
+                stack.enter_context(mock.patch.object(engine, "get_selected_tunnel", return_value=tunnel))
+                stack.enter_context(mock.patch.object(engine.event_horizon.recovery, "heal_stale_loopback_dns", return_value=(True, "OK")))
+                stack.enter_context(mock.patch.object(engine.tx_rollback, "create_verified_preflight_snapshot", return_value=(mock.MagicMock(tx_id="tx1"), Path(tmpdir) / "s.json", "")))
+                stack.enter_context(mock.patch.object(engine.event_horizon, "start_with_fail_open", return_value=(True, "Fail-Open", {"mode": "fail_open_system_dns"})))
+                ok, mode = engine.start_event_horizon_transaction(lan_only=False)
+
+            self.assertTrue(ok)
+            self.assertEqual(mode, "fail_open_system_dns")
+            self.assertEqual(engine.event_horizon.upstream.wireguard_dns_ip, "10.2.0.1")
+            self.assertTrue(engine.event_horizon.upstream.force_ipv4)
+
+    def test_fix2_step8_partial_success_when_vpn_online_and_eh_fail_open_never_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            snap_file = Path(tmpdir) / "tx_partial.json"
+            snap_file.write_text("{}", encoding="utf-8")
+            t_active = app.TunnelInfo(
+                name="wg-NL-FREE-92",
+                service_name="WireGuardTunnel$wg-NL-FREE-92",
+                service_exists=True,
+                service_status="Running",
+                wintun_up=True,
+                live_mtu=1380,
+                is_official=True,
+                is_dpapi=True,
+                management_mode="live_only_managed",
+            )
+            pmtud_1460 = app.PmtudResult(
+                target_host="1.1.1.1",
+                used_fallback=False,
+                max_payload=1432,
+                path_mtu=1460,
+                link_classification="Kabel / DS-Lite",
+                overhead_bytes=80,
+                overhead_reason="WireGuard/IPv6",
+                optimal_tunnel_mtu=1380,
+                formula_text="1460 -> 1380",
+                measured_live=True,
+                probes_count=6,
+            )
+            rep_1380 = app.build_scientific_report(
+                source_label="wg-NL-FREE-92",
+                conf_text="",
+                conf_path=None,
+                tunnel_name="wg-NL-FREE-92",
+                is_dpapi_only=True,
+                live_mtu=1380,
+                pmtud=pmtud_1460,
+                endpoint_latency=app.LatencyStats(host="1.1.1.1", sent=4, received=4, loss_pct=0.0, avg_ms=35.0),
+                dns_checks=[],
+                dns_leak_warning="",
+                live_model=None,
+            )
+            nic_eth = {
+                "Name": "Ethernet",
+                "Description": "Realtek PCIe 2.5GbE",
+                "ConnType": "Ethernet (LAN)",
+                "LinkSpeed": "1 Gbps",
+                "Gateway": "192.168.178.1",
+                "Ipv6": True,
+            }
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(app, "is_windows", return_value=True))
+                stack.enter_context(mock.patch.object(app, "is_admin", return_value=True))
+                stack.enter_context(mock.patch.object(engine.event_horizon.recovery, "heal_stale_loopback_dns", return_value=(True, "OK")))
+                stack.enter_context(mock.patch.object(engine, "detect_physical_nic", return_value=nic_eth))
+                mock_disc = stack.enter_context(mock.patch.object(engine, "discover_tunnels", return_value=[t_active]))
+                stack.enter_context(mock.patch.object(engine, "_get_gateway_mac", return_value="aa:bb:cc:dd:ee:ff"))
+                stack.enter_context(mock.patch.object(engine, "_get_physical_ipv6_addresses", return_value=[]))
+                stack.enter_context(mock.patch.object(engine, "get_adapter_dns_servers", return_value=[]))
+                stack.enter_context(mock.patch.object(engine, "run_stage4_gateway_test", return_value=(True, "192.168.178.1")))
+                stack.enter_context(mock.patch.object(engine, "analyze_wireguard_config", return_value=rep_1380))
+                stack.enter_context(mock.patch.object(engine, "check_home_lan_self_loopback", return_value=(False, "")))
+                stack.enter_context(mock.patch.object(engine, "create_state_backup_snapshot", return_value=snap_file))
+                stack.enter_context(mock.patch.object(engine, "run_stage1_max_power", return_value=True))
+                stack.enter_context(mock.patch.object(engine, "run_stage2_nic_tuning", return_value=nic_eth))
+                stack.enter_context(mock.patch.object(engine, "run_stage3_firewall", return_value=True))
+                stack.enter_context(mock.patch.object(engine, "start_or_restart_tunnel", return_value=True))
+                stack.enter_context(mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "OK")))
+                stack.enter_context(mock.patch.object(engine, "start_event_horizon_transaction", return_value=(True, "fail_open_system_dns")))
+                stack.enter_context(mock.patch.object(engine, "_probe_live_internet_with_latency", return_value=(True, 35, True, "TCP=OK (1.1.1.1:443, 35 ms) | DNS=OK")))
+                stack.enter_context(mock.patch.object(engine, "refresh_external_ip", return_value="198.51.100.42"))
+                mock_rb = stack.enter_context(mock.patch.object(engine.tx_rollback, "rollback_from_snapshot"))
+                mock_q = stack.enter_context(mock.patch.object(engine, "quarantine_and_rollback_dead_tunnel"))
+                res = engine.coordinator.run_pipeline(trigger_source="vpn_online_eh_failopen")
+
+            self.assertTrue(res.ok)
+            self.assertEqual(res.status, "verified")
+            self.assertEqual(res.dns_mode, "fail_open_system_dns")
+            mock_rb.assert_not_called()
+            mock_q.assert_not_called()
+            assert res.context is not None
+            self.assertEqual(res.context.wireguard_ui_state, app.WireGuardUiState.PARTIAL_VPN_ONLINE_EH_FAILOPEN)
+            self.assertIn("TEIL-ERFOLG (VPN AKTIV & ONLINE | Event Horizon: Fail-Open / System-DNS)", res.summary_lines[2])
+            self.assertIn("Dienst: Running", res.summary_lines[2])
+            self.assertIn("Event Horizon: Fail-Open / System-DNS", res.summary_lines[3])
+            self.assertNotIn("GESTOPPT (AUTO-ROLLBACK", "\n".join(res.summary_lines))
+            self.assertGreaterEqual(mock_disc.call_count, 2)
+
+    def test_fix4_watchdog_passive_mode_edge_triggered_no_log_spam(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            engine.config.set("watchdog_auto_reconnect", False)
+            valid_conf = Path(tmpdir) / "wg_valid.conf"
+            valid_conf.write_text(
+                "[Interface]\nPrivateKey = " + ("A" * 43 + "=") + "\n\n[Peer]\nPublicKey = "
+                + ("B" * 43 + "=") + "\nEndpoint = 203.0.113.10:51820\nAllowedIPs = 0.0.0.0/0\n",
+                encoding="utf-8",
+            )
+            stopped_tunnel = app.TunnelInfo(
+                name="wg_valid",
+                service_name="WireGuardTunnel$wg_valid",
+                service_exists=True,
+                service_status="Stopped",
+                wintun_up=False,
+                conf_path=valid_conf,
+            )
+            healthy_tunnel = app.TunnelInfo(
+                name="wg_valid",
+                service_name="WireGuardTunnel$wg_valid",
+                service_exists=True,
+                service_status="Running",
+                wintun_up=True,
+                live_mtu=1380,
+                conf_path=valid_conf,
+            )
+
+            with (
+                mock.patch.object(app, "icmp_ping", return_value=(False, None)),
+                mock.patch.object(engine, "_tcp_connect_probe", return_value=False),
+            ):
+                with mock.patch.object(engine, "get_selected_tunnel", return_value=stopped_tunnel):
+                    for _ in range(5):
+                        engine.watchdog_tick()
+
+                # Zwischenzeitliche Erholung setzt den Edge-Trigger sauber zurueck
+                with (
+                    mock.patch.object(engine, "get_selected_tunnel", return_value=healthy_tunnel),
+                    mock.patch.object(app, "icmp_ping", return_value=(True, 12)),
+                ):
+                    engine.watchdog_tick()
+
+                # Erneutes Stoppen -> genau 1x erneut loggen (kein Dauer-Spam)
+                with mock.patch.object(engine, "get_selected_tunnel", return_value=stopped_tunnel):
+                    for _ in range(3):
+                        engine.watchdog_tick()
+
+            engine.logger.close()
+            log_text = engine.logger.log_path.read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("Passiver Hinweis-Modus (watchdog_auto_reconnect=AUS)"), 2)
+            self.assertEqual(log_text.count("Verbindungsprüfung fehlgeschlagen (2/2)"), 2)
+
+    def test_fix3_parallel_click_stress_test_single_writer_and_nonblocking_watchers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                in_flight = 0
+                max_in_flight = 0
+                executed = 0
+                rejected = 0
+                wd_skipped = 0
+                stat_lock = app.threading.Lock()
+                gate_started = app.threading.Event()
+                gate_release = app.threading.Event()
+
+                def _slow_writer_op() -> None:
+                    nonlocal in_flight, max_in_flight, executed
+                    with stat_lock:
+                        in_flight += 1
+                        max_in_flight = max(max_in_flight, in_flight)
+                    gate_started.set()
+                    gate_release.wait(timeout=2.0)
+                    with stat_lock:
+                        executed += 1
+                        in_flight -= 1
+
+                # 1) Erster Klick startet Single-Writer-Operation
+                accepted_first = engine.op_queue.enqueue("stress_first", _slow_writer_op, drop_if_busy=True)
+                self.assertTrue(accepted_first)
+                self.assertTrue(gate_started.wait(timeout=1.5))
+
+                # 2) Paralleler Doppelklick-/Multi-Thread-Stresstest + Watchdog waehrend aktiver Operation
+                barrier = app.threading.Barrier(12)
+
+                def _hammer(idx: int) -> None:
+                    nonlocal rejected, wd_skipped
+                    barrier.wait(timeout=2.0)
+                    if idx % 3 == 0:
+                        # Hintergrund-Watchdog darf niemals blockieren
+                        t0 = app.time.monotonic()
+                        engine.watchdog_tick()
+                        self.assertLess(app.time.monotonic() - t0, 0.25)
+                        with stat_lock:
+                            wd_skipped += 1
+                    else:
+                        ok_enq = engine.op_queue.enqueue(
+                            f"stress_click_{idx}",
+                            _slow_writer_op,
+                            drop_if_busy=True,
+                        )
+                        if not ok_enq:
+                            with stat_lock:
+                                rejected += 1
+
+                threads = [app.threading.Thread(target=_hammer, args=(i,)) for i in range(12)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=2.5)
+
+                gate_release.set()
+                engine.op_queue.stop(timeout_sec=1.5)
+
+                self.assertEqual(max_in_flight, 1)
+                self.assertEqual(executed, 1)
+                self.assertEqual(rejected, 8)
+                self.assertEqual(wd_skipped, 4)
+
+                # 3) _on_eh_upstream_changed blockiert UI-Main-Thread niemals mit discover_tunnels()
+                fake_app = app.NetMaxDashboardApp.__new__(app.NetMaxDashboardApp)
+                fake_app.engine = engine
+                fake_app.config = engine.config
+                fake_app._eh_ui_refresh_pending = False
+                fake_app._is_closing = False
+                engine.op_queue = app.OperationQueue(engine.op_lock, logger=engine.logger)
+                engine.state.tunnels = [
+                    app.TunnelInfo(
+                        name="wg-NL-FREE-92",
+                        service_name="WireGuardTunnel$wg-NL-FREE-92",
+                        service_exists=True,
+                        service_status="Running",
+                        dns="10.2.0.1",
+                    )
+                ]
+                with (
+                    mock.patch.object(engine, "discover_tunnels", side_effect=AssertionError("UI thread blocked!")) as mock_disc_ui,
+                    mock.patch.object(fake_app, "_update_event_horizon_ui"),
+                    mock.patch.object(fake_app, "_schedule_ui"),
+                ):
+                    app.NetMaxDashboardApp._on_eh_upstream_changed(
+                        fake_app,
+                        app.EH_UPSTREAM_LABELS[app.UpstreamProvider.QUAD9_DOH],
+                    )
+                mock_disc_ui.assert_not_called()
+                engine.op_queue.stop(timeout_sec=1.0)
+            finally:
+                engine.logger.close()
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

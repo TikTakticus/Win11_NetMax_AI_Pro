@@ -638,29 +638,64 @@ def find_system_tool(tool_name: str) -> Optional[Path]:
     return None
 
 
+def _terminate_process_tree(proc: Any) -> None:
+    """Beendet einen haengenden Subprocess inkl. vollstaendigem Kindprozess-Baum (Anti-WMI/NetCfg-Lock)."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32" and pid:
+        try:
+            tk_kw: Dict[str, Any] = {
+                "capture_output": True,
+                "timeout": 3,
+                "shell": False,
+                "check": False,
+            }
+            c_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if c_no_win:
+                tk_kw["creationflags"] = c_no_win
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], **tk_kw)
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.communicate(timeout=1.5)
+    except Exception:
+        pass
+
+
 def run_cmd(
     args: List[str],
-    timeout: int = 30,
+    timeout: int = 12,
 ) -> Tuple[int, str, str]:
-    """Führt Systembefehle unter Windows mit CREATE_NO_WINDOW, UTF-8 und Timeout aus."""
-    run_kwargs: Dict[str, Any] = {
-        "capture_output": True,
+    """Führt Systembefehle unter Windows mit CREATE_NO_WINDOW, UTF-8, hartem Timeout (<= 15s) und Prozessbaum-Cleanup aus."""
+    eff_timeout = max(1, min(int(timeout or 12), 15))
+    popen_kwargs: Dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "stdin": subprocess.DEVNULL,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
-        "timeout": timeout,
         "shell": False,
     }
     if sys.platform == "win32":
-        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc: Optional[subprocess.Popen[str]] = None
     try:
-        completed = subprocess.run(args, **run_kwargs)
-        return completed.returncode, completed.stdout.strip(), completed.stderr.strip()
+        proc = subprocess.Popen(args, **popen_kwargs)
+        out_s, err_s = proc.communicate(timeout=eff_timeout)
+        return int(proc.returncode or 0), (out_s or "").strip(), (err_s or "").strip()
     except subprocess.TimeoutExpired:
-        return 124, "", f"Timeout nach {timeout}s: {' '.join(args[:3])}"
+        _terminate_process_tree(proc)
+        return 124, "", f"Timeout nach {eff_timeout}s: {' '.join(args[:3])}"
     except FileNotFoundError:
         return 127, "", f"Programm nicht gefunden: {args[0]}"
     except Exception as exc:
+        _terminate_process_tree(proc)
         return 1, "", str(exc)
 
 
@@ -694,12 +729,13 @@ def strip_powershell_clixml_progress(stderr: str) -> str:
     return "\n".join(line for line in cleaned_lines if line).strip()
 
 
-def run_powershell(script: str, timeout: int = 45) -> Tuple[int, str, str]:
+def run_powershell(script: str, timeout: int = 15) -> Tuple[int, str, str]:
     """
     Führt PowerShell mit -NoProfile -NonInteractive -ExecutionPolicy Bypass,
-    unterdrücktem Progress-Stream ($ProgressPreference = 'SilentlyContinue') und
-    expliziter UTF-8-Ausgabekodierung über -EncodedCommand (UTF-16LE Base64) aus.
+    unterdrücktem Progress-Stream ($ProgressPreference = 'SilentlyContinue'),
+    hartem Timeout (<= 15s) und expliziter UTF-8-Ausgabekodierung über -EncodedCommand (UTF-16LE Base64) aus.
     """
+    eff_timeout = max(2, min(int(timeout or 15), 15))
     ps_exe = find_system_tool("powershell.exe")
     ps_cmd = str(ps_exe) if ps_exe else "powershell.exe"
     wrapped = (
@@ -720,7 +756,7 @@ def run_powershell(script: str, timeout: int = 45) -> Tuple[int, str, str]:
             "-EncodedCommand",
             encoded,
         ],
-        timeout=timeout,
+        timeout=eff_timeout,
     )
     return rc, out, strip_powershell_clixml_progress(err)
 
@@ -990,6 +1026,175 @@ class OperationLock:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.release()
+
+
+class OperationQueue:
+    """
+    Zentrale Single-Writer-Command-Queue (genau 1 Worker-Thread + 1 zentraler OperationLock RLock).
+    Serialisiert saemtliche mutierenden System-/Netzwerkoperationen ohne verschachtelte Multi-Locks,
+    bietet Button-Debouncing & non-blocking Busy-Rejection fuer die GUI.
+    """
+
+    def __init__(self, op_lock: OperationLock, logger: Optional[AppLogger] = None) -> None:
+        self._op_lock = op_lock
+        self._logger = logger
+        self._queue: "queue.Queue[Optional[Tuple[str, Callable[[], Any], Optional[Callable[[Any, Optional[BaseException]], None]], Optional[threading.Event], Optional[Dict[str, Any]]]]]" = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._worker: Optional[threading.Thread] = None
+        self._worker_tid: Optional[int] = None
+        self._active_task: str = ""
+        self._pending_count: int = 0
+        self._shutting_down: bool = False
+        self._last_debounce_ts: Dict[str, float] = {}
+
+    def _ensure_worker(self) -> None:
+        with self._state_lock:
+            if self._shutting_down:
+                return
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._worker_loop,
+                    daemon=True,
+                    name="NetMaxOperationWorker",
+                )
+                self._worker.start()
+
+    def _worker_loop(self) -> None:
+        tid = threading.get_ident()
+        with self._state_lock:
+            self._worker_tid = tid
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    self._queue.task_done()
+                    break
+                op_name, fn, on_done, done_ev, result_box = item
+                with self._state_lock:
+                    self._active_task = op_name
+                res: Any = None
+                err: Optional[BaseException] = None
+                try:
+                    self._op_lock.acquire(blocking=True, op_name=f"queue:{op_name}")
+                    try:
+                        res = fn()
+                    finally:
+                        self._op_lock.release()
+                except BaseException as exc:
+                    err = exc
+                    if self._logger is not None:
+                        tb_clean = sanitize_log_text(traceback.format_exc()).strip()
+                        self._logger.error(
+                            f"Unerwarteter Fehler in '{op_name}' ({type(exc).__name__}): {exc!r}\n{tb_clean}"
+                        )
+                finally:
+                    with self._state_lock:
+                        self._active_task = ""
+                        if self._pending_count > 0:
+                            self._pending_count -= 1
+                    if result_box is not None:
+                        result_box["result"] = res
+                        result_box["error"] = err
+                    if done_ev is not None:
+                        done_ev.set()
+                    if on_done is not None:
+                        try:
+                            on_done(res, err)
+                        except Exception:
+                            pass
+                    self._queue.task_done()
+        finally:
+            with self._state_lock:
+                if self._worker_tid == tid:
+                    self._worker_tid = None
+
+    def is_current_worker_thread(self) -> bool:
+        tid = threading.get_ident()
+        with self._state_lock:
+            return self._worker_tid is not None and self._worker_tid == tid
+
+    def is_busy(self) -> bool:
+        with self._state_lock:
+            if self._active_task or self._pending_count > 0:
+                return True
+        return self._op_lock.locked()
+
+    def pending_count(self) -> int:
+        with self._state_lock:
+            return self._pending_count
+
+    def active_task(self) -> str:
+        with self._state_lock:
+            return self._active_task or self._op_lock.active_operation
+
+    def enqueue(
+        self,
+        op_name: str,
+        fn: Callable[[], Any],
+        *,
+        drop_if_busy: bool = True,
+        debounce_sec: float = 0.0,
+        debounce_key: str = "",
+        on_busy: Optional[Callable[[], None]] = None,
+        on_done: Optional[Callable[[Any, Optional[BaseException]], None]] = None,
+    ) -> bool:
+        now = time.monotonic()
+        d_key = debounce_key or op_name
+        rejected_busy = False
+        with self._state_lock:
+            if self._shutting_down:
+                return False
+            if debounce_sec > 0.0:
+                prev = self._last_debounce_ts.get(d_key, 0.0)
+                if (now - prev) < debounce_sec:
+                    return False
+            if drop_if_busy and (self._active_task or self._pending_count > 0 or self._op_lock.locked()):
+                rejected_busy = True
+            else:
+                self._last_debounce_ts[d_key] = now
+                self._pending_count += 1
+        if rejected_busy:
+            if on_busy is not None:
+                try:
+                    on_busy()
+                except Exception:
+                    pass
+            return False
+        self._ensure_worker()
+        self._queue.put((op_name, fn, on_done, None, None))
+        return True
+
+    def submit_and_wait(
+        self,
+        op_name: str,
+        fn: Callable[[], Any],
+        timeout: Optional[float] = None,
+    ) -> Any:
+        if self.is_current_worker_thread():
+            return fn()
+        done_ev = threading.Event()
+        result_box: Dict[str, Any] = {}
+        with self._state_lock:
+            if self._shutting_down:
+                raise RuntimeError("OperationQueue faehrt herunter")
+            self._pending_count += 1
+        self._ensure_worker()
+        self._queue.put((op_name, fn, None, done_ev, result_box))
+        if not done_ev.wait(timeout=timeout):
+            raise TimeoutError(f"Operation '{op_name}' hat das Warte-Limit ueberschritten")
+        if result_box.get("error") is not None:
+            raise result_box["error"]
+        return result_box.get("result")
+
+    def stop(self, timeout_sec: float = 1.5) -> None:
+        with self._state_lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
+            worker = self._worker
+        if worker is not None and worker.is_alive():
+            self._queue.put(None)
+            worker.join(timeout=max(0.1, timeout_sec))
 
 
 # Bekannte Fremd-VPN-Client-Praefixe (z. B. Malwarebytes Privacy 'mbvpn', Mullvad, NordLynx, etc.),
@@ -3622,9 +3827,10 @@ class TunnelPlanAction(Enum):
 
 
 class WireGuardUiState(Enum):
-    """Exakte 5-Zustands-Single-Source-of-Truth-Maschine fuer die UI (kein vages 'Bereit')."""
+    """Eindeutige Single-Source-of-Truth-Zustandsmaschine fuer die UI (inkl. Teil-Erfolg bei EH Fail-Open)."""
 
     ACTIVE_ONLINE = "AKTIV & ONLINE"
+    PARTIAL_VPN_ONLINE_EH_FAILOPEN = "TEIL-ERFOLG (VPN AKTIV & ONLINE | Event Horizon: Fail-Open / System-DNS)"
     ACTIVE_NO_HANDSHAKE = "AKTIV (KEIN HANDSHAKE / PRÜFEN)"
     PAUSED_HOME_SHIELD = "PAUSIERT (HEIMNETZ-SCHUTZ)"
     STOPPED_AUTO_ROLLBACK = "GESTOPPT (AUTO-ROLLBACK: KEIN INTERNET IM TUNNEL)"
@@ -3633,7 +3839,7 @@ class WireGuardUiState(Enum):
 
 def reason_for_ui_state(ui_state: WireGuardUiState) -> str:
     """Bildet WireGuardUiState eindeutig auf wg_state_reason ab."""
-    if ui_state == WireGuardUiState.ACTIVE_ONLINE:
+    if ui_state in (WireGuardUiState.ACTIVE_ONLINE, WireGuardUiState.PARTIAL_VPN_ONLINE_EH_FAILOPEN):
         return "VERIFIED_ONLINE"
     if ui_state == WireGuardUiState.PAUSED_HOME_SHIELD:
         return "HOME_LOOPBACK_PAUSED"
@@ -3946,6 +4152,8 @@ class SystemCoordinator:
         if ctx.event_horizon_active:
             eh_scope = (ctx.event_horizon_adapter_label or ctx.nic_name or "Ethernet").strip()
             eh_lbl = f"Aktiv ({eh_scope})" if eh_scope else "Aktiv"
+        elif ctx.dns_mode == "fail_open_system_dns":
+            eh_lbl = "Fail-Open / System-DNS"
         else:
             eh_lbl = "Inaktiv"
 
@@ -3985,7 +4193,37 @@ class SystemCoordinator:
             ctx.tunnel_latency_ms = None
             ctx.live_tunnel_mtu = None
 
+    def _refresh_live_tunnel_service_status_for_summary(self, ctx: SystemContext) -> None:
+        """FIX 2: Fragt vor Ausgabe jeder [ERGEBNIS]-Zusammenfassung den realen Windows-Dienststatus des Tunnels live ab."""
+        t_name = (ctx.tunnel_name or "").strip()
+        if not t_name or not is_windows():
+            return
+        try:
+            live_tunnels = self.engine.discover_tunnels()
+            match_t = next((t for t in live_tunnels if t.name.casefold() == t_name.casefold()), None)
+            if match_t is not None:
+                ctx.service_status = match_t.service_status or ("Running" if is_tunnel_active(match_t) else "Stopped")
+                if ctx.service_status == "Running" and match_t.live_mtu:
+                    ctx.live_tunnel_mtu = match_t.live_mtu
+                elif ctx.service_status != "Running":
+                    ctx.live_tunnel_mtu = None
+                return
+        except Exception:
+            pass
+        try:
+            svc_name = f"WireGuardTunnel${t_name}"
+            rc_sc, out_sc, _ = run_cmd(["sc.exe", "query", svc_name], timeout=8)
+            if rc_sc == 0 and out_sc:
+                upper_sc = out_sc.upper()
+                if "RUNNING" in upper_sc:
+                    ctx.service_status = "Running"
+                elif "STOPPED" in upper_sc:
+                    ctx.service_status = "Stopped"
+        except Exception:
+            pass
+
     def _emit_summary(self, ctx: SystemContext) -> List[str]:
+        self._refresh_live_tunnel_service_status_for_summary(ctx)
         lines = self.format_result_summary(ctx)
         ctx.summary_lines = lines
         for ln in lines:
@@ -4632,8 +4870,11 @@ class SystemCoordinator:
         # ------------------------------------------------------------------
         # SCHRITT 0: Isolation, exklusives Lock & Pause aller Hintergrund-Watcher
         # ------------------------------------------------------------------
-        if eng.op_lock.is_locked() or eng.op_lock.is_locked_by_other_thread() or not eng.op_lock.acquire(
-            blocking=False, op_name=f"pipeline:{trigger_source}"
+        in_op_queue = getattr(eng, "op_queue", None) is not None and eng.op_queue.is_current_worker_thread()
+        if (
+            eng.op_lock.is_locked_by_other_thread()
+            or (eng.op_lock.is_locked() and not in_op_queue)
+            or not eng.op_lock.acquire(blocking=False, op_name=f"pipeline:{trigger_source}")
         ):
             eng.logger.warn("[Schritt 0/8] Ein anderer Vorgang läuft bereits – paralleler Start abgelehnt.")
             return PipelineResult(ok=False, status="busy", phase_reached=0, step_reached=0, summary="busy", context=ctx)
@@ -4744,14 +4985,18 @@ class SystemCoordinator:
                 self.current_step = 8
                 self.current_phase = 6
                 active_tunnel = ctx.target_tunnel
-                overall_ok = bool(
+                tunnel_ok_or_unused = bool(
                     (
                         active_tunnel is None
                         or plan.tunnel_action in (TunnelPlanAction.SKIP_HOME_LOOPBACK, TunnelPlanAction.NO_TUNNEL, TunnelPlanAction.INVALID_CONFIG)
                         or tunnel_verified
                     )
                     and not tunnel_dead_rolled_back
-                    and (eh_ok or dns_mode in ("paused_port_conflict", "skipped"))
+                )
+                eh_fail_open = dns_mode == "fail_open_system_dns"
+                overall_ok = bool(
+                    tunnel_ok_or_unused
+                    and (eh_ok or eh_fail_open or dns_mode in ("paused_port_conflict", "skipped"))
                 )
 
                 if overall_ok:
@@ -4766,15 +5011,26 @@ class SystemCoordinator:
                     if active_tunnel is not None and plan.tunnel_action == TunnelPlanAction.ALLOW_START:
                         eng.intent_watchdog.mark_verified_online(active_tunnel.name, ctx.network_fingerprint)
 
-                    ui_lbl, ui_sev, ui_enum = resolve_wireguard_ui_status(
-                        tunnel=active_tunnel,
-                        intent_watchdog=eng.intent_watchdog,
-                        network_fingerprint=ctx.network_fingerprint,
-                        live_mtu=ctx.live_tunnel_mtu or plan.target_mtu,
-                        connectivity_diagnosis=("VERIFIED" if (plan.tunnel_action == TunnelPlanAction.ALLOW_START and tunnel_verified) else ""),
-                        ping_ok=ctx.tcp_ok,
-                        wg_state_reason=eng.state.wg_state_reason,
+                    vpn_online_with_eh_failopen = bool(
+                        eh_fail_open
+                        and active_tunnel is not None
+                        and plan.tunnel_action == TunnelPlanAction.ALLOW_START
+                        and tunnel_verified
                     )
+                    if vpn_online_with_eh_failopen:
+                        ui_enum = WireGuardUiState.PARTIAL_VPN_ONLINE_EH_FAILOPEN
+                        ui_lbl = ui_enum.value
+                        ui_sev = "WARN"
+                    else:
+                        ui_lbl, ui_sev, ui_enum = resolve_wireguard_ui_status(
+                            tunnel=active_tunnel,
+                            intent_watchdog=eng.intent_watchdog,
+                            network_fingerprint=ctx.network_fingerprint,
+                            live_mtu=ctx.live_tunnel_mtu or plan.target_mtu,
+                            connectivity_diagnosis=("VERIFIED" if (plan.tunnel_action == TunnelPlanAction.ALLOW_START and tunnel_verified) else ""),
+                            ping_ok=ctx.tcp_ok,
+                            wg_state_reason=eng.state.wg_state_reason,
+                        )
                     ctx.wireguard_ui_state = ui_enum
                     ctx.wireguard_status_label = ui_lbl
                     eng.state.wg_status = ui_sev
@@ -4797,10 +5053,16 @@ class SystemCoordinator:
                     self._run_final_live_internet_check(ctx, tunnel_active_and_verified=tunnel_active_now)
 
                     lines = self._emit_summary(ctx)
-                    eng.logger.ok(
-                        f"[Schritt 8/8] Symbiont-Pipeline BESTANDEN "
-                        f"(Tunnel={ctx.tunnel_name or '—'}, MTU={plan.target_mtu} B, DNS={dns_mode}, Memory='{ctx.network_fingerprint}')."
-                    )
+                    if vpn_online_with_eh_failopen:
+                        eng.logger.warn(
+                            f"[Schritt 8/8] {WireGuardUiState.PARTIAL_VPN_ONLINE_EH_FAILOPEN.value} "
+                            f"(Tunnel={ctx.tunnel_name or '—'}, MTU={plan.target_mtu} B, DNS={dns_mode}, Memory='{ctx.network_fingerprint}')."
+                        )
+                    else:
+                        eng.logger.ok(
+                            f"[Schritt 8/8] Symbiont-Pipeline BESTANDEN "
+                            f"(Tunnel={ctx.tunnel_name or '—'}, MTU={plan.target_mtu} B, DNS={dns_mode}, Memory='{ctx.network_fingerprint}')."
+                        )
                     return PipelineResult(
                         ok=True,
                         status="verified",
@@ -4811,7 +5073,11 @@ class SystemCoordinator:
                         dns_mode=dns_mode,
                         tunnel_name=ctx.tunnel_name,
                         effective_mtu=plan.target_mtu,
-                        summary="8-Schritt-Pipeline erfolgreich verifiziert.",
+                        summary=(
+                            WireGuardUiState.PARTIAL_VPN_ONLINE_EH_FAILOPEN.value
+                            if vpn_online_with_eh_failopen
+                            else "8-Schritt-Pipeline erfolgreich verifiziert."
+                        ),
                         context=ctx,
                         plan=plan,
                         summary_lines=lines,
@@ -4934,6 +5200,7 @@ class NetMaxEngine:
         self.config = config
         self.logger = logger
         self.op_lock = OperationLock()
+        self.op_queue = OperationQueue(self.op_lock, logger=self.logger)
         self.state = SystemState()
         self.last_scan: Optional[FirstRunScanResult] = None
         self._last_watchdog_restart = 0.0
@@ -4944,6 +5211,7 @@ class NetMaxEngine:
         self._handshake_hint_logged: bool = False
         self._warned_external_tunnels: Set[str] = set()
         self._active_watchdog_skips: Dict[str, str] = {}
+        self._active_watchdog_failure_logged: Dict[str, Tuple[int, bool]] = {}
         self._active_circuit_breaker_skips: Set[str] = set()
         self.network_memory = NetworkMemoryStore(self.config.path.parent / "network_memory.json")
         self.tx_rollback = TransactionalRollbackEngine(
@@ -5694,17 +5962,23 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
             except Exception:
                 pass
 
-        # Fallback ueber powercfg.exe mit sauberer OEM-Codepage-Dekodierung (Windows CP850/CP437)
+        # Fallback ueber powercfg.exe mit Popen, hartem Timeout, Prozessbaum-Cleanup und OEM-Codepage-Dekodierung
         try:
             pcfg_exe = find_system_tool("powercfg.exe")
-            proc = subprocess.run(
+            proc_p = subprocess.Popen(
                 [str(pcfg_exe) if pcfg_exe else "powercfg.exe", "/getactivescheme"],
-                capture_output=True,
-                timeout=10,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 shell=False,
                 creationflags=CREATE_NO_WINDOW,
             )
-            if proc.returncode != 0 or not proc.stdout:
+            try:
+                raw_out, _raw_err = proc_p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc_p)
+                return "", "Unbekannt"
+            if proc_p.returncode != 0 or not raw_out:
                 return "", "Unbekannt"
             oem_enc = "utf-8"
             try:
@@ -5713,7 +5987,7 @@ if ($result.Count -eq 0) { Write-Output '[]' } else { $result | ConvertTo-Json -
                     oem_enc = f"cp{cp_num}"
             except Exception:
                 oem_enc = "cp850"
-            out = proc.stdout.decode(oem_enc, errors="replace").strip()
+            out = raw_out.decode(oem_enc, errors="replace").strip()
         except Exception:
             rc, out, _ = run_cmd(["powercfg.exe", "/getactivescheme"], timeout=10)
             if rc != 0 or not out:
@@ -6493,11 +6767,14 @@ foreach ($n in $nics) {
             )
 
     def _reset_watchdog_skip_state(self, tunnel_name: str = "") -> None:
-        """Setzt den gemerkten Watchdog-Skip-Status bei Statuswechsel zurueck."""
+        """Setzt den gemerkten Watchdog-Skip- & Fehler-Hinweis-Status bei Statuswechsel zurueck."""
         if tunnel_name:
-            self._active_watchdog_skips.pop(tunnel_name.strip().casefold(), None)
+            norm = tunnel_name.strip().casefold()
+            self._active_watchdog_skips.pop(norm, None)
+            self._active_watchdog_failure_logged.pop(norm, None)
         else:
             self._active_watchdog_skips.clear()
+            self._active_watchdog_failure_logged.clear()
 
     @staticmethod
     def _format_single_line_ps_error(err: str) -> str:
@@ -6894,13 +7171,20 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
         self.config.set("tunnel_routing_cache", cache_map)
         return record
 
-    def get_adapter_dns_servers(self, interface_alias: str) -> List[str]:
-        """Liest aktuelle IPv4- & IPv6-DNS-Server (inkl. ULA fd..::...) eines Windows-Adapters rein lesend."""
+    def get_adapter_dns_servers(
+        self,
+        interface_alias: str,
+        address_family: Optional[str] = None,
+    ) -> List[str]:
+        """Liest aktuelle DNS-Server (optional gefiltert nach IPv4/IPv6) eines Windows-Adapters rein lesend."""
         alias = sanitize_win_str(interface_alias or "")
         if not alias or not is_windows():
             return []
+        af_arg = ""
+        if address_family in ("IPv4", "IPv6"):
+            af_arg = f" -AddressFamily {address_family}"
         ps = (
-            f"@(Get-DnsClientServerAddress -InterfaceAlias {ps_quote(alias)} -ErrorAction SilentlyContinue "
+            f"@(Get-DnsClientServerAddress -InterfaceAlias {ps_quote(alias)}{af_arg} -ErrorAction SilentlyContinue "
             "| ForEach-Object { $_.ServerAddresses } "
             "| ForEach-Object { ([string]$_ -replace '\\x00', '').Trim() } "
             "| Where-Object { $_ } | Select-Object -Unique) | ConvertTo-Json -Compress"
@@ -6919,6 +7203,84 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             except Exception:
                 pass
         return []
+
+    def detect_active_tunnel_dns_ipv4(self, tunnel_name: str) -> str:
+        """
+        FIX 1: Liest die aktive IPv4-Tunnel-DNS-IP live vom WireGuard-Interface aus
+        (entscheidend fuer .conf.dpapi-Profile), mit sicherem Fallback auf gespeicherte Tunnel-Metadaten.
+        """
+        clean = (tunnel_name or "").strip()
+        if not clean:
+            return ""
+        candidates: List[str] = []
+        if is_windows():
+            candidates.extend(self.get_adapter_dns_servers(clean, address_family="IPv4"))
+        if not candidates:
+            cached = self.get_tunnel_routing_metadata(clean)
+            if isinstance(cached.get("tunnel_dns"), list):
+                candidates.extend(str(x).strip() for x in cached["tunnel_dns"] if str(x).strip())
+            for t in (self.state.tunnels or []):
+                if t.name.casefold() == clean.casefold() and t.dns:
+                    candidates.extend(p.strip() for p in re.split(r"[,\s]+", t.dns) if p.strip())
+                    break
+        for cand in candidates:
+            try:
+                ip_obj = ipaddress.ip_address(cand)
+                if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_loopback and not ip_obj.is_unspecified:
+                    return str(ip_obj)
+            except ValueError:
+                continue
+        return ""
+
+    def is_active_tunnel_ipv4_only(self, tunnel_name: str) -> bool:
+        """
+        FIX 1: Prueft, ob ein aktiver WireGuard-Tunnel IPv4-only ist (keine globale IPv6-Default-Route ::/0).
+        Verhindert IPv6-Blackhole-Timeouts im Pre-Flight & Upstream-Client.
+        """
+        clean = sanitize_win_str((tunnel_name or "").strip())
+        if not clean:
+            return False
+        if is_windows():
+            ps = (
+                f"$r6 = @(Get-NetRoute -InterfaceAlias {ps_quote(clean)} -AddressFamily IPv6 -ErrorAction SilentlyContinue "
+                "| Where-Object { $_.DestinationPrefix -eq '::/0' }); "
+                f"$r4 = @(Get-NetRoute -InterfaceAlias {ps_quote(clean)} -AddressFamily IPv4 -ErrorAction SilentlyContinue "
+                "| Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' }); "
+                "if ($r6.Count -eq 0 -and $r4.Count -gt 0) { Write-Output 'IPV4_ONLY' } "
+                "elseif ($r6.Count -gt 0) { Write-Output 'DUAL_STACK' } "
+                "else { Write-Output 'UNKNOWN' }"
+            )
+            try:
+                rc, out, _ = run_powershell(ps, timeout=8)
+                if rc == 0 and out:
+                    verdict = out.strip().splitlines()[-1].strip().upper()
+                    if verdict == "IPV4_ONLY":
+                        return True
+                    if verdict == "DUAL_STACK":
+                        return False
+            except Exception:
+                pass
+        cached = self.get_tunnel_routing_metadata(clean)
+        allowed = cached.get("allowed_ips") if isinstance(cached.get("allowed_ips"), list) else []
+        if allowed:
+            has_v4_default = any(str(a).strip() == "0.0.0.0/0" for a in allowed)
+            has_v6_default = any(str(a).strip() == "::/0" for a in allowed)
+            if has_v4_default and not has_v6_default:
+                return True
+            if has_v6_default:
+                return False
+        for t in (self.state.tunnels or []):
+            if t.name.casefold() == clean.casefold():
+                has_v4 = any("0.0.0.0/0" in str(a) or "." in str(a) for a in (t.allowed_ips or []))
+                has_v6 = any("::/0" in str(a) for a in (t.allowed_ips or []))
+                if has_v4 and not has_v6:
+                    return True
+                if has_v6:
+                    return False
+                if t.address and ":" not in t.address:
+                    return True
+                break
+        return False
 
     def capture_live_tunnel_routing_metadata(
         self,
@@ -8786,6 +9148,7 @@ Write-Output 'SERVICE_STARTED'
 
             adapters: List[str] = []
             gw_ip = ""
+            active_wg_tunnel: Optional[TunnelInfo] = None
             if is_windows():
                 nic = self.detect_physical_nic()
                 if nic and nic.get("Name"):
@@ -8794,9 +9157,32 @@ Write-Output 'SERVICE_STARTED'
                 if gw_ip:
                     self.event_horizon.upstream.set_lan_dns_ip(gw_ip)
                 if not lan_only:
-                    tunnel = self.get_selected_tunnel(exclude_isolated=True)
-                    if tunnel and is_tunnel_active(tunnel):
-                        adapters.append(tunnel.name)
+                    active_wg_tunnel = self.get_selected_tunnel(exclude_isolated=True)
+                    if active_wg_tunnel and is_tunnel_active(active_wg_tunnel):
+                        adapters.append(active_wg_tunnel.name)
+            elif not lan_only:
+                active_wg_tunnel = self.get_selected_tunnel(exclude_isolated=True)
+
+            # FIX 1: Live IPv4 Tunnel-DNS (.conf.dpapi) & IPv4-Only Force-Flag fuer Pre-Flight/Upstream setzen
+            if lan_only:
+                self.event_horizon.set_force_ipv4(False)
+            elif active_wg_tunnel and is_tunnel_active(active_wg_tunnel):
+                live_wg_dns = self.detect_active_tunnel_dns_ipv4(active_wg_tunnel.name)
+                if live_wg_dns:
+                    if not active_wg_tunnel.dns:
+                        active_wg_tunnel.dns = live_wg_dns
+                    self.event_horizon.set_wireguard_dns_ip(live_wg_dns)
+                elif active_wg_tunnel.dns:
+                    self.event_horizon.set_wireguard_dns_ip(active_wg_tunnel.dns)
+                ipv4_only = self.is_active_tunnel_ipv4_only(active_wg_tunnel.name)
+                self.event_horizon.set_force_ipv4(ipv4_only)
+                if ipv4_only:
+                    self.logger.info(
+                        f"[Event Horizon/Pre-Flight] Tunnel '{active_wg_tunnel.name}' ist IPv4-only -> "
+                        "erzwinge IPv4-First (socket.AF_INET) & Bootstrap-IPs fuer Upstream/Pre-Flight."
+                    )
+            else:
+                self.event_horizon.set_force_ipv4(False)
 
             if is_windows() and is_admin() and adapters:
                 _ok_h, msg_h = self.event_horizon.recovery.heal_stale_loopback_dns(adapters)
@@ -9289,7 +9675,6 @@ Register-ScheduledTask `
                     self.event_horizon.disarm_vpn_killswitch(reason=skip_reason, lan_only=True)
                 self._warn_watchdog_skip_once(skip_tunnel_name, skip_reason)
                 return
-            self._reset_watchdog_skip_state(tunnel.name)
 
             ping_target = str(self.config.get("ping_target", "1.1.1.1") or "1.1.1.1")
             service_running = is_tunnel_active(tunnel)
@@ -9349,10 +9734,13 @@ Register-ScheduledTask `
                 disarm_killswitch=(not was_verified_before),
             )
             self._watchdog_failures = min(2, self._watchdog_failures + 1)
-            self.logger.warn(
-                f"[Watchdog] Verbindungsprüfung fehlgeschlagen ({self._watchdog_failures}/2) für '{tunnel.name}' "
-                f"(Dienst aktiv: {service_running})."
-            )
+            fail_sig = (self._watchdog_failures, bool(service_running))
+            if self._active_watchdog_failure_logged.get(norm_cb) != fail_sig:
+                self._active_watchdog_failure_logged[norm_cb] = fail_sig
+                self.logger.warn(
+                    f"[Watchdog] Verbindungsprüfung fehlgeschlagen ({self._watchdog_failures}/2) für '{tunnel.name}' "
+                    f"(Dienst aktiv: {service_running})."
+                )
             if self._watchdog_failures < 2:
                 return
 
@@ -10398,6 +10786,7 @@ class NetMaxDashboardApp(ctk.CTk):
         self._sci_running = False
         self._eh_ui_refresh_pending = False
         self._eh_tx_busy = False
+        self._ui_debounce_ts: Dict[str, float] = {}
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -12102,8 +12491,12 @@ class NetMaxDashboardApp(ctk.CTk):
         self.logger.info(f"[Optimizer] Konfigurationsdatei gewählt: {self._sci_custom_conf_path.name}")
 
     def _on_sci_analyze(self) -> None:
-        if self._sci_running:
-            self.logger.warn("[Optimizer] Eine Analyse läuft bereits – bitte kurz warten.")
+        if self._sci_running or self._is_debounced("sci_analyze", 0.35):
+            if self._sci_running:
+                self.logger.warn("[Optimizer] Eine Analyse läuft bereits – bitte kurz warten.")
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("[Optimizer] Ein anderer Vorgang läuft bereits – Analyse übersprungen.")
             return
         self._sci_running = True
         custom_path = self._sci_custom_conf_path
@@ -12119,20 +12512,14 @@ class NetMaxDashboardApp(ctk.CTk):
         def worker() -> None:
             report: Optional[ScientificAnalysisReport] = None
             err_msg = ""
-            if not self.engine.op_lock.acquire(blocking=False, op_name="scientific_analysis"):
-                self.logger.warn("[Optimizer] Ein anderer Vorgang läuft bereits – Analyse übersprungen.")
-                err_msg = "Ein anderer Vorgang läuft bereits – bitte kurz warten."
-            else:
-                try:
-                    report = self.engine.analyze_wireguard_config(
-                        conf_path=custom_path,
-                        force_ipv6_reserve=force_v6,
-                    )
-                except Exception as exc:
-                    err_msg = f"{type(exc).__name__}: {exc}"
-                    self.logger.error(f"[Optimizer] Analyse fehlgeschlagen: {exc!r}\n{sanitize_log_text(traceback.format_exc())}")
-                finally:
-                    self.engine.op_lock.release()
+            try:
+                report = self.engine.analyze_wireguard_config(
+                    conf_path=custom_path,
+                    force_ipv6_reserve=force_v6,
+                )
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self.logger.error(f"[Optimizer] Analyse fehlgeschlagen: {exc!r}\n{sanitize_log_text(traceback.format_exc())}")
 
             def finish() -> None:
                 self._sci_running = False
@@ -12153,7 +12540,25 @@ class NetMaxDashboardApp(ctk.CTk):
 
             self._schedule_ui(finish)
 
-        threading.Thread(target=worker, daemon=True, name="ScientificOptimizerWorker").start()
+        def _on_busy_sci() -> None:
+            self._sci_running = False
+            try:
+                self.sci_progress.stop()
+            except Exception:
+                pass
+            self.btn_sci_analyze.configure(
+                state="normal",
+                text="Wissenschaftliche Analyse starten (PMTUD + Audit)",
+            )
+            self.logger.warn("[Optimizer] Ein anderer Vorgang läuft bereits – Analyse übersprungen.")
+
+        self.engine.op_queue.enqueue(
+            "sci_analyze",
+            worker,
+            drop_if_busy=True,
+            debounce_sec=0.35,
+            on_busy=_on_busy_sci,
+        )
 
     def _render_scientific_report(self, report: ScientificAnalysisReport) -> None:
         """Zeigt Formel, Score, Vorher/Nachher-Diffs und strikt [REDACTED] Config-Vorschau an."""
@@ -12247,6 +12652,8 @@ class NetMaxDashboardApp(ctk.CTk):
             )
 
     def _on_sci_apply(self) -> None:
+        if self._is_debounced("sci_apply", 0.35):
+            return
         report = self._sci_last_report
         if report is None:
             self.logger.warn("[Optimizer] Bitte zuerst eine Analyse ausführen.")
@@ -12259,6 +12666,9 @@ class NetMaxDashboardApp(ctk.CTk):
         if is_windows() and not is_admin() and (report.is_dpapi_only or bool(report.tunnel_name)):
             if not self._require_admin_guard("Wissenschaftliche WireGuard-Optimierung anwenden"):
                 return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("[Optimizer] Ein anderer Vorgang läuft bereits – bitte kurz warten.")
+            return
 
         confirm = messagebox.askyesno(
             "Wissenschaftliche Optimierung anwenden",
@@ -12274,19 +12684,28 @@ class NetMaxDashboardApp(ctk.CTk):
         self.btn_sci_apply.configure(state="disabled", text="Wende Optimierung an...")
 
         def job() -> None:
-            ok, msg = self.engine.apply_scientific_optimization(report, emit_result_log=False)
-            if ok:
-                self.logger.ok(f"[Optimizer] {msg}")
-            else:
-                self.logger.error(f"[Optimizer] {msg}")
-            self._schedule_ui(
-                lambda: self.btn_sci_apply.configure(
-                    state="normal",
-                    text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
+            try:
+                ok, msg = self.engine.apply_scientific_optimization(report, emit_result_log=False)
+                if ok:
+                    self.logger.ok(f"[Optimizer] {msg}")
+                else:
+                    self.logger.error(f"[Optimizer] {msg}")
+            finally:
+                self._schedule_ui(
+                    lambda: self.btn_sci_apply.configure(
+                        state="normal",
+                        text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
+                    )
                 )
-            )
 
-        self._run_async(job)
+        def _on_busy_apply() -> None:
+            self.btn_sci_apply.configure(
+                state="normal",
+                text=f"Wissenschaftliche Optimierung anwenden (MTU {report.recommended_mtu} B + .bak Backup)",
+            )
+            self.logger.warn("[Optimizer] Ein anderer Vorgang läuft bereits – bitte kurz warten.")
+
+        self._run_async(job, op_name="sci_apply", drop_if_busy=True, on_busy=_on_busy_apply)
 
     # ------------------------------------------------------------------
     # TAB 3: EVENT HORIZON AI DNS-BLACKHOLE (100 % LOKAL & ZERO-MITM)
@@ -12924,7 +13343,7 @@ class NetMaxDashboardApp(ctk.CTk):
                     pass
 
     def _on_eh_start(self) -> None:
-        if getattr(self, "_eh_tx_busy", False):
+        if getattr(self, "_eh_tx_busy", False) or self._is_debounced("eh_start", 0.35):
             return
         if self.engine.event_horizon.is_running:
             self.logger.info(
@@ -12933,6 +13352,9 @@ class NetMaxDashboardApp(ctk.CTk):
                 "kein erneuter Start nötig."
             )
             self._update_event_horizon_ui()
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Start übersprungen.")
             return
         if not self._require_admin_guard("Event Horizon DNS-Filter starten (Port 53 & lokales DNS-Backup)"):
             return
@@ -12957,28 +13379,34 @@ class NetMaxDashboardApp(ctk.CTk):
             finally:
                 self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
 
-        self._run_async(job)
+        self._run_async(
+            job,
+            op_name="eh_start",
+            drop_if_busy=True,
+            on_busy=lambda: self._schedule_ui(lambda: self._set_eh_buttons_busy(False)),
+        )
 
     def _on_eh_stop(self) -> None:
-        if getattr(self, "_eh_tx_busy", False):
+        if getattr(self, "_eh_tx_busy", False) or self._is_debounced("eh_stop", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Stop übersprungen.")
             return
         self._set_eh_buttons_busy(True)
 
         def job() -> None:
             try:
-                acquired = self.engine.op_lock.acquire(blocking=False, op_name="event_horizon_stop")
-                if not acquired:
-                    self.logger.warn("[Event Horizon] Ein anderer Vorgang läuft bereits – Stop übersprungen.")
-                    return
-                try:
-                    self.engine.event_horizon.stop(restore_dns=True)
-                    self._schedule_ui(self._update_event_horizon_ui)
-                finally:
-                    self.engine.op_lock.release()
+                self.engine.event_horizon.stop(restore_dns=True)
+                self._schedule_ui(self._update_event_horizon_ui)
             finally:
                 self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
 
-        self._run_async(job)
+        self._run_async(
+            job,
+            op_name="eh_stop",
+            drop_if_busy=True,
+            on_busy=lambda: self._schedule_ui(lambda: self._set_eh_buttons_busy(False)),
+        )
 
     def _on_eh_pause(self) -> None:
         eh = self.engine.event_horizon
@@ -12998,13 +13426,35 @@ class NetMaxDashboardApp(ctk.CTk):
         self._update_event_horizon_ui()
 
     def _on_eh_upstream_changed(self, selected_label: str) -> None:
-        tunnel = self.engine.get_selected_tunnel()
-        wg_dns = tunnel.dns if tunnel and tunnel.dns else ""
+        """FIX 3: Kein blockierendes discover_tunnels()/PowerShell auf dem UI-Main-Thread."""
+        chosen_prov = None
         for prov, label in EH_UPSTREAM_LABELS.items():
             if label == selected_label:
-                self.engine.event_horizon.set_upstream(prov, wireguard_dns_ip=wg_dns)
+                chosen_prov = prov
                 break
+        if chosen_prov is None:
+            return
+        saved_name = str(self.config.get("selected_tunnel", "") or "").strip()
+        cached_tunnels = list(getattr(self.engine.state, "tunnels", []) or [])
+        cached_tunnel = select_active_or_preferred_tunnel(cached_tunnels, saved_name=saved_name)
+        wg_dns_cached = cached_tunnel.dns if (cached_tunnel and cached_tunnel.dns) else ""
+        self.engine.event_horizon.set_upstream(chosen_prov, wireguard_dns_ip=wg_dns_cached)
         self._update_event_horizon_ui()
+
+        if chosen_prov == UpstreamProvider.WIREGUARD_DNS:
+            def _refresh_live_wg_dns() -> None:
+                tunnel = self.engine.get_selected_tunnel(exclude_isolated=True)
+                if tunnel is not None:
+                    live_dns = self.engine.detect_active_tunnel_dns_ipv4(tunnel.name) or tunnel.dns or ""
+                    if live_dns:
+                        self.engine.event_horizon.set_wireguard_dns_ip(live_dns)
+                self._schedule_ui(self._update_event_horizon_ui)
+
+            self.engine.op_queue.enqueue(
+                "eh_refresh_wg_dns",
+                _refresh_live_wg_dns,
+                drop_if_busy=False,
+            )
 
     def _on_eh_toggle_auto_ks(self) -> None:
         self.engine.event_horizon.set_auto_kill_switch(bool(self.var_eh_auto_ks.get()))
@@ -13152,14 +13602,27 @@ class NetMaxDashboardApp(ctk.CTk):
     def _shutdown_completely(self) -> None:
         self._is_closing = True
         self._stop_event.set()
-        try:
-            self.engine.auto_mtu.stop()
-        except Exception:
-            pass
-        try:
-            self.engine.event_horizon.stop(restore_dns=True)
-        except Exception:
-            pass
+        cleanup_done = threading.Event()
+
+        def _bg_cleanup() -> None:
+            try:
+                self.engine.auto_mtu.stop()
+            except Exception:
+                pass
+            try:
+                # FIX 3: stop(restore_dns=True) stellt zuerst Original-DNS her und schliesst dann den Listener-Socket
+                self.engine.event_horizon.stop(restore_dns=True)
+            except Exception:
+                pass
+            try:
+                self.engine.op_queue.stop(timeout_sec=0.8)
+            except Exception:
+                pass
+            cleanup_done.set()
+
+        t_clean = threading.Thread(target=_bg_cleanup, daemon=True, name="ShutdownCleanupWorker")
+        t_clean.start()
+        cleanup_done.wait(timeout=3.0)
         for dlg_attr in ("_scan_dialog", "_tutorial_dialog", "_legal_dialog"):
             dlg = getattr(self, dlg_attr, None)
             if dlg is not None:
@@ -13247,13 +13710,25 @@ class NetMaxDashboardApp(ctk.CTk):
                 interval = max(15, int(self.config.get("watchdog_interval_sec", 30)))
                 if self._stop_event.wait(interval):
                     break
-                if self.engine.coordinator.is_background_polling_paused():
+                if (
+                    self.engine.coordinator.is_background_polling_paused()
+                    or self.engine.op_lock.locked()
+                    or self.engine.op_queue.is_busy()
+                ):
                     continue
                 try:
                     self.engine.watchdog_tick()
-                    if not self.engine.coordinator.is_background_polling_paused():
-                        self.engine.refresh_telemetry()
-                        self._schedule_ui(self._apply_state_to_ui)
+                    if (
+                        not self.engine.coordinator.is_background_polling_paused()
+                        and not self.engine.op_lock.locked()
+                        and not self.engine.op_queue.is_busy()
+                    ):
+                        if self.engine.op_lock.acquire(blocking=False, op_name="watchdog_telemetry"):
+                            try:
+                                self.engine.refresh_telemetry()
+                            finally:
+                                self.engine.op_lock.release()
+                            self._schedule_ui(self._apply_state_to_ui)
                 except Exception as exc:
                     self.logger.warn(f"Hintergrund-Zyklus Hinweis ({type(exc).__name__}): {exc!r}")
 
@@ -13263,6 +13738,14 @@ class NetMaxDashboardApp(ctk.CTk):
     # ------------------------------------------------------------------
     # UI-EVENT-HANDLER (ALLE TK-VARIABLEN WERDEN IM MAIN-THREAD GELESEN)
     # ------------------------------------------------------------------
+
+    def _is_debounced(self, key: str, min_interval_sec: float = 0.35) -> bool:
+        now = time.monotonic()
+        prev = self._ui_debounce_ts.get(key, 0.0)
+        if (now - prev) < min_interval_sec:
+            return True
+        self._ui_debounce_ts[key] = now
+        return False
 
     def _require_admin_guard(self, action_label: str) -> bool:
         if not is_windows() or is_admin():
@@ -13276,23 +13759,35 @@ class NetMaxDashboardApp(ctk.CTk):
             self._shutdown_completely()
         return False
 
-    def _run_async(self, fn: Callable[[], None]) -> None:
-        def wrapper() -> None:
+    def _run_async(
+        self,
+        fn: Callable[[], None],
+        *,
+        op_name: str = "ui_task",
+        drop_if_busy: bool = False,
+        debounce_sec: float = 0.0,
+        on_busy: Optional[Callable[[], None]] = None,
+        refresh_after: bool = True,
+    ) -> bool:
+        def queued_job() -> None:
             try:
                 fn()
-            except Exception as exc:
-                tb_clean = sanitize_log_text(traceback.format_exc()).strip()
-                self.logger.error(
-                    f"Unerwarteter Fehler ({type(exc).__name__}): {exc!r}\n{tb_clean}"
-                )
             finally:
-                try:
-                    self.engine.refresh_telemetry()
-                except Exception:
-                    pass
-                self._schedule_ui(self._apply_state_to_ui)
+                if refresh_after and not self._is_closing and not self._stop_event.is_set():
+                    try:
+                        self.engine.refresh_telemetry()
+                    except Exception:
+                        pass
+                if not self._is_closing and not self._stop_event.is_set():
+                    self._schedule_ui(self._apply_state_to_ui)
 
-        threading.Thread(target=wrapper, daemon=True).start()
+        return self.engine.op_queue.enqueue(
+            op_name,
+            queued_job,
+            drop_if_busy=drop_if_busy,
+            debounce_sec=debounce_sec,
+            on_busy=on_busy,
+        )
 
     def _save_toggles(self) -> None:
         self.config.update(
@@ -13311,6 +13806,11 @@ class NetMaxDashboardApp(ctk.CTk):
         self.logger.info("Einstellungen lokal in user_config.json gespeichert.")
 
     def _on_master_start(self) -> None:
+        if self._is_debounced("master_start", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("[Schritt 0/8] Ein anderer Vorgang läuft bereits – paralleler Start abgelehnt.")
+            return
         if not self._require_admin_guard("Alles jetzt starten (7-Phasen-Pipeline + VPN + DNS)"):
             return
         self._save_toggles()
@@ -13337,9 +13837,19 @@ class NetMaxDashboardApp(ctk.CTk):
             finally:
                 self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
 
-        self._run_async(job)
+        self._run_async(
+            job,
+            op_name="master_start",
+            drop_if_busy=True,
+            on_busy=lambda: self._schedule_ui(lambda: self._set_wg_buttons_busy(False)),
+        )
 
     def _on_safe_rollback(self) -> None:
+        if self._is_debounced("safe_rollback", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("[Rollback] Ein anderer Vorgang läuft bereits – bitte kurz warten.")
+            return
         if not self._require_admin_guard("Transaktionales Rollback"):
             return
         confirm = messagebox.askyesno(
@@ -13359,7 +13869,12 @@ class NetMaxDashboardApp(ctk.CTk):
             finally:
                 self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
 
-        self._run_async(job)
+        self._run_async(
+            job,
+            op_name="safe_rollback",
+            drop_if_busy=True,
+            on_busy=lambda: self._schedule_ui(lambda: self._set_wg_buttons_busy(False)),
+        )
 
     def _on_export_emergency_script(self) -> None:
         def job() -> None:
@@ -13373,20 +13888,29 @@ class NetMaxDashboardApp(ctk.CTk):
                 self.logger.warn(f"[Notfall-Skript] {msg}")
                 self._schedule_ui(lambda: messagebox.showwarning("Notfall-Skript Hinweis", msg))
 
-        self._run_async(job)
+        self._run_async(job, op_name="export_emergency_script", drop_if_busy=True)
 
     def _on_tunnel_selected(self, choice: str) -> None:
         if choice and choice not in ("Suche...", "Kein Tunnel gefunden"):
             self.engine.mark_tunnel_managed(choice)
             self.config.set("selected_tunnel", choice)
             self.logger.info(f"Aktiver WireGuard-Tunnel gewählt: {choice}")
-            self._run_async(lambda: None)
+            self._run_async(lambda: None, op_name="tunnel_selected", drop_if_busy=True)
 
     def _on_refresh_tunnels(self) -> None:
+        if self._is_debounced("refresh_tunnels", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            return
         self.logger.info("Aktualisiere WireGuard-Dienste & Profile...")
-        self._run_async(lambda: self.engine.discover_tunnels())
+        self._run_async(lambda: self.engine.discover_tunnels(), op_name="refresh_tunnels", drop_if_busy=True)
 
     def _on_wg_action(self, action: str) -> None:
+        if self._is_debounced(f"wg_{action}", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("Ein Vorgang läuft bereits – bitte kurz warten.")
+            return
         if not self._require_admin_guard(f"WireGuard-Aktion ({action})"):
             return
         tunnel = self.var_tunnel.get()
@@ -13396,10 +13920,6 @@ class NetMaxDashboardApp(ctk.CTk):
         self._set_wg_buttons_busy(True)
 
         def job() -> None:
-            if not self.engine.op_lock.acquire(blocking=False):
-                self.logger.warn("Ein Vorgang läuft bereits – bitte kurz warten.")
-                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
-                return
             try:
                 if action == "stop":
                     self.engine.stop_tunnel(tunnel)
@@ -13428,12 +13948,18 @@ class NetMaxDashboardApp(ctk.CTk):
                         )
                         self.engine.refresh_external_ip()
             finally:
-                self.engine.op_lock.release()
                 self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
 
-        self._run_async(job)
+        self._run_async(
+            job,
+            op_name=f"wg_{action}",
+            drop_if_busy=True,
+            on_busy=lambda: self._schedule_ui(lambda: self._set_wg_buttons_busy(False)),
+        )
 
     def _on_import_profile(self) -> None:
+        if self._is_debounced("import_profile", 0.35):
+            return
         if not self._require_admin_guard("WireGuard .conf-Import"):
             return
         file_path = filedialog.askopenfilename(
@@ -13450,16 +13976,17 @@ class NetMaxDashboardApp(ctk.CTk):
             else:
                 self.logger.error(msg)
 
-        self._run_async(job)
+        self._run_async(job, op_name="import_profile", drop_if_busy=True)
 
     def _on_apply_mtu_now(self) -> None:
+        if self._is_debounced("apply_mtu_now", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn("Ein anderer Vorgang läuft bereits – MTU-Anpassung übersprungen.")
+            return
         self._set_wg_buttons_busy(True)
 
         def job() -> None:
-            if not self.engine.op_lock.acquire(blocking=False, op_name="apply_mtu_now"):
-                self.logger.warn("Ein anderer Vorgang läuft bereits – MTU-Anpassung übersprungen.")
-                self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
-                return
             try:
                 tunnel = self.engine.get_selected_tunnel()
                 if not tunnel:
@@ -13471,10 +13998,14 @@ class NetMaxDashboardApp(ctk.CTk):
                 else:
                     self.logger.warn(f"[{tunnel.name}] {msg}")
             finally:
-                self.engine.op_lock.release()
                 self._schedule_ui(lambda: self._set_wg_buttons_busy(False))
 
-        self._run_async(job)
+        self._run_async(
+            job,
+            op_name="apply_mtu_now",
+            drop_if_busy=True,
+            on_busy=lambda: self._schedule_ui(lambda: self._set_wg_buttons_busy(False)),
+        )
 
     def _on_toggle_autostart(self) -> None:
         if not self._require_admin_guard("Autostart-Aufgabenplanung"):
@@ -13487,11 +14018,15 @@ class NetMaxDashboardApp(ctk.CTk):
             if not ok:
                 self.logger.error(msg)
 
-        self._run_async(job)
+        self._run_async(job, op_name="toggle_autostart", drop_if_busy=True)
 
     def _on_manual_telemetry(self) -> None:
+        if self._is_debounced("manual_telemetry", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            return
         self.logger.info("Aktualisiere Live-Telemetrie & externe IP...")
-        self._run_async(lambda: self.engine.refresh_external_ip())
+        self._run_async(lambda: self.engine.refresh_external_ip(), op_name="manual_telemetry", drop_if_busy=True)
 
     def _on_open_backup_dir(self) -> None:
         ok, bdir = self.engine.ensure_backup_dir()
