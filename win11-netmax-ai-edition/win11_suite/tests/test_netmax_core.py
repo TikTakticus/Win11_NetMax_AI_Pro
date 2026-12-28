@@ -1187,7 +1187,7 @@ class TestConflictResolutionV23(unittest.TestCase):
 
     def test_runtime_isolation_identifiers(self) -> None:
         # Strikt isolierte Kennungen gegenueber der Altversion (Win11NetMaxPro)
-        self.assertEqual(app.APP_VERSION, "2.4.0")
+        self.assertEqual(app.APP_VERSION, "2.4.1")
         self.assertEqual(app.APP_TITLE, "WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON")
         self.assertEqual(app.APP_REPO_URL, "https://github.com/Tiktakticus/win11-netmax-ai-edition")
         self.assertEqual(app.MUTEX_NAME, "Global\\Win11NetMaxAiEditionUnifiedMutex")
@@ -4378,6 +4378,252 @@ class TestV240SymbiontAndConcurrencyFixes(unittest.TestCase):
                     )
                 mock_disc_ui.assert_not_called()
                 engine.op_queue.stop(timeout_sec=1.0)
+            finally:
+                engine.logger.close()
+
+
+class TestV241LockTransparencyAndAnalysisIsolation(unittest.TestCase):
+    """Regressions- & Abnahmetests fuer v2.4.1 (TrackedOperationLock, Read-Only Entkopplung, Pause/Stop, Analyse-Kontext)."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        base = Path(tmpdir)
+        cfg = app.ConfigManager(base / "config.json")
+        cfg.set("backup_dir", str(base / "backups"))
+        logger = app.AppLogger(base / "netmax.log")
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
+
+    def test_tracked_operation_lock_reports_owner_duration_and_releases_on_exception(self) -> None:
+        lock = app.TrackedOperationLock()
+        self.assertEqual(lock.describe_holder(), ("", 0.0))
+
+        # Exception im Context-Manager muss Lock im finally: zwingend wieder freigeben
+        with self.assertRaises(RuntimeError):
+            with lock.acquire_nonblocking("op_crash_test") as acq:
+                self.assertTrue(acq)
+                self.assertEqual(lock.owner, "op_crash_test")
+                raise RuntimeError("boom")
+        self.assertFalse(lock.locked())
+        self.assertEqual(lock.owner, "")
+
+        # Paralleler Zugriff sieht exakten Halter + Dauer im deutschen Hinweisformat
+        entered = app.threading.Event()
+        release = app.threading.Event()
+        holder_res: dict[str, Any] = {}
+
+        def _hold() -> None:
+            with lock.acquire_nonblocking("master_pipeline") as acq:
+                self.assertTrue(acq)
+                app.time.sleep(0.08)
+                entered.set()
+                release.wait(timeout=2.0)
+
+        t = app.threading.Thread(target=_hold)
+        t.start()
+        self.assertTrue(entered.wait(timeout=1.5))
+        try:
+            with lock.acquire_nonblocking("parallel_click") as acq2:
+                holder_res["acq"] = acq2
+                holder_res["msg"] = lock.format_busy_message("Tunnel-Start")
+            self.assertFalse(holder_res["acq"])
+            self.assertIn("Halter: 'master_pipeline' seit", holder_res["msg"])
+            self.assertIn("Tunnel-Start übersprungen.", holder_res["msg"])
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+        self.assertFalse(lock.locked())
+
+    def test_readonly_analysis_telemetry_and_eh_stop_pause_do_not_block_on_op_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                fake_app = app.NetMaxDashboardApp.__new__(app.NetMaxDashboardApp)
+                fake_app.engine = engine
+                fake_app.config = engine.config
+                fake_app.logger = engine.logger
+                fake_app._is_closing = False
+                fake_app._eh_tx_busy = False
+                fake_app._eh_ui_refresh_pending = False
+                fake_app._ui_debounce_ts = {}
+                fake_app._sci_running = False
+                fake_app._sci_custom_conf_path = None
+                fake_app.var_sci_ipv6_reserve = mock.MagicMock()
+                fake_app.var_sci_ipv6_reserve.get.return_value = True
+                fake_app.btn_sci_analyze = mock.MagicMock()
+                fake_app.btn_sci_apply = mock.MagicMock()
+                fake_app.sci_progress = mock.MagicMock()
+                fake_app.btn_eh_pause = mock.MagicMock()
+                fake_app._schedule_ui = mock.MagicMock()
+                fake_app._update_event_horizon_ui = mock.MagicMock()
+                fake_app._update_sci_report_ui = mock.MagicMock()
+                fake_app._refresh_all_ui = mock.MagicMock()
+                fake_app._set_eh_buttons_busy = mock.MagicMock()
+
+                entered = app.threading.Event()
+                release = app.threading.Event()
+
+                def _hold_write_lock() -> None:
+                    with engine.op_lock.acquire_nonblocking("slow_writer_op"):
+                        entered.set()
+                        release.wait(timeout=2.0)
+
+                t = app.threading.Thread(target=_hold_write_lock)
+                t.start()
+                self.assertTrue(entered.wait(timeout=1.5))
+                try:
+                    # 1) Event Horizon Stop im bereits gestoppten Zustand -> No-Op ohne Lock-Warnspam
+                    app.NetMaxDashboardApp._on_eh_stop(fake_app)
+
+                    # 2) Event Horizon Pause im gestoppten Zustand -> abgewiesen ohne Timer
+                    app.NetMaxDashboardApp._on_eh_pause(fake_app)
+                    self.assertEqual(engine.event_horizon._paused_until_ts, 0.0)
+
+                    # 3) _on_sci_analyze & _on_manual_telemetry entkoppelt von op_queue -> blockieren NICHT
+                    fake_app._get_selected_tunnel_name = mock.MagicMock(return_value="")
+                    done_ev = app.threading.Event()
+                    fake_rep = mock.MagicMock(spec=app.ScientificAnalysisReport)
+
+                    def _fake_analyze(**_kw: Any) -> app.ScientificAnalysisReport:
+                        done_ev.set()
+                        return fake_rep
+
+                    with mock.patch.object(engine, "analyze_wireguard_config", side_effect=_fake_analyze):
+                        app.NetMaxDashboardApp._on_sci_analyze(fake_app)
+                        self.assertTrue(done_ev.wait(timeout=1.5))
+                finally:
+                    release.set()
+                    t.join(timeout=2.0)
+
+                engine.logger.close()
+                log_text = engine.logger.log_path.read_text(encoding="utf-8")
+                self.assertNotIn("Stop übersprungen", log_text)
+                self.assertIn("Event Horizon ist aktuell nicht aktiv – Pause nicht erforderlich.", log_text)
+            finally:
+                engine.logger.close()
+
+    def test_plaintext_conf_loopback_dns_injection_when_event_horizon_desired(self) -> None:
+        raw_conf = (
+            "[Interface]\n"
+            "PrivateKey = " + ("A" * 43 + "=") + "\n"
+            "Address = 10.2.0.2/32\n"
+            "DNS = 10.2.0.1, 2a07:b944::2:1\n\n"
+            "[Peer]\n"
+            "PublicKey = " + ("B" * 43 + "=") + "\n"
+            "Endpoint = 185.177.126.140:51820\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+        )
+        updated, changed, line = app.inject_event_horizon_loopback_dns_in_conf(raw_conf)
+        self.assertTrue(changed)
+        self.assertEqual(line, "DNS = 127.0.0.1, 10.2.0.1, 2a07:b944::2:1")
+        self.assertIn("DNS = 127.0.0.1, 10.2.0.1, 2a07:b944::2:1", updated)
+
+        # Idempotent beim zweiten Aufruf
+        updated2, changed2, _ = app.inject_event_horizon_loopback_dns_in_conf(updated)
+        self.assertFalse(changed2)
+        self.assertEqual(updated2, updated)
+
+    def test_analysis_context_isolation_does_not_leak_foreign_running_tunnel_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            try:
+                inactive_conf = Path(tmpdir) / "wg_config.conf"
+                inactive_conf.write_text(
+                    "[Interface]\n"
+                    "PrivateKey = " + ("A" * 43 + "=") + "\n"
+                    "Address = 10.66.0.2/32\n"
+                    "DNS = 192.168.178.1\n\n"
+                    "[Peer]\n"
+                    "PublicKey = " + ("B" * 43 + "=") + "\n"
+                    "Endpoint = 203.0.113.77:51820\n"
+                    "AllowedIPs = 0.0.0.0/0\n",
+                    encoding="utf-8",
+                )
+                foreign_active = app.TunnelInfo(
+                    name="wg-NL-FREE-92",
+                    service_name="WireGuardTunnel$wg-NL-FREE-92",
+                    service_exists=True,
+                    service_status="Running",
+                    wintun_up=True,
+                    is_official=True,
+                    is_dpapi=True,
+                    endpoint="185.177.126.140:51820",
+                )
+
+                pmtud_targets: list[str] = []
+
+                def _fake_pmtud(target_host: str = "", **_kw: Any) -> app.PmtudResult:
+                    pmtud_targets.append(target_host)
+                    return app.PmtudResult(
+                        target_host=target_host,
+                        used_fallback=False,
+                        max_payload=1432,
+                        path_mtu=1460,
+                        link_classification="DS-Lite",
+                        overhead_bytes=80,
+                        overhead_reason="WireGuard/IPv6",
+                        optimal_tunnel_mtu=1380,
+                        formula_text="1460 - 80 = 1380",
+                        measured_live=True,
+                        probes_count=4,
+                    )
+
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(engine, "discover_tunnels", return_value=[foreign_active]),
+                    mock.patch.object(
+                        engine,
+                        "read_live_wg_dump",
+                        side_effect=AssertionError("Darf keinen Live-Dump des fremden Tunnels wg-NL-FREE-92 lesen!"),
+                    ) as mock_dump,
+                    mock.patch.object(engine, "detect_physical_nic", return_value=None),
+                    mock.patch.object(engine, "detect_default_gateway", return_value="192.168.178.1"),
+                    mock.patch.object(app, "measure_path_mtu_binary_search", side_effect=_fake_pmtud),
+                    mock.patch.object(
+                        app,
+                        "measure_latency_and_jitter",
+                        return_value=app.LatencyStats(host="203.0.113.77", sent=2, received=2, loss_pct=0.0, avg_ms=20.0),
+                    ),
+                    mock.patch.object(app, "evaluate_dns_and_leaks", return_value=([], "OK")),
+                ):
+                    rep = engine.analyze_wireguard_config(conf_path=inactive_conf, tunnel=None)
+
+                mock_dump.assert_not_called()
+                self.assertEqual(pmtud_targets, ["203.0.113.77"])
+                self.assertEqual(rep.tunnel_name, "wg_config")
+
+                # Umgekehrt: Analyse direkt auf dem aktiven Tunnel wg-NL-FREE-92 DARF read_live_wg_dump nutzen
+                with (
+                    mock.patch.object(app, "is_windows", return_value=True),
+                    mock.patch.object(engine, "discover_tunnels", return_value=[foreign_active]),
+                    mock.patch.object(engine, "detect_physical_nic", return_value=None),
+                    mock.patch.object(engine, "detect_default_gateway", return_value="192.168.178.1"),
+                    mock.patch.object(
+                        engine,
+                        "read_live_wg_dump",
+                        return_value={
+                            "endpoint": "185.177.126.140:51820",
+                            "endpoint_host": "185.177.126.140",
+                            "endpoint_port": 51820,
+                            "endpoint_is_ipv6": False,
+                            "allowed_ips": ["0.0.0.0/0"],
+                            "has_ipv6_inside": False,
+                            "latest_handshake": 1700000000,
+                            "persistent_keepalive": 25,
+                        },
+                    ) as mock_dump_match,
+                    mock.patch.object(app, "measure_path_mtu_binary_search", side_effect=_fake_pmtud),
+                    mock.patch.object(
+                        app,
+                        "measure_latency_and_jitter",
+                        return_value=app.LatencyStats(host="185.177.126.140", sent=2, received=2, loss_pct=0.0, avg_ms=25.0),
+                    ),
+                    mock.patch.object(app, "evaluate_dns_and_leaks", return_value=([], "OK")),
+                ):
+                    engine.analyze_wireguard_config(conf_path=None, tunnel=foreign_active)
+
+                mock_dump_match.assert_called_once_with("wg-NL-FREE-92")
+                self.assertEqual(pmtud_targets[-1], "185.177.126.140")
             finally:
                 engine.logger.close()
 

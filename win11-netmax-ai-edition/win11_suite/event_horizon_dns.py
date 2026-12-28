@@ -119,12 +119,15 @@ except Exception:
 # KONSTANTEN, ENUMS & STANDARD-LISTEN (ZERO-BREAKAGE)
 # ==============================================================================
 
-EVENT_HORIZON_VERSION = "2.4.0-ml"
+EVENT_HORIZON_VERSION = "2.4.1-ml"
 DNS_PORT_DEFAULT = 53
 DNS_BIND_HOST = "127.0.0.1"
 DOH_TIMEOUT_SEC = 2.5
 UDP_UPSTREAM_TIMEOUT_SEC = 2.0
 DNS_QUERY_MAX_TIMEOUT_SEC = 2.0
+LOCAL_HEALTHCHECK_TIMEOUT_SEC = 1.0
+PREFLIGHT_CLIENT_TIMEOUT_SEC = 3.5
+HEALTHCHECK_DOMAIN = "healthcheck.eventhorizon.local"
 INTERNET_GATE_TIMEOUT_SEC = 1.5
 
 # RFC 8914 Extended DNS Error Codes
@@ -1852,6 +1855,23 @@ def build_nxdomain_response(query_packet: bytes) -> bytes:
     return header + query_packet[12:q_end]
 
 
+def build_ipv4_a_response(query_packet: bytes, ipv4: str = "127.0.0.1", ttl: int = 5) -> bytes:
+    """Erstellt eine direkte RCODE=0 (NOERROR) IPv4-A-Antwort fuer interne Loopback-Healthchecks ohne Upstream-Call."""
+    parsed = parse_dns_query(query_packet)
+    if not parsed:
+        return b""
+    tx_id, req_flags, _qname, qtype, qclass, q_end = parsed
+    question_section = query_packet[12:q_end]
+    resp_flags = 0x8080 | (req_flags & 0x0100)
+    if qtype == 1:
+        rdata = ipaddress.IPv4Address(ipv4).packed
+        answer = struct.pack("!HHHIH", 0xC00C, 1, qclass, max(1, int(ttl)), 4) + rdata
+        header = struct.pack("!HHHHHH", tx_id, resp_flags, 1, 1, 0, 0)
+        return header + question_section + answer
+    header = struct.pack("!HHHHHH", tx_id, resp_flags, 1, 0, 0, 0)
+    return header + question_section
+
+
 def extract_min_answer_ttl(
     dns_packet: bytes,
     min_ttl: int = 30,
@@ -1920,8 +1940,18 @@ def extract_min_answer_ttl(
 
 
 def classify_dns_error(error_text: str) -> str:
-    """Klassifiziert Pre-Flight-/Bind-Fehler eindeutig in 'port_conflict', 'network_timeout' oder 'upstream_error'."""
+    """Klassifiziert Pre-Flight-/Bind-Fehler eindeutig in 'wfp_port53_blocked', 'port_conflict', 'network_timeout' oder 'upstream_error'."""
     low = (error_text or "").replace("\x00", "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "[wfp-port53-block]",
+            "wfp_port53_blocked",
+            "wfp port 53",
+            "wireguard kill-switch blockiert lokalen port 53",
+        )
+    ):
+        return "wfp_port53_blocked"
     if any(
         tok in low
         for tok in (
@@ -3730,7 +3760,7 @@ class WindowsDnsRecoveryManager:
             "} elseif ($v4.Count -gt 0) { $v4Dhcp = $false }; "
             "[PSCustomObject]@{ ipv4_servers = $v4; ipv4_is_dhcp = $v4Dhcp; ipv6_servers = $v6; ipv6_is_dhcp = $v6Dhcp } | ConvertTo-Json -Compress"
         )
-        rc, out, _ = self._run_ps(ps_get, 15)
+        rc, out, _ = self._run_ps(ps_get, 12)
         if rc == 0 and out.strip():
             text = out.strip().replace("\x00", "")
             if text.startswith("{"):
@@ -3754,6 +3784,16 @@ class WindowsDnsRecoveryManager:
                 "ipv6_is_dhcp": True,
             }
         return {"ipv4_servers": [], "ipv4_is_dhcp": True, "ipv6_servers": [], "ipv6_is_dhcp": True}
+
+    def set_tunnel_fallback_dns(self, adapter_name: str, dns_servers: Sequence[str]) -> None:
+        """Speichert bekannte nicht-loopback Tunnel-DNS-IPs fuer sicheren Stop-/Fail-Open-Fallback."""
+        clean_name = (adapter_name or "").replace("\x00", "").strip()
+        clean_srvs = normalize_dns_list(list(dns_servers or ()), drop_loopback=True)
+        if clean_name and clean_srvs:
+            with self._lock:
+                fb_map: Dict[str, List[str]] = getattr(self, "_tunnel_fallback_dns", {})
+                fb_map[clean_name.casefold()] = clean_srvs
+                self._tunnel_fallback_dns = fb_map
 
     def backup_and_apply_localhost_dns(self, adapter_names: Sequence[str]) -> Tuple[bool, str]:
         names = [n.strip() for n in adapter_names if n and n.strip()]
@@ -3794,13 +3834,13 @@ class WindowsDnsRecoveryManager:
                     f"Set-DnsClientServerAddress -InterfaceAlias {self._ps_quote(name)} "
                     f"-ServerAddresses {target_srvs} -ErrorAction Stop"
                 )
-                rc_set, _, _err = self._run_ps(ps_set, 15)
+                rc_set, _, _err = self._run_ps(ps_set, 12)
                 if rc_set != 0 and self._ipv6_loopback_ready:
                     # Fallback auf IPv4-only, falls Adapter kein IPv6-Binding besitzt (z. B. IPv4-only WG)
                     rc_set, _, _err = self._run_ps(
                         f"Set-DnsClientServerAddress -InterfaceAlias {self._ps_quote(name)} "
                         "-ServerAddresses ('127.0.0.1') -ErrorAction Stop",
-                        15,
+                        12,
                     )
                 if rc_set == 0:
                     applied.append(name)
@@ -3828,14 +3868,20 @@ class WindowsDnsRecoveryManager:
                 return True, "Keine Adapter im DNS-Backup verzeichnet."
 
             norm_adapters = {str(k): self._normalize_adapter_entry(v) for k, v in raw_adapters.items()}
+            fb_map: Dict[str, List[str]] = getattr(self, "_tunnel_fallback_dns", {})
 
             if os.name == "nt" and self._run_ps is not None:
                 for name, entry in norm_adapters.items():
                     qname = self._ps_quote(name)
                     clean_v4 = normalize_dns_list(entry.get("ipv4_servers") or [], drop_loopback=True)
                     clean_v6 = normalize_dns_list(entry.get("ipv6_servers") or [], drop_loopback=True)
-                    v4_dhcp = bool(entry["ipv4_is_dhcp"]) or not clean_v4
-                    v6_dhcp = bool(entry["ipv6_is_dhcp"]) or not clean_v6
+                    if not clean_v4 and name.casefold() in fb_map:
+                        fb_srvs = fb_map[name.casefold()]
+                        clean_v4 = [s for s in fb_srvs if ":" not in s]
+                        if not clean_v6:
+                            clean_v6 = [s for s in fb_srvs if ":" in s]
+                    v4_dhcp = (bool(entry["ipv4_is_dhcp"]) and not clean_v4) or not clean_v4
+                    v6_dhcp = (bool(entry["ipv6_is_dhcp"]) and not clean_v6) or not clean_v6
 
                     if v4_dhcp and v6_dhcp:
                         ps_restore = (
@@ -3844,7 +3890,7 @@ class WindowsDnsRecoveryManager:
                             f"& netsh.exe interface ipv4 set dnsservers name={qname} source=dhcp | Out-Null; "
                             f"& netsh.exe interface ipv6 set dnsservers name={qname} source=dhcp | Out-Null"
                         )
-                        self._run_ps(ps_restore, 15)
+                        self._run_ps(ps_restore, 12)
                     else:
                         cmds: List[str] = [
                             f"Set-DnsClientServerAddress -InterfaceAlias {qname} -ResetServerAddresses -ErrorAction SilentlyContinue"
@@ -3864,7 +3910,7 @@ class WindowsDnsRecoveryManager:
                             cmds.append(
                                 f"& netsh.exe interface ipv6 set dnsservers name={qname} source=dhcp | Out-Null"
                             )
-                        self._run_ps("; ".join(cmds), 15)
+                        self._run_ps("; ".join(cmds), 12)
                 self._run_ps("Clear-DnsClientCache -ErrorAction SilentlyContinue", 10)
 
             self._write_backup_file(norm_adapters, active=False)
@@ -4229,11 +4275,16 @@ class EventHorizonDnsService:
         self._cname_blocked = 0
         self._allowed_total = 0
         self._latency_sum_ms = 0.0
+        self._received_packets_count = 0
+        self._pkt_count_lock = threading.Lock()
         self.recent_events: Deque[DnsEventRecord] = collections.deque(maxlen=250)
 
         self._wg_tunnel_name = ""
         self._wg_tunnel_dns = ""
         self._wg_was_active = False
+        self._active_wg_tunnel_name = ""
+        self._active_wg_tunnel_dns = ""
+        self._active_wg_tunnel_running = False
 
         self.on_domain_swallowed: List[Callable[[DnsEventRecord], None]] = []
         self.on_domain_allowed: List[Callable[[DnsEventRecord], None]] = []
@@ -4416,13 +4467,49 @@ class EventHorizonDnsService:
             self._emit_kill_switch(False, reason or "VPN-Kill-Switch entschärft")
         return lifted
 
-    def pause_for_seconds(self, seconds: int = 300) -> None:
+    @property
+    def received_packets_count(self) -> int:
+        with self._pkt_count_lock:
+            return int(self._received_packets_count)
+
+    @property
+    def last_upstream_error(self) -> str:
+        return str(getattr(self.upstream, "last_error", "") or "")
+
+    def set_wireguard_context(
+        self,
+        tunnel_name: str = "",
+        tunnel_dns: str = "",
+        tunnel_active: Optional[bool] = None,
+    ) -> None:
+        clean_name = (tunnel_name or "").strip()
+        clean_dns = (tunnel_dns or "").strip()
         with self._lock:
+            self._active_wg_tunnel_name = clean_name
+            if clean_dns:
+                self._active_wg_tunnel_dns = clean_dns
+                self._wg_tunnel_dns = clean_dns
+                self.upstream.wireguard_dns_ip = clean_dns
+            elif not clean_name:
+                self._active_wg_tunnel_dns = ""
+            if tunnel_active is not None:
+                self._active_wg_tunnel_running = bool(tunnel_active)
+        if clean_name and clean_dns:
+            srvs = [p.strip() for p in re.split(r"[,\s]+", clean_dns) if p.strip()]
+            self.recovery.set_tunnel_fallback_dns(clean_name, srvs)
+
+    def pause_for_seconds(self, seconds: int = 300) -> bool:
+        with self._lock:
+            if not self._running:
+                self._paused_until_ts = 0.0
+                self._log("info", "Event Horizon ist aktuell nicht aktiv – Pause nicht erforderlich.")
+                return False
             if self.mode != BlackholeMode.PAUSED:
                 self._mode_before_pause = self.mode
             self.mode = BlackholeMode.PAUSED
             self._paused_until_ts = time.time() + max(10, int(seconds))
         self._log("warn", f"Event Horizon DNS-Blackhole für {max(10, int(seconds)) // 60} Minute(n) pausiert.")
+        return True
 
     def resume_from_pause(self) -> None:
         with self._lock:
@@ -4792,6 +4879,8 @@ class EventHorizonDnsService:
         _tx, _flags, qname, qtype, _qclass, _qend = parsed
         if qname == "__eh_ipv6_probe__.invalid":
             return build_blackhole_response(query_packet, use_nxdomain=False)
+        if qname == HEALTHCHECK_DOMAIN:
+            return build_ipv4_a_response(query_packet, ipv4="127.0.0.1", ttl=5)
         qtype_str = QTYPE_NAMES.get(qtype, str(qtype))
 
         action, source, reason, ai_res = self.evaluate_domain(qname, record_query=True, qtype=qtype)
@@ -5146,6 +5235,9 @@ class EventHorizonDnsService:
                 udp6_sock = None
                 tcp6_sock = None
 
+        with self._pkt_count_lock:
+            self._received_packets_count = 0
+
         with self._lock:
             self.bind_port = actual_port
             self._udp_sock = udp_sock
@@ -5175,11 +5267,14 @@ class EventHorizonDnsService:
             self._tcp6_thread.start()
 
         # Pre-Apply lokaler + echter Upstream-Selbsttest auf 127.0.0.1:<port> (und ::1:<port> falls gebunden)
-        # BEVOR Windows-Adapter-DNS umgebogen wird (verhindert Blind-Umschaltung bei DoH-/IPv6-Fehler)!
+        # BEVOR Windows-Adapter-DNS umgebogen wird (verhindert Blind-Umschaltung bei DoH-/IPv6-/WFP-Fehler)!
         if bind_adapters:
-            ok_self, self_msg = self._run_local_bind_selftest(verify_upstream=True)
+            ok_self, self_msg = self._run_local_bind_selftest(verify_upstream=True, bind_adapters=bind_adapters)
             if not ok_self:
                 self.stop(restore_dns=False)
+                if classify_dns_error(self_msg) == "wfp_port53_blocked":
+                    self._log("warn", self_msg)
+                    return False, self_msg
                 self._log("error", f"Pre-Flight-DNS-Selbsttest fehlgeschlagen – Adapter-DNS bleibt unveraendert: {self_msg}")
                 return False, f"Pre-Flight-DNS-Selbsttest fehlgeschlagen: {self_msg}"
         elif ipv6_ok:
@@ -5254,6 +5349,45 @@ class EventHorizonDnsService:
                 "provider": orig_provider.value,
                 "classification": "port_conflict",
             }
+        if err_class == "wfp_port53_blocked":
+            # FIX 1.1: WireGuard WFP blockiert 127.0.0.1:53 im Kernel -> SOFORT abbrechen,
+            # KEINE 16-Sekunden-DoH-Retry-Schleife, direkt sauber in Fail-Open mit aktivem Tunnel-DNS!
+            if prefer_system_doh_on_failure:
+                _, fail_open_msg = self.recovery.apply_fail_open_system_dns(bind_adapters or [])
+                tun_dns_ok = False
+                diag_detail = msg
+                if self.upstream.wireguard_dns_ip:
+                    pkt_chk = build_dns_query_packet("example.com", qtype=1, tx_id=random.randint(1, 65534))
+                    resp_wg, err_wg = self.upstream._resolve_wireguard_dns_direct(pkt_chk, timeout=1.2)
+                    if resp_wg is not None and len(resp_wg) >= 12 and (struct.unpack("!H", resp_wg[2:4])[0] & 0x000F) == 0:
+                        tun_dns_ok = True
+                        diag_detail = f"Aktiver Tunnel-DNS {self.upstream.wireguard_dns_ip}:53 erreichbar"
+                    elif err_wg:
+                        diag_detail = err_wg
+                if not tun_dns_ok:
+                    gate_ok_fb, gate_det_fb = probe_internet_tcp_gate(
+                        timeout=1.2,
+                        force_ipv4=bool(getattr(self.upstream, "force_ipv4", False)),
+                    )
+                    tun_dns_ok = bool(gate_ok_fb)
+                    diag_detail = gate_det_fb
+                full_msg = f"{msg} | {fail_open_msg} ({diag_detail})"
+                self._log("warn", full_msg)
+                return tun_dns_ok, full_msg, {
+                    "mode": "fail_open_system_dns",
+                    "provider": orig_provider.value,
+                    "classification": "wfp_port53_blocked",
+                    "wfp_port53_blocked": True,
+                    "system_dns_ok": bool(tun_dns_ok),
+                    "stage": "wireguard_dns" if self.upstream.wireguard_dns_ip else "system_resolver",
+                }
+            return False, msg, {
+                "mode": "failed",
+                "provider": orig_provider.value,
+                "classification": "wfp_port53_blocked",
+                "wfp_port53_blocked": True,
+                "system_dns_ok": False,
+            }
 
         # Automatischer Upstream-Switch fuer die Fallback-Anbieter
         fallback_candidates: List[UpstreamProvider] = []
@@ -5279,13 +5413,24 @@ class EventHorizonDnsService:
                     "provider": cand.value,
                     "classification": "fallback_switched",
                 }
-            if classify_dns_error(msg_fb) == "port_conflict":
+            fb_err_class = classify_dns_error(msg_fb)
+            if fb_err_class == "port_conflict":
                 with self._lock:
                     self.upstream.provider = orig_provider
                 return False, msg_fb, {
                     "mode": "paused_port_conflict",
                     "provider": orig_provider.value,
                     "classification": "port_conflict",
+                }
+            if fb_err_class == "wfp_port53_blocked":
+                with self._lock:
+                    self.upstream.provider = orig_provider
+                return False, msg_fb, {
+                    "mode": "fail_open_system_dns",
+                    "provider": orig_provider.value,
+                    "classification": "wfp_port53_blocked",
+                    "wfp_port53_blocked": True,
+                    "system_dns_ok": True,
                 }
 
         # Alle lokalen DoH/DoT-Upstreams gescheitert -> Urzustand-Provider beibehalten & Fail-Open auf System-DNS
@@ -5336,34 +5481,92 @@ class EventHorizonDnsService:
                 except Exception:
                     pass
 
+    def _is_wireguard_wfp_blocker_candidate(self, bind_adapters: Optional[Sequence[str]] = None) -> bool:
+        """Prueft, ob ein aktiver WireGuard-Tunnel mit WFP-Kill-Switch vorliegen kann."""
+        if self._active_wg_tunnel_running or self._wg_was_active or bool(self._active_wg_tunnel_name):
+            return True
+        if bind_adapters and len(list(bind_adapters)) > 1:
+            return True
+        if os.name == "nt" and self._run_ps is not None:
+            try:
+                rc, out, _ = self._run_ps(
+                    "@(Get-Service -Name 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }).Count",
+                    6,
+                )
+                if rc == 0 and str(out or "").strip().isdigit() and int(str(out).strip()) > 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _build_wfp_port53_block_message(self, bind_adapters: Optional[Sequence[str]] = None) -> str:
+        tun_lbl = (self._active_wg_tunnel_name or self._wg_tunnel_name or "").strip()
+        if not tun_lbl and bind_adapters:
+            tun_lbl = str(list(bind_adapters)[-1]).strip()
+        tun_lbl = tun_lbl or "<Tunnel>"
+        dns_lbl = (self._active_wg_tunnel_dns or self._wg_tunnel_dns or self.upstream.wireguard_dns_ip or "").strip()
+        dns_lbl = dns_lbl or "<bisherige Tunnel-DNS>"
+        return (
+            f"[WFP-PORT53-BLOCK] WireGuard Kill-Switch blockiert lokalen Port 53 (127.0.0.1:53). "
+            f"Lösung: In der WireGuard-App bei '{tun_lbl}' unter [Interface] "
+            f"'DNS = 127.0.0.1, {dns_lbl}' eintragen (Kill-Switch bleibt voll aktiv) "
+            f"oder Kill-Switch deaktivieren."
+        )
+
     def _run_local_bind_selftest(
         self,
-        timeout: float = 3.0,
+        timeout: float = PREFLIGHT_CLIENT_TIMEOUT_SEC,
         verify_upstream: bool = True,
         max_attempts: int = 2,
+        bind_adapters: Optional[Sequence[str]] = None,
     ) -> Tuple[bool, str]:
         """
         Prueft per realer UDP-Abfrage an 127.0.0.1:<port> (und [::1]:<port> falls gebunden):
-          1) Lokaler Listener reagiert deterministisch (Blocklist-Probe).
-          2) Bei verify_upstream=True: Echte Aufloesung von 'example.com' liefert RCODE=0 (NOERROR)
-             ueber den konfigurierten Upstream, BEVOR Windows-Adapter-DNS umgestellt wird.
+          1) Lokaler Loopback-Echo-Health-Check ('healthcheck.eventhorizon.local', Timeout 1.0 s):
+             Erkennt bei 0 empfangenen Paketen & aktivem WireGuard sofort WFP-Port-53-Blockade!
+          2) Bei verify_upstream=True: Echte Aufloesung von 'example.com' (Client-Timeout 3.5 s > 2.5 s Upstream-Budget)
+             liefert RCODE=0 (NOERROR) oder klares SERVFAIL mit echter Upstream-Diagnose.
           3) FIX 1.3: recovery._ipv6_loopback_ready wird NUR True, wenn [::1]:<port> gebunden ist UND antwortet.
         """
+        # Schritt 1: Schneller lokaler Loopback-Health-Check (1.0 s) zur Trennung WFP-Blockade vs. Upstream-Timeout
+        pkt_before = self.received_packets_count
+        sock_hc: Optional[socket.socket] = None
+        try:
+            sock_hc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock_hc.settimeout(LOCAL_HEALTHCHECK_TIMEOUT_SEC)
+            tx_hc = random.randint(1, 65534)
+            probe_hc = build_dns_query_packet(HEALTHCHECK_DOMAIN, qtype=1, tx_id=tx_hc)
+            sock_hc.sendto(probe_hc, (self.bind_host, self.bind_port))
+            hc_data, _ = sock_hc.recvfrom(4096)
+            if len(hc_data) < 12 or struct.unpack("!H", hc_data[:2])[0] != tx_hc:
+                return False, "[upstream_error] Ungueltige Loopback-Healthcheck-Antwort vom lokalen Listener."
+        except (socket.timeout, TimeoutError) as exc:
+            pkt_after = self.received_packets_count
+            if pkt_after == pkt_before and self._is_wireguard_wfp_blocker_candidate(bind_adapters):
+                return False, self._build_wfp_port53_block_message(bind_adapters)
+            return False, (
+                f"[network_timeout] [UDP -> {self.bind_host}:{self.bind_port} | IPv4] "
+                f"Lokaler Loopback-Healthcheck Timeout (Pakete empfangen: {pkt_after - pkt_before}): {exc}"
+            )
+        except Exception as exc:
+            raw_msg = f"[{self.bind_host}:{self.bind_port} | IPv4] {type(exc).__name__}: {exc}"
+            return False, f"[{classify_dns_error(raw_msg)}] {raw_msg}"
+        finally:
+            if sock_hc is not None:
+                try:
+                    sock_hc.close()
+                except Exception:
+                    pass
+
+        # Schritt 2: Echter Upstream-Pre-Flight mit Client-Timeout 3.5 s (> 2.5 s Upstream-Gesamtbudget)
         attempts = max(1, int(max_attempts))
         last_err = ""
-        sock_timeout = max(float(timeout), DOH_TIMEOUT_SEC + 1.0) if verify_upstream else float(timeout)
+        sock_timeout = max(float(timeout), PREFLIGHT_CLIENT_TIMEOUT_SEC) if verify_upstream else float(timeout)
         for attempt in range(attempts):
             sock: Optional[socket.socket] = None
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.settimeout(sock_timeout)
-
-                tx_id = random.randint(1, 65534)
-                probe_local = build_dns_query_packet("doubleclick.net", qtype=1, tx_id=tx_id)
-                sock.sendto(probe_local, (self.bind_host, self.bind_port))
-                data, _ = sock.recvfrom(4096)
-                if len(data) < 12 or struct.unpack("!H", data[:2])[0] != tx_id:
-                    return False, "[upstream_error] Ungueltige DNS-Antwort vom lokalen Listener."
 
                 if verify_upstream and self._effective_mode() != BlackholeMode.KILL_SWITCH:
                     tx_up = random.randint(1, 65534)
@@ -5411,9 +5614,26 @@ class EventHorizonDnsService:
         return False, last_err or f"[network_timeout] [UDP -> {self.bind_host}:{self.bind_port} | IPv4] Pre-Flight-DNS-Timeout."
 
     def stop(self, restore_dns: bool = True) -> Tuple[bool, str]:
+        has_resources = (
+            self._worker_pool is not None
+            or self._udp_sock is not None
+            or self._tcp_sock is not None
+            or self._udp6_sock is not None
+            or self._tcp6_sock is not None
+        )
+        if not self.is_running and not has_resources and not (restore_dns and self.recovery.has_active_backup()):
+            return True, "Event Horizon ist bereits inaktiv."
+
         # FIX 3.4: ZUERST Original-DNS wiederherstellen, SOLANGE der lokale DNS-Socket noch laeuft/gebunden ist!
         restore_msg = ""
         if restore_dns and self.recovery.has_active_backup():
+            if self._active_wg_tunnel_name and (self._active_wg_tunnel_dns or self.upstream.wireguard_dns_ip):
+                fb_srvs = [
+                    p.strip()
+                    for p in re.split(r"[,\s]+", (self._active_wg_tunnel_dns or self.upstream.wireguard_dns_ip))
+                    if p.strip()
+                ]
+                self.recovery.set_tunnel_fallback_dns(self._active_wg_tunnel_name, fb_srvs)
             _, r_msg = self.recovery.restore_dns_from_backup()
             restore_msg = f" | {r_msg}"
 
@@ -5503,6 +5723,8 @@ class EventHorizonDnsService:
                 if getattr(exc, "errno", None) == getattr(errno, "EMSGSIZE", 90):
                     continue
                 break
+            with self._pkt_count_lock:
+                self._received_packets_count += 1
             self._submit_dns_task(self._serve_udp_client, sock, data, client_addr)
 
     def _udp_loop(self) -> None:

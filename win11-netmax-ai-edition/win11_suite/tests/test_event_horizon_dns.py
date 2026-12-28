@@ -1910,6 +1910,202 @@ class TestV240EventHorizonVpnAndFreezeFixes(unittest.TestCase):
             self.assertEqual(resp[3] & 0x0F, 2)
 
 
+class TestV241WfpPort53AndLockFixes(unittest.TestCase):
+    """Regressions- & Abnahmetests fuer v2.4.1 (WFP-Port-53-Blockade, Timeout-Hierarchie, Pause/Stop-Guard)."""
+
+    def test_wfp_port53_block_case_a_aborts_fast_and_enters_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _RecLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("info", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("warn", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("error", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("ok", msg))
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_RecLogger(), bind_port=0)
+            svc.set_wireguard_context(tunnel_name="wg-NL-FREE-92", tunnel_dns="10.2.0.1", tunnel_active=True)
+
+            # Simuliere Fall A: WFP blockiert 127.0.0.1:53 im Kernel -> Timeout auf healthcheck.eventhorizon.local,
+            # received_packets_count bleibt 0 bei aktivem WireGuard-Tunnel.
+            class _FakeWfpSocket:
+                def __init__(self, family: int = socket.AF_INET, _type: int = socket.SOCK_DGRAM) -> None:
+                    self._family = family
+                    self._is_listener = False
+
+                def setsockopt(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def settimeout(self, _t: float) -> None:
+                    pass
+
+                def bind(self, _addr: Any) -> None:
+                    if self._family == socket.AF_INET6:
+                        raise OSError("IPv6 disabled in test")
+                    self._is_listener = True
+
+                def listen(self, _n: int) -> None:
+                    pass
+
+                def getsockname(self) -> tuple[str, int]:
+                    return ("127.0.0.1", 53535)
+
+                def accept(self) -> tuple[Any, Any]:
+                    eh.time.sleep(0.05)
+                    raise socket.timeout("accept timeout")
+
+                def sendto(self, _data: bytes, _addr: Any) -> int:
+                    return len(_data)
+
+                def recvfrom(self, _bufsize: int) -> tuple[bytes, Any]:
+                    if self._is_listener:
+                        eh.time.sleep(0.05)
+                    raise socket.timeout("timed out")
+
+                def close(self) -> None:
+                    pass
+
+            ok_reply = eh.build_blackhole_response(
+                eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x1111),
+                use_nxdomain=False,
+            )
+
+            with (
+                mock.patch.object(eh, "check_port_conflict", return_value=(False, "Port frei")),
+                mock.patch.object(eh.socket, "socket", side_effect=_FakeWfpSocket),
+                mock.patch.object(svc.recovery, "apply_fail_open_system_dns", return_value=(True, "Fail-Open aktiv")) as mock_fo,
+                mock.patch.object(svc.upstream, "_resolve_wireguard_dns_direct", return_value=(ok_reply, "")),
+                mock.patch.object(svc.upstream._https_pool, "post_doh", side_effect=AssertionError("Darf keine DoH-Schleife fahren!")),
+            ):
+                t0 = eh.time.monotonic()
+                ok, msg, meta = svc.start_with_fail_open(
+                    bind_adapters=["Ethernet", "wg-NL-FREE-92"],
+                    prefer_system_doh_on_failure=True,
+                    require_internet_gate=False,
+                )
+                elapsed = eh.time.monotonic() - t0
+
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(ok)
+            self.assertEqual(meta["mode"], "fail_open_system_dns")
+            self.assertEqual(meta["classification"], "wfp_port53_blocked")
+            self.assertTrue(meta["wfp_port53_blocked"])
+            self.assertIn("[WFP-PORT53-BLOCK]", msg)
+            self.assertIn("DNS = 127.0.0.1, 10.2.0.1", msg)
+            mock_fo.assert_called_once()
+            self.assertFalse(svc.is_running)
+
+    def test_wfp_case_b_healthcheck_passes_and_timeout_hierarchy_exposes_servfail(self) -> None:
+        self.assertGreater(eh.PREFLIGHT_CLIENT_TIMEOUT_SEC, eh.DNS_QUERY_MAX_TIMEOUT_SEC)
+        self.assertLessEqual(eh.DNS_QUERY_MAX_TIMEOUT_SEC, 2.5)
+        self.assertLessEqual(eh.LOCAL_HEALTHCHECK_TIMEOUT_SEC, 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), bind_port=0)
+            ok_start, _ = svc.start(bind_adapters=None, require_internet_gate=False)
+            self.assertTrue(ok_start)
+            try:
+                # 1) Lokaler Healthcheck auf healthcheck.eventhorizon.local -> < 50 ms mit 127.0.0.1, kein Upstream-Call
+                hc_q = eh.build_dns_query_packet(eh.HEALTHCHECK_DOMAIN, qtype=1, tx_id=0x2345)
+                with (
+                    mock.patch.object(svc.upstream, "resolve", side_effect=AssertionError("Healthcheck darf Upstream nicht aufrufen!")),
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli,
+                ):
+                    cli.settimeout(1.0)
+                    t0 = eh.time.monotonic()
+                    cli.sendto(hc_q, ("127.0.0.1", svc.bind_port))
+                    hc_resp, _ = cli.recvfrom(4096)
+                    hc_ms = (eh.time.monotonic() - t0) * 1000.0
+                self.assertLess(hc_ms, 500.0)
+                self.assertEqual(struct.unpack("!H", hc_resp[:2])[0], 0x2345)
+                self.assertEqual(struct.unpack("!H", hc_resp[2:4])[0] & 0x000F, 0)
+                self.assertIn(socket.inet_aton("127.0.0.1"), hc_resp[-4:])
+
+                # 2) Upstream-Fehler bei aktivem Healthcheck liefert RCODE=2 (SERVFAIL) mit echter Ursache
+                def _fail_upstream(_raw: bytes) -> None:
+                    svc.upstream.last_error = "[network_timeout] [UDP -> 10.2.0.1:53 | IPv4] TimeoutError: timed out"
+                    return None
+
+                with mock.patch.object(svc.upstream, "resolve", side_effect=_fail_upstream):
+                    ok_pf, msg_pf = svc._run_local_bind_selftest(verify_upstream=True, max_attempts=1)
+                self.assertFalse(ok_pf)
+                self.assertIn("RCODE=2", msg_pf)
+                self.assertIn("10.2.0.1:53", msg_pf)
+                self.assertIn("TimeoutError", msg_pf)
+
+                # 3) Fall B: Healthcheck + Upstream OK -> True
+                with mock.patch.object(
+                    svc.upstream,
+                    "resolve",
+                    side_effect=lambda raw: raw[:2] + b"\x81\x80" + raw[4:],
+                ):
+                    ok_b, _msg_b = svc._run_local_bind_selftest(verify_upstream=True, max_attempts=1)
+                self.assertTrue(ok_b, _msg_b)
+            finally:
+                svc.stop(restore_dns=False)
+
+    def test_stop_restores_tunnel_fallback_dns_without_loopback_only_and_guards_inactive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _RecLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("info", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("warn", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("error", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("ok", msg))
+
+            ps_scripts: list[str] = []
+
+            def _fake_ps(script: str, timeout: int = 12):
+                ps_scripts.append(script)
+                return 0, "", ""
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_RecLogger(), bind_port=0, run_ps_fn=_fake_ps)
+
+            # Inaktiv: stop() & pause_for_seconds() sind sofortiges No-Op ohne Warning-Spam / Timer
+            self.assertFalse(svc.pause_for_seconds(300))
+            self.assertEqual(svc._paused_until_ts, 0.0)
+            self.assertTrue(any("nicht aktiv" in m for lvl, m in logs if lvl == "info"))
+
+            ok_noop, msg_noop = svc.stop(restore_dns=True)
+            self.assertTrue(ok_noop)
+            self.assertIn("inaktiv", msg_noop)
+            self.assertFalse(any(lvl == "warn" for lvl, _ in logs))
+
+            # Aktiver Backup-Restore bei Tunnel mit Loopback-Snapshot -> muss echte Tunnel-DNS 10.2.0.1 herstellen!
+            backup_path = Path(tmp) / "event_horizon_dns_backup.json"
+            backup_path.write_text(
+                json.dumps(
+                    {
+                        "active": True,
+                        "adapters": {"wg-NL-FREE-92": ["127.0.0.1"]},
+                        "tunnel_fallback_dns": {"wg-NL-FREE-92": ["10.2.0.1"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            svc.set_wireguard_context(tunnel_name="wg-NL-FREE-92", tunnel_dns="10.2.0.1", tunnel_active=True)
+            with mock.patch.object(eh.os, "name", "nt"):
+                svc.stop(restore_dns=True)
+
+            self.assertTrue(any("10.2.0.1" in sc and "Set-DnsClientServerAddress" in sc for sc in ps_scripts))
+            self.assertFalse(svc.recovery.has_active_backup())
+
+
 if __name__ == "__main__":
     unittest.main()
 

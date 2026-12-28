@@ -749,6 +749,10 @@ class AutoMtuOptimizerService:
             # Respektiere globale App-Operationssperre (keine Kollision mit Watchdog / Start / Stop)
             if self._op_lock is not None:
                 if not self._op_lock.acquire(blocking=False, op_name="auto_mtu"):
+                    busy_reason = "Uebersprungen: Ein anderer Netzwerk- oder Tunnel-Vorgang laeuft bereits."
+                    fmt_fn = getattr(self._op_lock, "format_busy_message", None)
+                    if callable(fmt_fn):
+                        busy_reason = fmt_fn("Auto-MTU-Messung")
                     entry = self._record_history(
                         trigger,
                         self._tunnel_name,
@@ -756,7 +760,7 @@ class AutoMtuOptimizerService:
                         None,
                         self._current_live_mtu,
                         AutoMtuStatus.LOCKED,
-                        "Uebersprungen: Ein anderer Netzwerk- oder Tunnel-Vorgang laeuft bereits.",
+                        busy_reason,
                     )
                     return entry
                 acquired_op_lock = True
