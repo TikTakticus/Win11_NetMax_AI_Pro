@@ -2106,6 +2106,82 @@ class TestV241WfpPort53AndLockFixes(unittest.TestCase):
             self.assertFalse(svc.recovery.has_active_backup())
 
 
+class TestV242Ipv6DeadEndAaaaFilter(unittest.TestCase):
+    """v2.4.2 FIX 4: Deterministischer AAAA-Filter (NOERROR / 0 Answers) bei IPv4-only-VPN."""
+
+    @staticmethod
+    def _build_a_reply(query_packet: bytes, ipv4: str = "93.184.216.34", ttl: int = 120) -> bytes:
+        parsed = eh.parse_dns_query(query_packet)
+        assert parsed is not None
+        tx_id, req_flags, _qname, _qtype, qclass, q_end = parsed
+        question = query_packet[12:q_end]
+        header = struct.pack("!HHHHHH", tx_id, 0x8180 | (req_flags & 0x0100), 1, 1, 0, 0)
+        rdata = socket.inet_aton(ipv4)
+        answer = struct.pack("!HHHIH", 0xC00C, 1, qclass, ttl, len(rdata)) + rdata
+        return header + question + answer
+
+    def test_aaaa_returns_immediate_nodata_noerror_while_a_resolves_and_logs_once(self) -> None:
+        self.assertEqual(eh.EVENT_HORIZON_VERSION, "2.4.2-ml")
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[tuple[str, str]] = []
+
+            class _RecLogger:
+                def info(self, msg: str) -> None:
+                    logs.append(("info", msg))
+
+                def warn(self, msg: str) -> None:
+                    logs.append(("warn", msg))
+
+                def error(self, msg: str) -> None:
+                    logs.append(("error", msg))
+
+                def ok(self, msg: str) -> None:
+                    logs.append(("ok", msg))
+
+            svc = eh.EventHorizonDnsService(state_dir=Path(tmp), logger=_RecLogger(), bind_port=0)
+
+            # Aktivierung muss genau einmal die geforderte Logzeile ausgeben
+            svc.set_strip_aaaa_when_ipv4_only(True)
+            svc.set_strip_aaaa_when_ipv4_only(True)
+            self.assertTrue(svc.strip_aaaa_when_ipv4_only)
+            expected_log = (
+                "[EventHorizon] IPv4-only-VPN erkannt -> AAAA-Filter aktiv "
+                "(verhindert IPv6-Timeouts in Spielen/Apps)."
+            )
+            matching_logs = [m for _, m in logs if m == expected_log]
+            self.assertEqual(len(matching_logs), 1, f"Logs waren: {logs}")
+
+            # AAAA (QTYPE 28) -> sofort NOERROR (RCODE=0) mit ANCOUNT=0 und 0 Upstream-Aufrufen!
+            q_aaaa = eh.build_dns_query_packet("example.com", qtype=28, tx_id=0xAAAA)
+            with mock.patch.object(
+                svc.upstream,
+                "resolve",
+                side_effect=AssertionError("AAAA-Query darf bei aktivem AAAA-Filter keinen Upstream rufen!"),
+            ):
+                resp_aaaa = svc.handle_dns_packet(q_aaaa)
+            self.assertIsNotNone(resp_aaaa)
+            assert resp_aaaa is not None
+            tx_id, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", resp_aaaa[:12])
+            self.assertEqual(tx_id, 0xAAAA)
+            self.assertEqual(flags & 0x000F, 0)  # NOERROR (kein NXDOMAIN=3, kein SERVFAIL=2)
+            self.assertEqual(qdcount, 1)
+            self.assertEqual(ancount, 0)
+            self.assertEqual(nscount, 0)
+            self.assertEqual(arcount, 0)
+
+            # A (QTYPE 1) -> wird normal ueber Upstream aufgeloest und liefert IPv4-Antwort
+            q_a = eh.build_dns_query_packet("example.com", qtype=1, tx_id=0x4444)
+            fake_a_reply = self._build_a_reply(q_a, ipv4="93.184.216.34")
+            with mock.patch.object(svc.upstream, "resolve", return_value=fake_a_reply) as mock_up:
+                resp_a = svc.handle_dns_packet(q_a)
+            mock_up.assert_called_once()
+            self.assertEqual(resp_a, fake_a_reply)
+
+            # Tunnel-Stopp deaktiviert AAAA-Filter sofort automatisch
+            svc.sync_wireguard_state(tunnel_active=False, tunnel_name="wg-NL-FREE-92", lan_only=True)
+            self.assertFalse(svc.strip_aaaa_when_ipv4_only)
+
+
 if __name__ == "__main__":
     unittest.main()
 

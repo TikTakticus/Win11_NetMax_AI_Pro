@@ -1187,7 +1187,7 @@ class TestConflictResolutionV23(unittest.TestCase):
 
     def test_runtime_isolation_identifiers(self) -> None:
         # Strikt isolierte Kennungen gegenueber der Altversion (Win11NetMaxPro)
-        self.assertEqual(app.APP_VERSION, "2.4.1")
+        self.assertEqual(app.APP_VERSION, "2.4.2")
         self.assertEqual(app.APP_TITLE, "WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON")
         self.assertEqual(app.APP_REPO_URL, "https://github.com/Tiktakticus/win11-netmax-ai-edition")
         self.assertEqual(app.MUTEX_NAME, "Global\\Win11NetMaxAiEditionUnifiedMutex")
@@ -4626,6 +4626,336 @@ class TestV241LockTransparencyAndAnalysisIsolation(unittest.TestCase):
                 self.assertEqual(pmtud_targets[-1], "185.177.126.140")
             finally:
                 engine.logger.close()
+
+
+class TestV242ConfigSsotHygieneAndIpv6Filter(unittest.TestCase):
+    """v2.4.2 Abnahme-Tests: Krypto-Integritaet, SSoT .conf.dpapi Commit, Auto-Hygiene, Anti-Self-Destruct & IPv6-Filter."""
+
+    def _build_engine(self, tmpdir: str) -> app.NetMaxEngine:
+        cfg = app.ConfigManager(Path(tmpdir) / "user_config.json")
+        cfg.set("backup_dir", str(Path(tmpdir) / "backups"))
+        logger = app.AppLogger(Path(tmpdir) / "v242_test.log")
+        self.addCleanup(logger.close)
+        eng = app.NetMaxEngine(cfg, logger)
+        eng.tx_rollback.app_dir = Path(tmpdir)
+        return eng
+
+    def test_crypto_integrity_and_apply_and_commit_profile_wg_nl_free_92(self) -> None:
+        """Hard Constraint #1 & FIX 1: Keys/Endpoint/Address/AllowedIPs bleiben bit-identisch; Staging wird per secure_wipe_file entfernt."""
+        import base64 as _b64
+
+        priv_key = _b64.b64encode(bytes(range(1, 33))).decode("ascii")
+        pub_key = _b64.b64encode(bytes(range(33, 65))).decode("ascii")
+        psk_key = _b64.b64encode(bytes(range(65, 97))).decode("ascii")
+
+        orig_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {priv_key}\n"
+            "Address = 10.2.0.2/32\n"
+            "DNS = 10.2.0.1, fritz.box, 2606:4700:4700::1111\n"
+            "MTU = 1420\n\n"
+            "[Peer]\n"
+            f"PublicKey = {pub_key}\n"
+            f"PresharedKey = {psk_key}\n"
+            "Endpoint = 185.177.126.140:51820\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+        )
+        before_imm = app.extract_immutable_wireguard_fields(orig_conf)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            engine = self._build_engine(tmpdir)
+            src_conf = base / "wg-NL-FREE-92.conf"
+            src_conf.write_text(orig_conf, encoding="utf-8")
+            staging_dir = base / "staging"
+
+            fake_wg = base / "wireguard.exe"
+            fake_wg.write_bytes(b"WG")
+            captured_staged_text: List[str] = []
+            captured_staged_path: List[Path] = []
+
+            def fake_run_cmd(cmd, timeout=12):
+                if "/installtunnelservice" in cmd:
+                    p = Path(cmd[-1])
+                    captured_staged_path.append(p)
+                    captured_staged_text.append(p.read_text(encoding="utf-8"))
+                    return 0, "", ""
+                return 0, "", ""
+
+            with (
+                mock.patch.object(app, "is_windows", return_value=False),
+                mock.patch.object(engine, "find_wireguard_exe", return_value=fake_wg),
+                mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd),
+                mock.patch.object(engine, "stop_conflicting_tunnels", return_value=[]),
+                mock.patch.object(engine, "ensure_tunnel_manual_startup", return_value=True),
+                mock.patch.object(engine, "apply_live_interface_mtu", return_value=(True, "OK")) as mock_mtu,
+                mock.patch.object(engine, "verify_tunnel_connectivity", return_value=True),
+                mock.patch.object(engine, "discover_tunnels", return_value=[]),
+                mock.patch.object(engine, "probe_ipv6_tunnel_reachability", return_value=(False, "IPv6 timeout")),
+            ):
+                ok, msg, meta = engine.apply_and_commit_profile(
+                    source_conf=src_conf,
+                    include_event_horizon_dns=True,
+                    target_mtu_override=1380,
+                    verify=True,
+                    run_auto_cleanup=False,
+                    staging_dir=staging_dir,
+                )
+
+            self.assertTrue(ok, msg)
+            self.assertTrue(meta["immutable_verified"])
+            self.assertTrue(meta["verified"])
+            self.assertTrue(meta["staging_wiped"])
+            self.assertEqual(meta["mtu"], 1380)
+            self.assertEqual(meta["dns"], ["127.0.0.1", "10.2.0.1"])
+            self.assertEqual(engine.config.get("selected_tunnel"), "wg-NL-FREE-92")
+            self.assertTrue(engine.event_horizon.strip_aaaa_when_ipv4_only)
+            mock_mtu.assert_called_once()
+
+            # Staging-Datei wurde in WireGuard eingelesen und danach sicher ueberschrieben & entfernt
+            self.assertEqual(len(captured_staged_text), 1)
+            staged_txt = captured_staged_text[0]
+            self.assertFalse(captured_staged_path[0].exists())
+
+            # Bit-Identitaet aller unveraenderlichen Felder pruefen
+            after_imm = app.extract_immutable_wireguard_fields(staged_txt)
+            self.assertEqual(after_imm, before_imm)
+            self.assertIn("MTU = 1380", staged_txt)
+            self.assertIn("PersistentKeepalive = 25", staged_txt)
+            self.assertIn("DNS = 127.0.0.1, 10.2.0.1", staged_txt)
+            self.assertNotIn("fritz.box", staged_txt)
+            self.assertNotIn("2606:4700:4700::1111", staged_txt)
+
+            # Strikte Ablehnung von Server-Config, wireguard_example und defektem Base64-Key
+            server_conf = (
+                f"[Interface]\nPrivateKey = {priv_key}\nListenPort = 51820\nAddress = 10.0.0.1/24\n\n"
+                f"[Peer]\nPublicKey = {pub_key}\nAllowedIPs = 10.0.0.2/32\n"
+            )
+            self.assertFalse(app.validate_client_config_strict(server_conf, profile_name="wg_config")[0])
+            self.assertFalse(app.validate_client_config_strict(orig_conf, profile_name="wireguard_example")[0])
+            bad_key_conf = orig_conf.replace(priv_key, "SHORT_BAD_KEY")
+            self.assertFalse(app.validate_client_config_strict(bad_key_conf, profile_name="broken")[0])
+
+            # secure_wipe_file: schuetzt Verzeichnisse & Systemdateien, entfernt regulaere Datei vollstaendig
+            self.assertFalse(app.secure_wipe_file(staging_dir)[0])
+            self.assertFalse(app.secure_wipe_file(Path("/etc/passwd"))[0])
+            wipe_target = base / "secret_tmp.conf"
+            wipe_target.write_text("PrivateKey = topsecret", encoding="utf-8")
+            self.assertTrue(app.secure_wipe_file(wipe_target)[0])
+            self.assertFalse(wipe_target.exists())
+
+    def test_hygiene_classification_cleanup_and_anti_self_destruct_offline(self) -> None:
+        """FIX 2 & Hard Constraint #3: wg_config/wireguard_example weg, MasterConfigxx geschuetzt, wg-NL-FREE-92 bleibt, Offline loescht 0."""
+        import base64 as _b64
+
+        priv_key = _b64.b64encode(bytes(range(10, 42))).decode("ascii")
+        pub_key = _b64.b64encode(bytes(range(42, 74))).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            engine = self._build_engine(tmpdir)
+            conf_dir = base / "profiles"
+            conf_dir.mkdir(parents=True, exist_ok=True)
+            fake_wg = base / "wireguard.exe"
+            fake_wg.write_bytes(b"WG")
+
+            # 1) wg_config: Server-Config ohne Endpoint -> INVALID_OR_OBSOLETE
+            srv_path = conf_dir / "wg_config.conf"
+            srv_path.write_text(
+                f"[Interface]\nPrivateKey = {priv_key}\nListenPort = 51820\nAddress = 192.168.178.1/24\n\n"
+                f"[Peer]\nPublicKey = {pub_key}\nAllowedIPs = 192.168.178.201/32\n",
+                encoding="utf-8",
+            )
+            t_srv = app.TunnelInfo(
+                name="wg_config",
+                service_name="WireGuardTunnel$wg_config",
+                conf_path=srv_path,
+            )
+
+            # 2) wireguard_example: Dummy-Config -> INVALID_OR_OBSOLETE
+            ex_path = conf_dir / "wireguard_example.conf"
+            ex_path.write_text(
+                f"[Interface]\nPrivateKey = {priv_key}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {pub_key}\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\n",
+                encoding="utf-8",
+            )
+            t_ex = app.TunnelInfo(
+                name="wireguard_example",
+                service_name="WireGuardTunnel$wireguard_example",
+                conf_path=ex_path,
+            )
+
+            # 3) MasterConfigxx: FRITZ!Box Home-Loopback -> STANDBY_HOME_ONLY (geschuetzt!)
+            fritz_path = conf_dir / "MasterConfigxx.conf"
+            fritz_path.write_text(
+                f"[Interface]\nPrivateKey = {priv_key}\nAddress = 192.168.178.201/24\nDNS = 192.168.178.1\n\n"
+                f"[Peer]\nPublicKey = {pub_key}\nEndpoint = home.myfritz.net:53165\nAllowedIPs = 0.0.0.0/0\n",
+                encoding="utf-8",
+            )
+            t_fritz = app.TunnelInfo(
+                name="MasterConfigxx",
+                service_name="WireGuardTunnel$MasterConfigxx",
+                conf_path=fritz_path,
+                endpoint="home.myfritz.net:53165",
+                dns="192.168.178.1",
+            )
+            engine.intent_watchdog.mark_home_loopback_blocked(
+                "MasterConfigxx", "fp_home", "[HEIMNETZ-SCHUTZ] FRITZ!Box Loopback"
+            )
+
+            # 4) wg-NL-FREE-92: Verifiziertes ACTIVE_BEST
+            best_dpapi = conf_dir / "wg-NL-FREE-92.conf.dpapi"
+            best_dpapi.write_bytes(b"DPAPI_ENCRYPTED_PAYLOAD")
+            t_best = app.TunnelInfo(
+                name="wg-NL-FREE-92",
+                service_name="WireGuardTunnel$wg-NL-FREE-92",
+                service_exists=True,
+                service_status="Running",
+                wintun_up=True,
+                is_official=True,
+                is_dpapi=True,
+                official_conf_path=best_dpapi,
+                conf_path=best_dpapi,
+                live_mtu=1380,
+                dns="127.0.0.1, 10.2.0.1",
+            )
+            engine.intent_watchdog.mark_verified_online("wg-NL-FREE-92", "fp_home")
+
+            # 5) Veraltete .conf.bak-Datei
+            stale_bak = conf_dir / "old_replaced.conf.bak"
+            stale_bak.write_text("stale backup", encoding="utf-8")
+
+            all_tunnels = [t_srv, t_ex, t_fritz, t_best]
+            uninstalled: List[str] = []
+
+            def fake_run_cmd(cmd, timeout=12):
+                if "/uninstalltunnelservice" in cmd:
+                    uninstalled.append(str(cmd[-1]))
+                return 0, "", ""
+
+            # --- Anti-Self-Destruct bei LAN_OK == False: 0 Profile geloescht! ---
+            with (
+                mock.patch.object(app, "is_windows", return_value=False),
+                mock.patch.object(engine, "find_wireguard_exe", return_value=fake_wg),
+                mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd),
+            ):
+                res_offline = engine.auto_cleanup_profiles(
+                    verified_best_tunnel="wg-NL-FREE-92",
+                    lan_ok=False,
+                    tunnels=all_tunnels,
+                    extra_search_dirs=[conf_dir],
+                )
+            self.assertFalse(res_offline["ok"])
+            self.assertTrue(res_offline["aborted_offline"])
+            self.assertEqual(res_offline["removed"], [])
+            self.assertEqual(uninstalled, [])
+            self.assertTrue(srv_path.exists())
+            self.assertTrue(ex_path.exists())
+            self.assertTrue(fritz_path.exists())
+            self.assertTrue(best_dpapi.exists())
+
+            # --- Online-Hygiene mit verifiziertem ACTIVE_BEST ---
+            with (
+                mock.patch.object(app, "is_windows", return_value=False),
+                mock.patch.object(engine, "find_wireguard_exe", return_value=fake_wg),
+                mock.patch.object(app, "run_cmd", side_effect=fake_run_cmd),
+            ):
+                res_clean = engine.auto_cleanup_profiles(
+                    verified_best_tunnel="wg-NL-FREE-92",
+                    lan_ok=True,
+                    tunnels=all_tunnels,
+                    extra_search_dirs=[conf_dir],
+                )
+
+            self.assertTrue(res_clean["ok"])
+            self.assertEqual(res_clean["kept_best"], "wg-NL-FREE-92")
+            removed_names = {entry["name"] for entry in res_clean["removed"]}
+            self.assertEqual(removed_names, {"wg_config", "wireguard_example"})
+            self.assertEqual(set(uninstalled), {"wg_config", "wireguard_example"})
+            self.assertIn("MasterConfigxx", res_clean["protected"])
+
+            # Dateien verifizieren: Altlasten & .bak weg, MasterConfigxx & wg-NL-FREE-92 intakt!
+            self.assertFalse(srv_path.exists())
+            self.assertFalse(ex_path.exists())
+            self.assertFalse(stale_bak.exists())
+            self.assertTrue(fritz_path.exists())
+            self.assertTrue(best_dpapi.exists())
+            self.assertEqual(engine.config.get("selected_tunnel"), "wg-NL-FREE-92")
+
+            log_text = (base / "v242_test.log").read_text(encoding="utf-8")
+            self.assertIn("[Hygiene] Entfernt & sicher überschrieben: 'wg_config'", log_text)
+            self.assertIn("[Hygiene] Entfernt & sicher überschrieben: 'wireguard_example'", log_text)
+
+            # --- Ohne verifiziertes ACTIVE_BEST darf ein gueltiges Client-Profil NIEMALS geloescht werden ---
+            valid_unverified = conf_dir / "backup_valid_vpn.conf"
+            valid_unverified.write_text(
+                f"[Interface]\nPrivateKey = {priv_key}\nAddress = 10.9.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {pub_key}\nEndpoint = 198.51.100.44:51820\nAllowedIPs = 0.0.0.0/0\n",
+                encoding="utf-8",
+            )
+            t_unverified = app.TunnelInfo(
+                name="backup_valid_vpn",
+                service_name="WireGuardTunnel$backup_valid_vpn",
+                conf_path=valid_unverified,
+            )
+            with (
+                mock.patch.object(app, "is_windows", return_value=False),
+                mock.patch.object(engine, "find_wireguard_exe", return_value=fake_wg),
+                mock.patch.object(app, "run_cmd", return_value=(0, "", "")),
+            ):
+                res_no_best = engine.auto_cleanup_profiles(
+                    verified_best_tunnel=None,
+                    lan_ok=True,
+                    tunnels=[t_unverified],
+                    extra_search_dirs=[conf_dir],
+                )
+            self.assertTrue(res_no_best["ok"])
+            self.assertEqual(res_no_best["removed"], [])
+            self.assertTrue(valid_unverified.exists())
+
+    def test_zero_confusion_ui_helpers_and_ipv6_probe_aaaa_wiring(self) -> None:
+        """FIX 3 & FIX 4: Single-Truth-Status, Dropdown-Filterung, Pinning & IPv6-Probe -> AAAA-Filter."""
+        truth = app.format_single_truth_status_line("wg-NL-FREE-92", 1380, True, True)
+        self.assertEqual(
+            truth,
+            "Aktives Best-Profil (in WireGuard gespeichert): wg-NL-FREE-92 | MTU: 1380 B | DNS: Event Horizon | Status: ONLINE",
+        )
+        hyg = app.format_hygiene_summary_line(3, 1)
+        self.assertEqual(hyg, "Bereinigt: 3 Altlasten | Geschützt (Unterwegs): 1")
+
+        tunnels = [
+            app.TunnelInfo(name="wg-NL-FREE-92", service_name="WireGuardTunnel$wg-NL-FREE-92"),
+            app.TunnelInfo(name="wg_config", service_name="WireGuardTunnel$wg_config"),
+            app.TunnelInfo(name="wireguard_example", service_name="WireGuardTunnel$wireguard_example"),
+            app.TunnelInfo(name="MasterConfigxx", service_name="WireGuardTunnel$MasterConfigxx"),
+        ]
+        filtered = app.filter_dropdown_tunnel_names(
+            tunnels,
+            invalid_or_hidden_names=["wg_config", "wireguard_example"],
+            keep_selected="wg-NL-FREE-92",
+        )
+        self.assertEqual(filtered, ["wg-NL-FREE-92", "MasterConfigxx"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = self._build_engine(tmpdir)
+            engine.set_tunnel_pinned("MasterConfigxx", True)
+            self.assertTrue(engine.is_tunnel_pinned("MasterConfigxx"))
+            self.assertIn("MasterConfigxx", engine.get_pinned_remote_profiles())
+
+            # IPv6-Probe schlaegt fehl -> AAAA-Filter aktiv
+            with mock.patch.object(engine, "probe_ipv6_tunnel_reachability", return_value=(False, "timeout")):
+                self.assertTrue(engine.sync_ipv6_aaaa_filter_for_tunnel("wg-NL-FREE-92", True))
+                self.assertTrue(engine.event_horizon.strip_aaaa_when_ipv4_only)
+
+            # IPv6-Probe erfolgreich -> AAAA-Filter sofort wieder aus
+            with mock.patch.object(engine, "probe_ipv6_tunnel_reachability", return_value=(True, "[2606:4700:4700::1111]:443")):
+                self.assertFalse(engine.sync_ipv6_aaaa_filter_for_tunnel("wg-NL-FREE-92", True))
+                self.assertFalse(engine.event_horizon.strip_aaaa_when_ipv4_only)
+
+            # Tunnel gestoppt -> AAAA-Filter aus
+            engine.event_horizon.set_strip_aaaa_when_ipv4_only(True)
+            self.assertFalse(engine.sync_ipv6_aaaa_filter_for_tunnel("wg-NL-FREE-92", False))
+            self.assertFalse(engine.event_horizon.strip_aaaa_when_ipv4_only)
 
 
 if __name__ == "__main__":

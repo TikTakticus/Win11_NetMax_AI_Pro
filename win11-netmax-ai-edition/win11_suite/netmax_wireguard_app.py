@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Tiktakticus
 """
-WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON (v2.4.1)
+WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON (v2.4.2)
 =============================================================
 Privates, inoffizielles, nicht-kommerzielles Open-Source-Projekt (MIT License).
 Copyright (c) 2026 Tiktakticus — https://github.com/Tiktakticus/win11-netmax-ai-edition
@@ -149,7 +149,7 @@ except Exception:
 # ==============================================================================
 
 APP_TITLE = "WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON"
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 APP_AUTHOR = "Tiktakticus"
 APP_REPO_URL = "https://github.com/Tiktakticus/win11-netmax-ai-edition"
 HTTP_USER_AGENT = f"Win11NetMaxAI/{APP_VERSION} (+{APP_REPO_URL})"
@@ -429,6 +429,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_mtu_confirm_count": 2,
     "auto_mtu_cooldown_min": 15,
     "auto_mtu_fallback_hosts": "1.1.1.1, 9.9.9.9",
+    "pinned_remote_profiles": [],
+    "unpinned_home_profiles": [],
+    "auto_cleanup_profiles_enabled": True,
+    "hygiene_cleaned_total": 0,
 }
 
 
@@ -1379,6 +1383,10 @@ class SystemState:
     handshake_age: str = "—"
     last_connectivity_diagnosis: str = ""
     tunnels: List[TunnelInfo] = field(default_factory=list)
+    hygiene_cleaned_count: int = 0
+    hygiene_protected_count: int = 0
+    hygiene_hidden_profiles: List[str] = field(default_factory=list)
+    hygiene_invalid_profiles: List[str] = field(default_factory=list)
 
 
 # ==============================================================================
@@ -1830,6 +1838,489 @@ def inject_event_horizon_loopback_dns_in_conf(
 
     out_text = "\n".join(new_lines).rstrip() + "\n"
     return out_text, changed, new_dns_line
+
+
+# ==============================================================================
+# v2.4.2 CONFIG-SSOT, SECURE WIPE, AUTO-HYGIENE & IPV6-PROBE HELPER
+# ==============================================================================
+
+_WIREGUARD_KEY_PLACEHOLDER_MARKERS = (
+    "<",
+    ">",
+    "replace",
+    "your_",
+    "example",
+    "placeholder",
+    "...",
+    "changeme",
+)
+
+_SECURE_WIPE_FORBIDDEN_SUFFIXES = {
+    ".exe",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".ocx",
+    ".msi",
+    ".cpl",
+    ".scr",
+}
+
+
+class ProfileHygieneClass(Enum):
+    ACTIVE_BEST = "ACTIVE_BEST"
+    STANDBY_HOME_ONLY = "STANDBY_HOME_ONLY"
+    INVALID_OR_OBSOLETE = "INVALID_OR_OBSOLETE"
+
+
+@dataclass
+class HygieneClassificationItem:
+    name: str
+    hygiene_class: ProfileHygieneClass
+    reason: str
+    strictly_invalid: bool = False
+    is_pinned: bool = False
+    tunnel: Optional[TunnelInfo] = None
+    score: Tuple[int, float, float] = (0, 9999.0, 100.0)
+
+
+def _is_protected_system_path(path: Path) -> bool:
+    """Schuetzt Betriebssystem-Pfade und ausfuehrbare Systemdateien strikt vor secure_wipe_file()."""
+    try:
+        resolved = path.resolve()
+    except Exception:
+        resolved = path
+    if resolved.suffix.lower() in _SECURE_WIPE_FORBIDDEN_SUFFIXES:
+        return True
+    parts_low = [p.lower() for p in resolved.parts]
+    win_sys_roots = {"windows", "system32", "syswow64", "winsxs", "boot"}
+    if any(p in win_sys_roots for p in parts_low):
+        return True
+    unix_sys_roots = {"etc", "usr", "bin", "sbin", "boot", "proc", "sys", "dev", "lib", "lib64"}
+    if len(parts_low) >= 2 and parts_low[0] == "/" and parts_low[1] in unix_sys_roots:
+        return True
+    return False
+
+
+def secure_wipe_file(path: Path) -> Tuple[bool, str]:
+    """
+    Ueberschreibt eine reguläre Datei vor dem Loeschen mit Kryptozufallsdaten + Nullen und entfernt sie.
+
+    Hardware-Hinweis (Transparenz):
+      Auf SSDs/NVMe mit Wear-Leveling, FTL oder Copy-on-Write-Dateisystemen ist ein User-Space-Overwrite
+      systembedingt Best-Effort. Der primaere Datenschutz-Schutz gegen Klartext-Leaks ist daher das
+      sofortige Entfernen temporaerer Klartext-.conf-Dateien direkt nach der DPAPI-Uebernahme in WireGuard.
+    """
+    if path is None:
+        return False, "Kein Pfad angegeben."
+    try:
+        target = Path(path)
+    except Exception as exc:
+        return False, f"Ungültiger Pfad: {exc}"
+
+    if not target.exists() and not target.is_symlink():
+        return False, "Datei existiert nicht."
+    if target.is_symlink():
+        return False, "Symlinks werden aus Sicherheitsgründen nicht überschrieben."
+    if target.is_dir():
+        return False, "Verzeichnisse werden von secure_wipe_file() nicht gelöscht."
+    if not target.is_file():
+        return False, "Ziel ist keine reguläre Datei."
+    if _is_protected_system_path(target):
+        return False, f"Systemdatei/geschützter Pfad verweigert: {target}"
+
+    chunk_size = 1024 * 1024  # 1 MiB Chunks gegen RAM-Spitzen bei groesseren Dateien
+    try:
+        try:
+            os.chmod(target, 0o600)
+        except Exception:
+            pass
+        with open(target, "r+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > 0:
+                # Pass 1: Kryptografisch zufaellige Bytes ueber volle Dateilaenge
+                fh.seek(0)
+                remaining = size
+                while remaining > 0:
+                    n = min(chunk_size, remaining)
+                    fh.write(os.urandom(n))
+                    remaining -= n
+                fh.flush()
+                os.fsync(fh.fileno())
+
+                # Pass 2: Null-Bytes ueber volle Dateilaenge
+                fh.seek(0)
+                remaining = size
+                while remaining > 0:
+                    n = min(chunk_size, remaining)
+                    fh.write(b"\x00" * n)
+                    remaining -= n
+                fh.flush()
+                os.fsync(fh.fileno())
+        os.unlink(target)
+        return True, "Sicher überschrieben & entfernt."
+    except Exception as exc:
+        return False, f"secure_wipe_file fehlgeschlagen: {exc}"
+
+
+def validate_wireguard_base64_key(value: str) -> bool:
+    """Prueft einen WireGuard-Schluessel (exakt 44 Zeichen gueltiges Base64 -> 32 Byte dekodiert)."""
+    clean = (value or "").strip()
+    if len(clean) != 44:
+        return False
+    low = clean.lower()
+    if any(marker in low for marker in _WIREGUARD_KEY_PLACEHOLDER_MARKERS):
+        return False
+    try:
+        raw = base64.b64decode(clean.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    return len(raw) == 32
+
+
+def extract_immutable_wireguard_fields(conf_text: str) -> Dict[str, Any]:
+    """
+    Extrahiert alle unveraenderlichen kryptografischen Identitaets- & Routing-Felder einer
+    WireGuard-.conf (PrivateKey, PublicKey, PresharedKey, Address, Endpoint, AllowedIPs)
+    zur Bit-Identitaets-Verifikation vor/nach Optimierungen.
+    """
+    fields: Dict[str, Any] = {
+        "PrivateKey": "",
+        "Address": "",
+        "PublicKey": [],
+        "PresharedKey": [],
+        "Endpoint": [],
+        "AllowedIPs": [],
+    }
+    section = ""
+    for raw_line in (conf_text or "").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line.strip("[]").strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k_low = k.strip().lower()
+        val = v.strip()
+        if section == "interface":
+            if k_low == "privatekey" and not fields["PrivateKey"]:
+                fields["PrivateKey"] = val
+            elif k_low == "address" and not fields["Address"]:
+                fields["Address"] = val
+        elif section == "peer":
+            if k_low == "publickey":
+                fields["PublicKey"].append(val)
+            elif k_low == "presharedkey":
+                fields["PresharedKey"].append(val)
+            elif k_low == "endpoint":
+                fields["Endpoint"].append(val)
+            elif k_low == "allowedips":
+                fields["AllowedIPs"].append(val)
+    return fields
+
+
+def is_example_or_dummy_profile_name(name: str) -> bool:
+    """Erkennt Beispiel-/Dummy-Profile wie 'wireguard_example' oder 'wg_example' deterministisch."""
+    clean = (name or "").strip().lower()
+    if not clean:
+        return False
+    if clean in ("wireguard_example", "wg_example", "example", "dummy", "template"):
+        return True
+    if "wireguard_example" in clean or "wg_example" in clean:
+        return True
+    if clean.endswith("_example") or clean.endswith("-example") or clean.endswith(".example"):
+        return True
+    if clean.startswith("example_") or clean.startswith("dummy_"):
+        return True
+    return False
+
+
+def validate_client_config_strict(
+    conf_text: str,
+    profile_name: str = "",
+    local_gateway: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Strikte Schema- & Sicherheitspruefung (FIX 1):
+    - Lehnt Beispiel-/Dummy-Dateien, Server-Configs (ListenPort ohne Endpoint) und kaputte Profile sofort ab.
+    - Prueft Base64-PrivateKey (44 Zeichen, 32 Byte), Base64-PublicKey (44 Zeichen, 32 Byte),
+      optionales PresharedKey, gueltigen [Peer]-Endpoint (host:port) und gueltige [Interface]-Address.
+    """
+    if is_example_or_dummy_profile_name(profile_name):
+        return False, f"Beispiel-/Dummy-Profil '{profile_name}' abgelehnt."
+
+    base_ok, base_reason = validate_client_config(conf_text, local_gateway=local_gateway)
+    if not base_ok:
+        return False, base_reason
+
+    imm = extract_immutable_wireguard_fields(conf_text)
+    if not imm["PrivateKey"] or not validate_wireguard_base64_key(imm["PrivateKey"]):
+        return False, "Ungültiger oder fehlender [Interface] PrivateKey (erforderlich: 44 Zeichen Base64 / 32 Byte)."
+
+    if not imm["Address"]:
+        return False, "Fehlende [Interface] Address in der WireGuard-Konfiguration."
+    valid_addr_found = False
+    for token in str(imm["Address"]).split(","):
+        t_clean = token.strip()
+        if not t_clean:
+            continue
+        try:
+            if "/" in t_clean:
+                ipaddress.ip_interface(t_clean)
+            else:
+                ipaddress.ip_address(t_clean)
+            valid_addr_found = True
+        except ValueError:
+            return False, f"Ungültige [Interface] Address '{t_clean}'."
+    if not valid_addr_found:
+        return False, "Keine gültige IP-Adresse in [Interface] Address gefunden."
+
+    pub_keys = imm["PublicKey"]
+    if not pub_keys or not all(validate_wireguard_base64_key(pk) for pk in pub_keys):
+        return False, "Ungültiger oder fehlender [Peer] PublicKey (erforderlich: 44 Zeichen Base64 / 32 Byte)."
+
+    psk_list = imm["PresharedKey"]
+    if psk_list and not all(validate_wireguard_base64_key(psk) for psk in psk_list):
+        return False, "Ungültiger [Peer] PresharedKey (erforderlich: 44 Zeichen Base64 / 32 Byte)."
+
+    return True, "OK"
+
+
+def synthesize_optimal_client_conf(
+    original_text: str,
+    target_mtu: int,
+    include_event_horizon_dns: bool = True,
+    reachable_ipv4_dns: Optional[Sequence[str]] = None,
+    drop_ipv6_dns: bool = True,
+    target_keepalive: int = OPTIMAL_KEEPALIVE_SEC,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Wissenschaftliche Parameter-Synthese (FIX 1, Hard Constraints):
+    - Unveraenderliche Identitaetsfelder (PrivateKey, PublicKey, PresharedKey, Address, Endpoint, AllowedIPs)
+      bleiben garantiert BIT-IDENTISCH (per Runtime-Assertion verifiziert).
+    - Optimiert ausschliesslich verhandelbare Transport-/DNS-Parameter:
+      * MTU (Floor >= 1280, Cap <= 1420)
+      * PersistentKeepalive = 25
+      * DNS rein numerisch (entfernt Hostnamen wie fritz.box sowie tote/nicht gewuenschte IPv6-DNS);
+        bei aktivem/gewuenschtem Event Horizon im WFP-kompatiblen Format '127.0.0.1, <IPv4-Tunnel-DNS>'.
+    """
+    before_immutable = extract_immutable_wireguard_fields(original_text)
+    safe_mtu = max(WG_MTU_MIN_FLOOR, min(1420, int(target_mtu)))
+    safe_ka = max(0, min(65535, int(target_keepalive)))
+
+    lines = (original_text or "").splitlines()
+    new_lines: List[str] = []
+    section = ""
+    mtu_written = False
+    dns_written = False
+    keepalive_written = False
+    removed_dns: List[str] = []
+    final_dns: List[str] = []
+
+    fallback_v4: List[str] = []
+    for cand in (reachable_ipv4_dns or []):
+        c_str = str(cand or "").strip()
+        if not c_str or c_str == "127.0.0.1":
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(c_str)
+            if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_unspecified:
+                if str(ip_obj) not in fallback_v4:
+                    fallback_v4.append(str(ip_obj))
+        except ValueError:
+            continue
+
+    def _build_sanitized_dns(raw_dns_val: str) -> List[str]:
+        kept_v4: List[str] = []
+        kept_v6: List[str] = []
+        raw_tokens = [tok.strip() for tok in re.split(r"[,\s]+", raw_dns_val or "") if tok.strip()]
+        for tok in raw_tokens:
+            try:
+                ip_obj = ipaddress.ip_address(tok)
+            except ValueError:
+                removed_dns.append(tok)
+                continue
+            ip_str = str(ip_obj)
+            if ip_obj.is_loopback:
+                continue
+            if ip_obj.is_unspecified:
+                removed_dns.append(tok)
+                continue
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                if ip_str not in kept_v4:
+                    kept_v4.append(ip_str)
+            else:
+                if drop_ipv6_dns:
+                    removed_dns.append(tok)
+                elif ip_str not in kept_v6:
+                    kept_v6.append(ip_str)
+
+        if reachable_ipv4_dns is not None and fallback_v4:
+            # Wenn explizit erreichbare IPv4-DNS-Server uebergeben wurden, diese nutzen/vorziehen
+            filtered_v4 = [ip for ip in kept_v4 if ip in fallback_v4]
+            for ip in fallback_v4:
+                if ip not in filtered_v4:
+                    filtered_v4.append(ip)
+            kept_v4 = filtered_v4
+
+        result: List[str] = []
+        if include_event_horizon_dns:
+            result.append("127.0.0.1")
+        for ip in kept_v4:
+            if ip not in result:
+                result.append(ip)
+        if not drop_ipv6_dns:
+            for ip in kept_v6:
+                if ip not in result:
+                    result.append(ip)
+        return result
+
+    def flush_section_defaults(closing_section: str) -> None:
+        nonlocal mtu_written, dns_written, keepalive_written, final_dns
+        if closing_section == "interface":
+            if not mtu_written:
+                new_lines.append(f"MTU = {safe_mtu}")
+                mtu_written = True
+            if not dns_written and (include_event_horizon_dns or fallback_v4):
+                synthesized = _build_sanitized_dns("")
+                if synthesized:
+                    final_dns = list(synthesized)
+                    new_lines.append(f"DNS = {', '.join(synthesized)}")
+                    dns_written = True
+        elif closing_section == "peer":
+            if not keepalive_written and safe_ka > 0:
+                new_lines.append(f"PersistentKeepalive = {safe_ka}")
+                keepalive_written = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            flush_section_defaults(section)
+            section = stripped.strip("[]").strip().lower()
+            new_lines.append(line)
+            continue
+
+        if section == "interface" and re.match(r"^\s*MTU\s*=", line, re.IGNORECASE):
+            new_lines.append(f"MTU = {safe_mtu}")
+            mtu_written = True
+            continue
+
+        if section == "interface" and re.match(r"^\s*DNS\s*=", line, re.IGNORECASE):
+            _, val = line.split("=", 1)
+            synthesized = _build_sanitized_dns(val)
+            if synthesized:
+                final_dns = list(synthesized)
+                new_lines.append(f"DNS = {', '.join(synthesized)}")
+            dns_written = True
+            continue
+
+        if section == "peer" and re.match(r"^\s*PersistentKeepalive\s*=", line, re.IGNORECASE):
+            if safe_ka > 0:
+                new_lines.append(f"PersistentKeepalive = {safe_ka}")
+                keepalive_written = True
+            else:
+                new_lines.append(line)
+            continue
+
+        new_lines.append(line)
+
+    flush_section_defaults(section)
+    out_text = "\n".join(new_lines).rstrip() + "\n"
+
+    after_immutable = extract_immutable_wireguard_fields(out_text)
+    if after_immutable != before_immutable:
+        raise ValueError(
+            "Kryptografie-Integritätsfehler: Unveränderliche WireGuard-Felder wurden verändert!"
+        )
+
+    return out_text, {
+        "mtu": safe_mtu,
+        "keepalive": safe_ka,
+        "dns": final_dns,
+        "removed_dns": removed_dns,
+    }
+
+
+def probe_ipv6_tunnel_reachability(
+    timeout_sec: float = 1.5,
+    targets: Optional[Sequence[Tuple[str, int]]] = None,
+) -> Tuple[bool, str]:
+    """
+    FIX 4: Reale IPv6-TCP-Erreichbarkeitspruefung durch das aktuelle Routing
+    zu [2606:4700:4700::1111]:443 oder [2620:fe::fe]:443 (Timeout 1.5 s).
+    """
+    probe_targets = list(targets) if targets else [
+        ("2606:4700:4700::1111", 443),
+        ("2620:fe::fe", 443),
+    ]
+    safe_timeout = max(0.2, min(5.0, float(timeout_sec)))
+    if not getattr(socket, "has_ipv6", False):
+        return False, "IPv6 im OS/Python-Socket-Stack nicht verfügbar"
+
+    last_err = "Keine IPv6-Antwort"
+    for host, port in probe_targets:
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            sock.settimeout(safe_timeout)
+            sock.connect((host, int(port), 0, 0))
+            return True, f"[{host}]:{port}"
+        except Exception as exc:
+            last_err = f"[{host}]:{port} ({exc})"
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return False, last_err
+
+
+def format_single_truth_status_line(
+    tunnel_name: str,
+    mtu: Optional[int],
+    event_horizon_active: bool,
+    online: bool,
+) -> str:
+    """Formatiert die zentrale Single-Truth-Statuszeile (FIX 3)."""
+    name_txt = (tunnel_name or "").strip() or "Kein Profil"
+    mtu_txt = f"{int(mtu)} B" if (mtu is not None and int(mtu) > 0) else "—"
+    dns_txt = "Event Horizon" if event_horizon_active else "System"
+    status_txt = "ONLINE" if online else "PAUSIERT"
+    return (
+        f"Aktives Best-Profil (in WireGuard gespeichert): {name_txt} | "
+        f"MTU: {mtu_txt} | DNS: {dns_txt} | Status: {status_txt}"
+    )
+
+
+def format_hygiene_summary_line(cleaned_count: int, protected_count: int) -> str:
+    """Formatiert die kompakte Hygiene-Zeile (FIX 3)."""
+    return f"Bereinigt: {max(0, int(cleaned_count))} Altlasten | Geschützt (Unterwegs): {max(0, int(protected_count))}"
+
+
+def filter_dropdown_tunnel_names(
+    tunnels: Sequence[TunnelInfo],
+    invalid_or_hidden_names: Sequence[str],
+    keep_selected: str = "",
+) -> List[str]:
+    """Blendet INVALID_OR_OBSOLETE-Profile deterministisch aus dem Tunnel-Dropdown aus (FIX 3)."""
+    excluded = {str(n).strip().casefold() for n in (invalid_or_hidden_names or []) if str(n).strip()}
+    keep_cf = (keep_selected or "").strip().casefold()
+    visible: List[str] = []
+    for t in tunnels:
+        t_cf = t.name.strip().casefold()
+        if t_cf in excluded and t_cf != keep_cf:
+            continue
+        if t.name not in visible:
+            visible.append(t.name)
+    if not visible and tunnels:
+        # Fallback: niemals komplett leeren, wenn es noch gueltige Eintraege gibt
+        visible = [t.name for t in tunnels if not is_example_or_dummy_profile_name(t.name)]
+    return visible
 
 
 def icmp_ping_df_probe_detailed(
@@ -4960,6 +5451,11 @@ class SystemCoordinator:
             disarm_killswitch=(not tunnel_is_verified or lan_only_mode),
             lan_only=lan_only_mode,
         )
+        # FIX 4 (v2.4.2): IPv6-Sackgassen-Schutz (AAAA-Filter) synchron zum verifizierten Tunnel
+        eng.sync_ipv6_aaaa_filter_for_tunnel(
+            ctx.tunnel_name if tunnel_is_up else "",
+            tunnel_active=bool(tunnel_is_up and not lan_only_mode),
+        )
         return eh_ok, dns_mode, dns_changed_to_local
 
     def apply_confirmed_mtu(
@@ -5191,6 +5687,20 @@ class SystemCoordinator:
                         and active_tunnel is not None
                     )
                     self._run_final_live_internet_check(ctx, tunnel_active_and_verified=tunnel_active_now)
+
+                    # FIX 2 (v2.4.2): Automatische Profil-Hygiene direkt nach verifiziertem ACTIVE_BEST
+                    if (
+                        tunnel_active_now
+                        and active_tunnel is not None
+                        and bool(eng.config.get("auto_cleanup_profiles_enabled", True))
+                    ):
+                        try:
+                            eng.auto_cleanup_profiles(
+                                verified_best_tunnel=active_tunnel.name,
+                                lan_ok=bool(ctx.lan_internet_ok or ctx.tcp_ok),
+                            )
+                        except Exception as hyg_exc:
+                            eng.logger.warn(f"[Hygiene] Auto-Bereinigung übersprungen: {hyg_exc}")
 
                     lines = self._emit_summary(ctx)
                     if vpn_online_with_eh_failopen:
@@ -7422,6 +7932,677 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 break
         return False
 
+    # ------------------------------------------------------------------
+    # FIX 4 (v2.4.2): IPv6-Sackgassen-Schutz (AAAA-Filter-Sync)
+    # ------------------------------------------------------------------
+
+    def probe_ipv6_tunnel_reachability(self, timeout_sec: float = 1.5) -> Tuple[bool, str]:
+        """Reale IPv6-TCP-Probe zu [2606:4700:4700::1111]:443 oder [2620:fe::fe]:443 (Timeout 1.5 s)."""
+        return probe_ipv6_tunnel_reachability(timeout_sec=timeout_sec)
+
+    def sync_ipv6_aaaa_filter_for_tunnel(self, tunnel_name: str, tunnel_active: bool) -> bool:
+        """
+        Prueft bei aktivem WireGuard-Tunnel die reale IPv6-Erreichbarkeit und schaltet
+        event_horizon.strip_aaaa_when_ipv4_only deterministisch um.
+        Gibt True zurueck, wenn der AAAA-Filter aktiv ist.
+        """
+        clean = (tunnel_name or "").strip()
+        if not tunnel_active or not clean:
+            self.event_horizon.set_strip_aaaa_when_ipv4_only(False)
+            return False
+        ipv6_ok, _ = self.probe_ipv6_tunnel_reachability(timeout_sec=1.5)
+        if not ipv6_ok:
+            self.event_horizon.set_strip_aaaa_when_ipv4_only(True)
+            return True
+        self.event_horizon.set_strip_aaaa_when_ipv4_only(False)
+        return False
+
+    # ------------------------------------------------------------------
+    # FIX 1 & FIX 2 (v2.4.2): Config-SSoT, Pinning & Auto-Hygiene-Engine
+    # ------------------------------------------------------------------
+
+    def get_pinned_remote_profiles(self) -> List[str]:
+        raw = self.config.get("pinned_remote_profiles", [])
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def get_unpinned_home_profiles(self) -> List[str]:
+        raw = self.config.get("unpinned_home_profiles", [])
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def is_tunnel_pinned(self, tunnel_name: str) -> bool:
+        clean = (tunnel_name or "").strip().casefold()
+        if not clean:
+            return False
+        return any(p.casefold() == clean for p in self.get_pinned_remote_profiles())
+
+    def set_tunnel_pinned(self, tunnel_name: str, pinned: bool) -> bool:
+        clean = (tunnel_name or "").strip()
+        if not clean:
+            return False
+        pinned_list = self.get_pinned_remote_profiles()
+        unpinned_list = self.get_unpinned_home_profiles()
+        if pinned:
+            if not any(p.casefold() == clean.casefold() for p in pinned_list):
+                pinned_list.append(clean)
+            unpinned_list = [u for u in unpinned_list if u.casefold() != clean.casefold()]
+        else:
+            pinned_list = [p for p in pinned_list if p.casefold() != clean.casefold()]
+            if not any(u.casefold() == clean.casefold() for u in unpinned_list):
+                unpinned_list.append(clean)
+        self.config.update(
+            {
+                "pinned_remote_profiles": pinned_list,
+                "unpinned_home_profiles": unpinned_list,
+            }
+        )
+        self.state.hygiene_protected_count = len(pinned_list)
+        return True
+
+    def _compute_scientific_mtu_for_commit(
+        self,
+        tunnel_name: str,
+        target_mtu_override: Optional[int] = None,
+    ) -> int:
+        """Berechnet deterministische Ziel-MTU aus Underlay-PMTUD/Cache (Floor >= 1280, Cap <= 1420)."""
+        if target_mtu_override is not None:
+            return max(WG_MTU_MIN_FLOOR, min(1420, int(target_mtu_override)))
+        # Prüfe Network-Memory-Cache für das aktuelle Netzwerk
+        try:
+            fp = self._resolve_current_network_fingerprint()
+            if fp and hasattr(self, "network_memory"):
+                rec = self.network_memory.get_verified_profile(fp)
+                if rec is not None and getattr(rec, "recommended_mtu", 0):
+                    return max(WG_MTU_MIN_FLOOR, min(1420, int(rec.recommended_mtu)))
+        except Exception:
+            pass
+        # Live-MTU-Ziel oder WAN-PMTU-Ableitung (WAN-PMTU - 80 B, Floor >= 1280, Cap <= 1420)
+        try:
+            current_target = int(self.get_target_mtu(tunnel_name))
+            return max(WG_MTU_MIN_FLOOR, min(1420, current_target))
+        except Exception:
+            return 1380
+
+    def apply_and_commit_profile(
+        self,
+        source_conf: Path,
+        tunnel_name: Optional[str] = None,
+        include_event_horizon_dns: Optional[bool] = None,
+        target_mtu_override: Optional[int] = None,
+        verify: bool = True,
+        run_auto_cleanup: Optional[bool] = None,
+        staging_dir: Optional[Path] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        FIX 1 (v2.4.2): Atomare Import- & Optimierungs-Pipeline mit direkter .conf.dpapi-Uebernahme:
+          1. Strikte Schema- & Sicherheitspruefung (Base64-Keys 44 Zeichen / 32 Byte, Endpoint, Address).
+          2. Wissenschaftliche Parameter-Synthese (MTU, Keepalive=25, numerisches DNS; Credentials bit-identisch!).
+          3. Temporaere Staging-Datei -> wireguard.exe /installtunnelservice <staging_conf> (.conf.dpapi),
+             Starttyp Manual (demand), Live-MTU (IPv4 + IPv6).
+          4. 3-Stufen-Verifikation (Handshake <= 180 s + TCP 443 + DNS).
+          5. SSoT-Persistenz (selected_tunnel in user_config.json) & sofortiges secure_wipe_file(staging_conf).
+        """
+        meta: Dict[str, Any] = {
+            "tunnel_name": "",
+            "mtu": 0,
+            "dns": [],
+            "verified": False,
+            "staging_wiped": False,
+            "immutable_verified": False,
+        }
+        src_path = Path(source_conf)
+        if not src_path.exists() or src_path.suffix.lower() != ".conf":
+            return False, "Bitte eine gültige WireGuard .conf-Datei auswählen.", meta
+
+        with self.op_lock.acquire_nonblocking("apply_and_commit_profile") as acquired:
+            if not acquired:
+                return False, self.op_lock.format_busy_message("Profil-Commit"), meta
+
+            raw_stem = (tunnel_name or src_path.stem or "wg_tunnel").strip()
+            safe_stem = re.sub(r"[^A-Za-z0-9_\-]", "_", raw_stem)[:32] or "wg_tunnel"
+            meta["tunnel_name"] = safe_stem
+
+            try:
+                raw_conf = src_path.read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                return False, f"Konnte .conf-Datei nicht lesen: {exc}", meta
+
+            local_gw = (self.state.nic_gateway or "").strip() or self.detect_default_gateway()
+            valid_ok, valid_reason = validate_client_config_strict(
+                raw_conf,
+                profile_name=safe_stem,
+                local_gateway=local_gw,
+            )
+            if not valid_ok:
+                return False, valid_reason, meta
+
+            before_imm = extract_immutable_wireguard_fields(raw_conf)
+            target_mtu = self._compute_scientific_mtu_for_commit(safe_stem, target_mtu_override=target_mtu_override)
+            eh_desired = (
+                bool(include_event_horizon_dns)
+                if include_event_horizon_dns is not None
+                else bool(self.event_horizon.is_running or self.config.get("event_horizon_desired", True))
+            )
+
+            try:
+                synthesized_conf, synth_info = synthesize_optimal_client_conf(
+                    raw_conf,
+                    target_mtu=target_mtu,
+                    include_event_horizon_dns=eh_desired,
+                    drop_ipv6_dns=True,
+                    target_keepalive=OPTIMAL_KEEPALIVE_SEC,
+                )
+            except Exception as exc:
+                return False, f"Parameter-Synthese fehlgeschlagen: {exc}", meta
+
+            after_imm = extract_immutable_wireguard_fields(synthesized_conf)
+            if after_imm != before_imm:
+                return False, "Kryptografie-Integritätsfehler: Unveränderliche Felder weichen ab.", meta
+            meta["immutable_verified"] = True
+            meta["mtu"] = int(synth_info["mtu"])
+            meta["dns"] = list(synth_info["dns"])
+            meta["synthesized_conf"] = synthesized_conf
+
+            # Unkritische Routing-Metadaten cachen (niemals Keys!)
+            parsed_model = parse_wg_conf_full(synthesized_conf)
+            self.save_tunnel_routing_metadata(
+                safe_stem,
+                endpoint_host=parsed_model.endpoint_host,
+                endpoint_port=parsed_model.endpoint_port,
+                tunnel_dns=list(synth_info["dns"]),
+                allowed_ips=list(parsed_model.allowed_ips),
+            )
+
+            wg_exe = self.find_wireguard_exe()
+            if not wg_exe or not wg_exe.exists():
+                return (
+                    False,
+                    "wireguard.exe wurde nicht gefunden – direkte .conf.dpapi-Übernahme nicht möglich. "
+                    "Bitte WireGuard installieren oder Pfad im System-Scan wählen.",
+                    meta,
+                )
+
+            stage_root = Path(staging_dir) if staging_dir is not None else (USER_DATA_DIR / "staging")
+            stage_root.mkdir(parents=True, exist_ok=True)
+            staging_conf = stage_root / f"{safe_stem}.conf"
+
+            try:
+                atomic_write_text(staging_conf, synthesized_conf)
+                self.stop_conflicting_tunnels(keep_tunnel_name=safe_stem)
+                run_cmd([str(wg_exe), "/uninstalltunnelservice", safe_stem], timeout=12)
+                if is_windows():
+                    self.wg_controller.wait_until_service_and_interface_removed(safe_stem, max_wait_sec=5.0)
+                else:
+                    time.sleep(0.1)
+
+                rc, out, err = run_cmd([str(wg_exe), "/installtunnelservice", str(staging_conf)], timeout=12)
+                if rc != 0:
+                    detail = (err or "").strip() or (out or "").strip() or f"Exit-Code {rc}"
+                    return False, f"Tunnel-Dienst-Installation fehlgeschlagen (rc={rc}): {detail}", meta
+
+                if is_windows():
+                    self.wg_controller.wait_until_service_running_and_interface_ready(safe_stem, max_wait_sec=5.0)
+
+                self.ensure_tunnel_manual_startup(safe_stem)
+                use_ipv6 = any(":" in str(a) for a in (parsed_model.allowed_ips or [])) or (":" in (parsed_model.address or ""))
+                self.apply_live_interface_mtu(safe_stem, meta["mtu"], include_ipv6=use_ipv6)
+                self.set_tunnel_target_mtu(safe_stem, meta["mtu"])
+                self.mark_tunnel_managed(safe_stem)
+
+                verified_ok = True
+                if verify:
+                    verified_ok = bool(self.verify_tunnel_connectivity(safe_stem))
+                meta["verified"] = verified_ok
+
+                if verified_ok:
+                    current_fp = self._resolve_current_network_fingerprint()
+                    self.intent_watchdog.mark_verified_online(safe_stem, current_fp)
+                    self._clear_persisted_quarantine(safe_stem, network_fingerprint=current_fp)
+                    self.config.set("selected_tunnel", safe_stem)
+                    self._last_synced_active_tunnel = safe_stem
+                    self.sync_ipv6_aaaa_filter_for_tunnel(safe_stem, tunnel_active=True)
+                    self.discover_tunnels()
+                else:
+                    self.sync_ipv6_aaaa_filter_for_tunnel(safe_stem, tunnel_active=False)
+                    return (
+                        False,
+                        f"Profil '{safe_stem}' in WireGuard übernommen, aber 3-Stufen-Verifikation "
+                        "(Handshake <= 180 s + TCP 443 + DNS) nicht bestanden.",
+                        meta,
+                    )
+            except Exception as exc:
+                return False, f"Commit-Fehler für '{safe_stem}': {exc}", meta
+            finally:
+                if staging_conf.exists():
+                    wipe_ok, _ = secure_wipe_file(staging_conf)
+                    meta["staging_wiped"] = wipe_ok
+                    if wipe_ok:
+                        self.logger.info(
+                            f"[SSoT] Temporäre Klartext-Staging-Datei '{staging_conf.name}' sicher überschrieben & entfernt."
+                        )
+
+            should_cleanup = (
+                bool(run_auto_cleanup)
+                if run_auto_cleanup is not None
+                else bool(self.config.get("auto_cleanup_profiles_enabled", True))
+            )
+            if meta["verified"] and should_cleanup:
+                try:
+                    self.auto_cleanup_profiles(verified_best_tunnel=safe_stem, lan_ok=True)
+                except Exception as hyg_exc:
+                    self.logger.warn(f"[Hygiene] Nachgelagerte Bereinigung übersprungen: {hyg_exc}")
+
+            return (
+                True,
+                f"Profil '{safe_stem}' optimiert (MTU {meta['mtu']} B, DNS {', '.join(meta['dns']) or 'Auto'}), "
+                "direkt als .conf.dpapi in WireGuard gespeichert, verifiziert und als SSoT-Ziel gesetzt.",
+                meta,
+            )
+
+    def classify_profiles(
+        self,
+        tunnels: Optional[List[TunnelInfo]] = None,
+        verified_best_tunnel: Optional[str] = None,
+        local_gateway: str = "",
+    ) -> List[HygieneClassificationItem]:
+        """
+        FIX 2 (v2.4.2): Deterministische 3-Klassen-Profil-Klassifikation:
+          - ACTIVE_BEST: Genau EIN verifiziertes, online faehiges Client-Profil (Score: Verifiziert > Latenz > Paketverlust).
+          - STANDBY_HOME_ONLY: Gueltige Client-Profile, die wegen Heimnetz-NAT-Loopback lokal pausiert oder gepinnt sind.
+          - INVALID_OR_OBSOLETE: Server-Configs ohne Endpoint, Beispiel-Configs, kaputte Configs, ersetzte Alt-Profile.
+        """
+        pool = list(tunnels) if tunnels is not None else list(self.state.tunnels or self.discover_tunnels())
+        gw = (local_gateway or self.state.nic_gateway or "").strip()
+        if not gw:
+            try:
+                gw = (self.detect_default_gateway() or "").strip()
+            except Exception:
+                gw = ""
+
+        pinned_set = {p.casefold() for p in self.get_pinned_remote_profiles()}
+        unpinned_set = {u.casefold() for u in self.get_unpinned_home_profiles()}
+        best_cf = (verified_best_tunnel or "").strip().casefold()
+
+        items: List[HygieneClassificationItem] = []
+        valid_candidates: List[Tuple[TunnelInfo, Tuple[int, float, float]]] = []
+
+        for t in pool:
+            if self.is_tunnel_external_unmanaged(t.name):
+                # Fremd-VPNs (z. B. mbvpn*) niemals klassifizieren/antasten
+                continue
+            name_cf = t.name.strip().casefold()
+
+            # 1) Beispiel-/Dummy-Name
+            if is_example_or_dummy_profile_name(t.name):
+                items.append(
+                    HygieneClassificationItem(
+                        name=t.name,
+                        hygiene_class=ProfileHygieneClass.INVALID_OR_OBSOLETE,
+                        reason="Beispiel-/Dummy-Config",
+                        strictly_invalid=True,
+                        tunnel=t,
+                    )
+                )
+                continue
+
+            # 2) Klartext-.conf strikt pruefen (Server-Config, fehlender Endpoint, ungueltige Keys)
+            conf_checked_invalid = False
+            if t.conf_path and t.conf_path.exists() and not t.is_dpapi:
+                try:
+                    raw_txt = t.conf_path.read_text(encoding="utf-8", errors="replace")
+                    ok_cfg, cfg_reason = validate_client_config_strict(
+                        raw_txt,
+                        profile_name=t.name,
+                        local_gateway=gw,
+                    )
+                    if not ok_cfg:
+                        items.append(
+                            HygieneClassificationItem(
+                                name=t.name,
+                                hygiene_class=ProfileHygieneClass.INVALID_OR_OBSOLETE,
+                                reason=cfg_reason,
+                                strictly_invalid=True,
+                                tunnel=t,
+                            )
+                        )
+                        conf_checked_invalid = True
+                except Exception as exc:
+                    items.append(
+                        HygieneClassificationItem(
+                            name=t.name,
+                            hygiene_class=ProfileHygieneClass.INVALID_OR_OBSOLETE,
+                            reason=f"Defekte/unlesbare Config ({exc})",
+                            strictly_invalid=True,
+                            tunnel=t,
+                        )
+                    )
+                    conf_checked_invalid = True
+            if conf_checked_invalid:
+                continue
+
+            # 2b) Bereits als isolierte Server-/Ungueltige-Config markiertes Profil
+            w_state = self.intent_watchdog.get_intent(t.name)
+            w_reason = str(
+                self.intent_watchdog._isolated_reasons.get(self.intent_watchdog._key(t.name), "") or ""
+            ).lower()
+            if w_state == UserIntent.ISOLATED_INVALID or "server-" in w_reason or "endpoint" in w_reason:
+                items.append(
+                    HygieneClassificationItem(
+                        name=t.name,
+                        hygiene_class=ProfileHygieneClass.INVALID_OR_OBSOLETE,
+                        reason="Server-Config ohne Endpoint oder ungültige Konfiguration",
+                        strictly_invalid=True,
+                        tunnel=t,
+                    )
+                )
+                continue
+
+            # 3) Heimnetz-/FRITZ!Box-Loopback (STANDBY_HOME_ONLY)
+            is_home_loop = False
+            home_reason = ""
+            if w_state == UserIntent.BLOCKED_HOME_LOOPBACK:
+                is_home_loop = True
+                home_reason = "Heimnetz-NAT-Loopback (geschütztes Unterwegs-Profil)"
+            else:
+                try:
+                    loop_hit, loop_msg = self.check_home_lan_self_loopback(t, local_gateway=gw)
+                    if loop_hit:
+                        is_home_loop = True
+                        home_reason = loop_msg or "Heimnetz-NAT-Loopback (geschütztes Unterwegs-Profil)"
+                except Exception:
+                    pass
+
+            if is_home_loop and name_cf not in unpinned_set and name_cf != best_cf:
+                items.append(
+                    HygieneClassificationItem(
+                        name=t.name,
+                        hygiene_class=ProfileHygieneClass.STANDBY_HOME_ONLY,
+                        reason=home_reason,
+                        strictly_invalid=False,
+                        is_pinned=True,
+                        tunnel=t,
+                    )
+                )
+                continue
+
+            # 4) Explizit gepinntes Unterwegs-Profil (sofern nicht der aktive Best-Gewinner)
+            if name_cf in pinned_set and name_cf != best_cf:
+                items.append(
+                    HygieneClassificationItem(
+                        name=t.name,
+                        hygiene_class=ProfileHygieneClass.STANDBY_HOME_ONLY,
+                        reason="Manuell geschütztes Unterwegs-Profil (Pin)",
+                        strictly_invalid=False,
+                        is_pinned=True,
+                        tunnel=t,
+                    )
+                )
+                continue
+
+            # 5) Gueltiger Client-Kandidat -> Score: Verifiziert > Latenz > Paketverlust
+            is_verified = (
+                name_cf == best_cf
+                or w_state == UserIntent.VERIFIED_ONLINE
+                or (
+                    is_tunnel_active(t)
+                    and self.state.last_connectivity_diagnosis == "VERIFIED"
+                    and (self.config.get("selected_tunnel") or "").strip().casefold() == name_cf
+                )
+            )
+            lat_ms = float(self.state.ping_ms) if (is_verified and self.state.ping_ms is not None) else 9999.0
+            loss_pct = 0.0 if is_verified else 100.0
+            score = (1 if is_verified else 0, -lat_ms, -loss_pct)
+            valid_candidates.append((t, score))
+
+        # Genau EIN ACTIVE_BEST bestimmen (nur wenn mindestens ein Kandidat verifiziert ist)
+        verified_candidates = [(t, sc) for (t, sc) in valid_candidates if sc[0] == 1]
+        active_best_name_cf = ""
+        if verified_candidates:
+            verified_candidates.sort(
+                key=lambda pair: (
+                    1 if pair[0].name.strip().casefold() == best_cf else 0,
+                    pair[1][0],
+                    pair[1][1],
+                    pair[1][2],
+                    1 if pair[0].is_official else 0,
+                ),
+                reverse=True,
+            )
+            winner_t, winner_sc = verified_candidates[0]
+            active_best_name_cf = winner_t.name.strip().casefold()
+            items.append(
+                HygieneClassificationItem(
+                    name=winner_t.name,
+                    hygiene_class=ProfileHygieneClass.ACTIVE_BEST,
+                    reason="Verifiziertes aktives Best-Profil",
+                    strictly_invalid=False,
+                    is_pinned=(active_best_name_cf in pinned_set),
+                    tunnel=winner_t,
+                    score=winner_sc,
+                )
+            )
+
+        for t, sc in valid_candidates:
+            t_cf = t.name.strip().casefold()
+            if active_best_name_cf and t_cf == active_best_name_cf:
+                continue
+            if active_best_name_cf:
+                # Neues ACTIVE_BEST verifiziert -> altes ersetztes Profil ist obsolet
+                items.append(
+                    HygieneClassificationItem(
+                        name=t.name,
+                        hygiene_class=ProfileHygieneClass.INVALID_OR_OBSOLETE,
+                        reason=f"Ersetztes Alt-Profil (abgelöst durch '{verified_candidates[0][0].name}')",
+                        strictly_invalid=False,
+                        is_pinned=False,
+                        tunnel=t,
+                        score=sc,
+                    )
+                )
+            else:
+                # Anti-Self-Destruct: Ohne verifiziertes ACTIVE_BEST bleiben gueltige Profile geschuetzt!
+                items.append(
+                    HygieneClassificationItem(
+                        name=t.name,
+                        hygiene_class=ProfileHygieneClass.STANDBY_HOME_ONLY,
+                        reason="Ungeprüftes gültiges Client-Profil (Anti-Self-Destruct geschützt)",
+                        strictly_invalid=False,
+                        is_pinned=(t_cf in pinned_set),
+                        tunnel=t,
+                        score=sc,
+                    )
+                )
+
+        # State-Zaehler fuer UI synchronisieren
+        protected_items = [
+            it for it in items
+            if it.hygiene_class == ProfileHygieneClass.STANDBY_HOME_ONLY and it.is_pinned
+        ]
+        invalid_names = [
+            it.name for it in items if it.hygiene_class == ProfileHygieneClass.INVALID_OR_OBSOLETE
+        ]
+        hidden_standby = [
+            it.name for it in items
+            if it.hygiene_class == ProfileHygieneClass.STANDBY_HOME_ONLY
+            and it.is_pinned
+            and "heimnetz" in it.reason.lower()
+        ]
+        self.state.hygiene_protected_count = len(protected_items)
+        self.state.hygiene_invalid_profiles = invalid_names
+        self.state.hygiene_hidden_profiles = hidden_standby
+        return items
+
+    def auto_cleanup_profiles(
+        self,
+        verified_best_tunnel: Optional[str] = None,
+        lan_ok: Optional[bool] = None,
+        tunnels: Optional[List[TunnelInfo]] = None,
+        extra_search_dirs: Optional[Sequence[Path]] = None,
+    ) -> Dict[str, Any]:
+        """
+        FIX 2 (v2.4.2): Automatische Profil-Hygiene unter TrackedOperationLock mit harten Schutzregeln:
+          - Anti-Self-Destruct: Bei LAN_OK == False werden 0 Profile geloescht!
+          - ACTIVE_BEST wird NIEMALS geloescht.
+          - Ohne verifiziertes ACTIVE_BEST werden ausschliesslich streng ungueltige Dateien (strictly_invalid=True,
+            .bak/.tmp) entfernt – niemals funktionierende oder ungepruefte Client-Profile.
+          - STANDBY_HOME_ONLY-Profile (z. B. FRITZ!Box) bleiben geschuetzt, solange sie nicht explizit entpinnt wurden.
+        """
+        result: Dict[str, Any] = {
+            "ok": False,
+            "aborted_offline": False,
+            "removed": [],
+            "removed_artifacts": [],
+            "protected": [],
+            "kept_best": "",
+        }
+        with self.op_lock.acquire_nonblocking("auto_cleanup_profiles") as acquired:
+            if not acquired:
+                self.logger.warn(f"[Hygiene] {self.op_lock.format_busy_message('Profil-Hygiene')}")
+                return result
+
+            # Harte Schutzregel: Anti-Self-Destruct bei fehlender Internetverbindung (LAN_OK == False)
+            if lan_ok is None:
+                live_lan_ok = bool(
+                    self._tcp_connect_probe("1.1.1.1", 443, timeout_sec=1.8)
+                    or self._tcp_connect_probe("9.9.9.9", 443, timeout_sec=1.8)
+                )
+            else:
+                live_lan_ok = bool(lan_ok)
+
+            if not live_lan_ok:
+                result["aborted_offline"] = True
+                self.logger.warn(
+                    "[Hygiene] Anti-Self-Destruct aktiv (LAN_OK=False / offline) -> "
+                    "0 Profile gelöscht, alle bestehenden Profile bleiben unberührt."
+                )
+                return result
+
+            classified = self.classify_profiles(
+                tunnels=tunnels,
+                verified_best_tunnel=verified_best_tunnel,
+            )
+            best_item = next(
+                (it for it in classified if it.hygiene_class == ProfileHygieneClass.ACTIVE_BEST),
+                None,
+            )
+            best_name = best_item.name if best_item else ""
+            result["kept_best"] = best_name
+            result["protected"] = [
+                it.name for it in classified if it.hygiene_class == ProfileHygieneClass.STANDBY_HOME_ONLY
+            ]
+
+            wg_exe = self.find_wireguard_exe()
+            search_dirs: List[Path] = [LOCAL_PROFILES_DIR, USER_DATA_DIR / "staging"]
+            try:
+                b_dir = Path(str(self.config.get("backup_dir") or DEFAULT_BACKUP_DIR))
+                if b_dir not in search_dirs:
+                    search_dirs.append(b_dir)
+            except Exception:
+                pass
+            if is_windows() and is_admin():
+                for od in self.get_official_conf_dirs():
+                    if od not in search_dirs:
+                        search_dirs.append(od)
+            for ed in (extra_search_dirs or []):
+                ep = Path(ed)
+                if ep not in search_dirs:
+                    search_dirs.append(ep)
+
+            removed_count = 0
+            for item in classified:
+                if item.hygiene_class != ProfileHygieneClass.INVALID_OR_OBSOLETE:
+                    continue
+                # Harte Schutzregel 1: ACTIVE_BEST darf niemals geloescht werden
+                if best_name and item.name.casefold() == best_name.casefold():
+                    continue
+                # Harte Schutzregel 2: Ohne verifiziertes ACTIVE_BEST NUR strictly_invalid bereinigen
+                if not best_name and not item.strictly_invalid:
+                    continue
+
+                # 1) WireGuard-Dienst sauber deinstallieren & warten
+                if wg_exe and wg_exe.exists():
+                    try:
+                        run_cmd([str(wg_exe), "/uninstalltunnelservice", item.name], timeout=12)
+                        if is_windows():
+                            self.wg_controller.wait_until_service_and_interface_removed(item.name, max_wait_sec=5.0)
+                    except Exception as exc:
+                        self.logger.warn(f"[Hygiene] Deinstallation von '{item.name}' meldete Hinweis: {exc}")
+
+                # 2) Zugehoerige .conf.dpapi, lokale .conf, .conf.bak & .tmp per secure_wipe_file() entfernen
+                candidate_files: List[Path] = []
+                if item.tunnel is not None:
+                    for p_attr in (item.tunnel.official_conf_path, item.tunnel.conf_path):
+                        if p_attr is not None:
+                            candidate_files.append(Path(p_attr))
+                for d in search_dirs:
+                    for suffix in (".conf.dpapi", ".conf", ".conf.bak", ".tmp"):
+                        candidate_files.append(d / f"{item.name}{suffix}")
+
+                seen_paths: Set[str] = set()
+                wiped_any = False
+                for fp in candidate_files:
+                    key = str(fp).casefold()
+                    if key in seen_paths:
+                        continue
+                    seen_paths.add(key)
+                    if fp.exists() and fp.is_file():
+                        ok_w, _ = secure_wipe_file(fp)
+                        if ok_w:
+                            wiped_any = True
+
+                removed_count += 1
+                result["removed"].append({"name": item.name, "reason": item.reason, "wiped": wiped_any})
+                self.logger.ok(
+                    f"[Hygiene] Entfernt & sicher überschrieben: '{item.name}' (Grund: {item.reason})"
+                )
+
+            # 3) Veraltete .conf.bak- und .tmp-Staging-Artefakte in lokalen Arbeitsordnern bereinigen
+            artifact_dirs = [LOCAL_PROFILES_DIR, USER_DATA_DIR / "staging"]
+            for ed in (extra_search_dirs or []):
+                ep = Path(ed)
+                if ep not in artifact_dirs:
+                    artifact_dirs.append(ep)
+            for ad in artifact_dirs:
+                if not ad.exists() or not ad.is_dir():
+                    continue
+                try:
+                    for fp in list(ad.iterdir()):
+                        if not fp.is_file() or fp.is_symlink():
+                            continue
+                        low_name = fp.name.lower()
+                        if low_name.endswith(".conf.bak") or low_name.endswith(".tmp"):
+                            ok_w, _ = secure_wipe_file(fp)
+                            if ok_w:
+                                removed_count += 1
+                                result["removed_artifacts"].append(str(fp.name))
+                                self.logger.ok(
+                                    f"[Hygiene] Entfernt & sicher überschrieben: '{fp.name}' "
+                                    "(Grund: veraltete .conf.bak-/Staging-Datei)"
+                                )
+                except Exception:
+                    pass
+
+            if best_name:
+                self.config.set("selected_tunnel", best_name)
+
+            prev_total = int(self.config.get("hygiene_cleaned_total", 0) or 0)
+            new_total = prev_total + removed_count
+            self.config.set("hygiene_cleaned_total", new_total)
+            self.state.hygiene_cleaned_count = new_total
+            self.state.hygiene_protected_count = len(
+                [it for it in classified if it.hygiene_class == ProfileHygieneClass.STANDBY_HOME_ONLY and it.is_pinned]
+            )
+            if tunnels is None:
+                try:
+                    self.discover_tunnels()
+                except Exception:
+                    pass
+            result["ok"] = True
+            return result
+
     def capture_live_tunnel_routing_metadata(
         self,
         tunnel_name: str,
@@ -8202,9 +9383,23 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 return False, f"Anwenden fehlgeschlagen: {exc}"
 
     def import_wireguard_profile(self, source_conf: Path) -> Tuple[bool, str]:
-        """Importiert eine .conf lokal im Benutzerprofil, validiert Client-Config und registriert den Dienst."""
+        """
+        Importiert eine .conf via atomarer v2.4.2 SSoT-Pipeline (apply_and_commit_profile):
+        - Strikte Base64-Key-/Endpoint-Pruefung, wissenschaftliche Parameter-Synthese, direkte
+          .conf.dpapi-Uebernahme in WireGuard, sofortiges secure_wipe_file() der Staging-Datei.
+        - Faellt sauber auf lokale validierte Ablage zurueck, falls wireguard.exe noch nicht installiert ist.
+        """
         if not source_conf.exists() or source_conf.suffix.lower() != ".conf":
             return False, "Bitte eine gültige WireGuard .conf-Datei auswählen."
+
+        wg_exe = self.find_wireguard_exe()
+        if wg_exe and wg_exe.exists():
+            ok, msg, _ = self.apply_and_commit_profile(
+                source_conf=source_conf,
+                verify=False,
+                run_auto_cleanup=False,
+            )
+            return ok, msg
 
         with self.op_lock.acquire_nonblocking("import_profile") as acquired:
             if not acquired:
@@ -8212,46 +9407,32 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
             try:
                 raw_conf = source_conf.read_text(encoding="utf-8", errors="replace")
                 local_gw = (self.state.nic_gateway or "").strip() or self.detect_default_gateway()
-                valid_cfg, valid_reason = validate_client_config(raw_conf, local_gateway=local_gw)
+                safe_stem = re.sub(r"[^A-Za-z0-9_\-]", "_", source_conf.stem)[:32] or "wg_tunnel"
+                valid_cfg, valid_reason = validate_client_config_strict(
+                    raw_conf,
+                    profile_name=safe_stem,
+                    local_gateway=local_gw,
+                )
                 if not valid_cfg:
                     return False, valid_reason
 
                 LOCAL_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-                safe_stem = re.sub(r"[^A-Za-z0-9_\-]", "_", source_conf.stem)[:32] or "wg_tunnel"
                 dest_conf = LOCAL_PROFILES_DIR / f"{safe_stem}.conf"
-                shutil.copy2(source_conf, dest_conf)
-
-                info = TunnelInfo(
-                    name=safe_stem,
-                    service_name=f"WireGuardTunnel${safe_stem}",
-                    conf_path=dest_conf,
-                    is_dpapi=False,
+                target_mtu = self._compute_scientific_mtu_for_commit(safe_stem)
+                synth_conf, _ = synthesize_optimal_client_conf(
+                    raw_conf,
+                    target_mtu=target_mtu,
+                    include_event_horizon_dns=bool(
+                        self.event_horizon.is_running or self.config.get("event_horizon_desired", True)
+                    ),
                 )
-                if self.config.get("mtu_optimize_1360", True):
-                    _, msg_mtu = self.optimize_mtu_1360(info)
-                    self.logger.info(f"Profil-Import MTU-Check: {msg_mtu}")
-
-                wg_exe = self.find_wireguard_exe()
-                if not wg_exe or not wg_exe.exists():
-                    self.config.set("selected_tunnel", safe_stem)
-                    return (
-                        False,
-                        "Profil lokal gespeichert, aber wireguard.exe wurde nicht gefunden. Bitte WireGuard installieren oder Pfad im System-Scan wählen.",
-                    )
-
-                self.stop_conflicting_tunnels(keep_tunnel_name=safe_stem)
-                run_cmd([str(wg_exe), "/uninstalltunnelservice", safe_stem], timeout=12)
-                time.sleep(0.8)
-                rc, out, err = run_cmd([str(wg_exe), "/installtunnelservice", str(dest_conf)], timeout=12)
-                if rc != 0:
-                    detail = err.strip() or out.strip() or f"Exit-Code {rc}"
-                    return False, f"Tunnel-Dienst-Installation fehlgeschlagen (rc={rc}): {detail}"
-
-                self.ensure_tunnel_manual_startup(safe_stem)
-                self.mark_tunnel_managed(safe_stem)
+                atomic_write_text(dest_conf, synth_conf)
                 self.config.set("selected_tunnel", safe_stem)
-                self.discover_tunnels()
-                return True, f"Profil '{safe_stem}' erfolgreich importiert (Dienst auf Manual)."
+                return (
+                    False,
+                    "Profil lokal optimiert gespeichert, aber wireguard.exe wurde nicht gefunden. "
+                    "Bitte WireGuard installieren oder Pfad im System-Scan wählen.",
+                )
             except Exception as exc:
                 return False, f"Import-Fehler: {exc}"
 
@@ -8377,6 +9558,7 @@ if ($s -and $s.Status -ne 'Stopped') {{
                                 disarm_killswitch=True,
                                 lan_only=True,
                             )
+                            self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=False)
                             self.logger.ok(f"Offizieller WireGuard-Tunnel '{tunnel_name}' synchron gestoppt.")
                             self._apply_stopped_ui_state(stop_reason)
                             return True
@@ -8410,6 +9592,7 @@ if ($s.Status -ne 'Stopped') {{
                         disarm_killswitch=True,
                         lan_only=True,
                     )
+                    self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=False)
                     if "SERVICE_NOT_FOUND" in (out or ""):
                         self.logger.info(f"WireGuard-Dienst '{svc}' existiert nicht mehr (bereits inaktiv).")
                     else:
@@ -8706,13 +9889,16 @@ if ($s.Status -ne 'Stopped') {{
                         self.intent_watchdog.mark_verified_online(tunnel_name, current_fp)
                         self.state.wg_state_reason = "VERIFIED_ONLINE"
                         self.event_horizon.arm_vpn_killswitch(tunnel_name)
+                        self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=True)
                     elif self.state.last_connectivity_diagnosis == "TUNNEL_KEIN_INTERNET" and auto_rollback_on_dead_tunnel:
                         self.quarantine_and_rollback_dead_tunnel(tunnel_name, network_fingerprint=current_fp)
+                        self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=False)
                     else:
                         self.intent_watchdog.set_intent(tunnel_name, UserIntent.RUNNING_DEGRADED)
                         self.event_horizon.disarm_vpn_killswitch(
                             reason=f"Tunnel '{tunnel_name}' nicht verifiziert online"
                         )
+                        self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=False)
                     return verified
 
                 # 2. Klartext-.conf vor Start auf Ziel-MTU & Event-Horizon-Loopback-DNS prüfen (bei DPAPI erfolgt Live-Apply nach Start)
@@ -8874,13 +10060,16 @@ Write-Output 'SERVICE_STARTED'
                     self._clear_persisted_quarantine(tunnel_name, network_fingerprint=current_fp)
                     self.state.wg_state_reason = "VERIFIED_ONLINE"
                     self.event_horizon.arm_vpn_killswitch(tunnel_name)
+                    self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=True)
                 elif self.state.last_connectivity_diagnosis == "TUNNEL_KEIN_INTERNET" and auto_rollback_on_dead_tunnel:
                     self.quarantine_and_rollback_dead_tunnel(tunnel_name, network_fingerprint=current_fp)
+                    self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=False)
                 else:
                     self.intent_watchdog.set_intent(tunnel_name, UserIntent.RUNNING_DEGRADED)
                     self.event_horizon.disarm_vpn_killswitch(
                         reason=f"Tunnel '{tunnel_name}' nicht verifiziert online"
                     )
+                    self.sync_ipv6_aaaa_filter_for_tunnel(tunnel_name, tunnel_active=False)
                 return verified
 
     def sync_external_tunnel_tweaks(self, tunnel: TunnelInfo) -> bool:
@@ -8924,6 +10113,7 @@ Write-Output 'SERVICE_STARTED'
 
             if externally_changed:
                 self._last_synced_active_tunnel = tunnel.name
+                self.sync_ipv6_aaaa_filter_for_tunnel(tunnel.name, tunnel_active=True)
                 self.logger.info(
                     f"[Auto-Sync] Win11 NetMax AI greift aktiv auf laufenden WireGuard-Tunnel '{tunnel.name}' "
                     f"(MTU: {tunnel.live_mtu or tunnel.mtu or 'Standard'})."
@@ -9346,6 +10536,7 @@ Write-Output 'SERVICE_STARTED'
             # FIX 1: Live IPv4 Tunnel-DNS (.conf.dpapi) & WFP-Killswitch-Kontext fuer Pre-Flight/Upstream setzen
             if lan_only:
                 self.event_horizon.set_force_ipv4(False)
+                self.event_horizon.set_strip_aaaa_when_ipv4_only(False)
                 self.event_horizon.set_wireguard_context(tunnel_name="", tunnel_dns="", tunnel_active=False)
             elif active_wg_tunnel and is_tunnel_active(active_wg_tunnel):
                 live_wg_dns = self.detect_active_tunnel_dns_ipv4(active_wg_tunnel.name)
@@ -9362,6 +10553,7 @@ Write-Output 'SERVICE_STARTED'
                     self.event_horizon.set_wireguard_dns_ip(resolved_dns)
                 ipv4_only = self.is_active_tunnel_ipv4_only(active_wg_tunnel.name)
                 self.event_horizon.set_force_ipv4(ipv4_only)
+                self.sync_ipv6_aaaa_filter_for_tunnel(active_wg_tunnel.name, tunnel_active=True)
                 if ipv4_only:
                     self.logger.info(
                         f"[Event Horizon/Pre-Flight] Tunnel '{active_wg_tunnel.name}' ist IPv4-only -> "
@@ -11002,6 +12194,9 @@ class NetMaxDashboardApp(ctk.CTk):
         self.var_sci_ipv6_reserve = ctk.BooleanVar(
             value=bool(self.config.get("scientific_ipv6_reserve", True))
         )
+        self.var_auto_cleanup_profiles = ctk.BooleanVar(
+            value=bool(self.config.get("auto_cleanup_profiles_enabled", True))
+        )
         self.var_eh_mode = ctk.StringVar(
             value=EH_MODE_LABELS.get(self.engine.event_horizon.mode, EH_MODE_LABELS[BlackholeMode.SCIENTIFIC])
         )
@@ -11217,7 +12412,33 @@ class NetMaxDashboardApp(ctk.CTk):
             text_color="#93C5FD",
             anchor="e",
         )
-        self.lbl_hero_metrics.grid(row=0, column=2, sticky="e", padx=(10, 14), pady=8)
+        self.lbl_hero_metrics.grid(row=0, column=2, sticky="e", padx=(10, 14), pady=(8, 2))
+
+        self.lbl_single_truth_status = ctk.CTkLabel(
+            status_strip,
+            text=format_single_truth_status_line(
+                str(self.config.get("selected_tunnel") or ""),
+                self.engine.get_target_mtu(),
+                False,
+                False,
+            ),
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color="#E2E8F0",
+            anchor="w",
+        )
+        self.lbl_single_truth_status.grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 2))
+
+        self.lbl_hygiene_summary = ctk.CTkLabel(
+            status_strip,
+            text=format_hygiene_summary_line(
+                int(self.config.get("hygiene_cleaned_total", 0) or 0),
+                len(self.engine.get_pinned_remote_profiles()),
+            ),
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=C_MUTED,
+            anchor="w",
+        )
+        self.lbl_hygiene_summary.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 8))
 
         # 2. HAUPTBEREICH: LINKS TABS (~58 %) | RECHTS GROSSE LIVE-KONSOLE (~42 %)
         workspace = ctk.CTkFrame(self, fg_color="transparent")
@@ -11381,6 +12602,21 @@ class NetMaxDashboardApp(ctk.CTk):
         )
         self.opt_tunnel.grid(row=0, column=1, sticky="ew", padx=(0, 8))
 
+        self.btn_pin_remote_profile = ctk.CTkButton(
+            sel_row,
+            text="Unterwegs-Profil schützen (Pin)",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_NEUTRAL_BTN_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            width=195,
+            height=36,
+            command=self._on_toggle_pin_remote_profile,
+        )
+        self.btn_pin_remote_profile.grid(row=0, column=2, sticky="e", padx=(0, 8))
+
         ctk.CTkButton(
             sel_row,
             text="Aktualisieren",
@@ -11390,7 +12626,7 @@ class NetMaxDashboardApp(ctk.CTk):
             width=110,
             height=36,
             command=self._on_refresh_tunnels,
-        ).grid(row=0, column=2, sticky="e")
+        ).grid(row=0, column=3, sticky="e")
 
         ctrl_row = ctk.CTkFrame(wg_card, fg_color="transparent")
         ctrl_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
@@ -11505,8 +12741,20 @@ class NetMaxDashboardApp(ctk.CTk):
         )
         self.sw_mtu_auto.grid(row=1, column=0, sticky="w", pady=(0, 10))
 
+        self.chk_auto_cleanup_profiles = ctk.CTkCheckBox(
+            wg_opts,
+            text="Alte/fehlerhafte Profile nach Verifikation automatisch sicher löschen",
+            variable=self.var_auto_cleanup_profiles,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=C_TEXT,
+            fg_color=C_ACCENT,
+            hover_color=C_ACCENT_HOVER,
+            command=self._save_toggles,
+        )
+        self.chk_auto_cleanup_profiles.grid(row=2, column=0, sticky="w", pady=(0, 10))
+
         mtu_btn_row = ctk.CTkFrame(wg_opts, fg_color="transparent")
-        mtu_btn_row.grid(row=2, column=0, sticky="ew")
+        mtu_btn_row.grid(row=3, column=0, sticky="ew")
         mtu_btn_row.grid_columnconfigure(0, weight=1)
         mtu_btn_row.grid_columnconfigure(1, weight=1)
 
@@ -11533,6 +12781,20 @@ class NetMaxDashboardApp(ctk.CTk):
             height=34,
             command=lambda: self.main_tabs.set(self.TAB_SCIENTIFIC),
         ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        self.btn_hygiene_cleanup = ctk.CTkButton(
+            wg_opts,
+            text="Jetzt aufräumen (nur bestes Profil behalten)",
+            fg_color=C_NEUTRAL_BTN,
+            hover_color=C_DANGER_HOVER,
+            border_color=C_BORDER,
+            border_width=1,
+            text_color=C_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            height=34,
+            command=self._on_hygiene_cleanup,
+        )
+        self.btn_hygiene_cleanup.grid(row=4, column=0, sticky="ew", pady=(8, 0))
 
     # ------------------------------------------------------------------
     # TAB 2: WISSENSCHAFTLICHER WIREGUARD-CONFIG-OPTIMIZER
@@ -12569,16 +13831,27 @@ class NetMaxDashboardApp(ctk.CTk):
         )
         self.btn_apply_mtu_now.configure(text=f"Ziel-MTU ({target_mtu} B) jetzt setzen")
 
-        tunnel_names = [t.name for t in st.tunnels]
+        tunnel_names = filter_dropdown_tunnel_names(
+            st.tunnels,
+            invalid_or_hidden_names=st.hygiene_invalid_profiles,
+            keep_selected=sel_name if sel_name not in (st.hygiene_invalid_profiles or []) else "",
+        )
         active_mtu_str = f"Ziel {target_mtu} B"
+        display_mtu_val: Optional[int] = target_mtu
+        selected_for_truth = sel_name
         if tunnel_names:
             self.opt_tunnel.configure(values=tunnel_names)
             selected = str(self.config.get("selected_tunnel") or tunnel_names[0])
             if selected not in tunnel_names:
                 selected = tunnel_names[0]
+            selected_for_truth = selected
             self.var_tunnel.set(selected)
             cur = next((t for t in st.tunnels if t.name == selected), None)
             if cur:
+                if cur.live_mtu:
+                    display_mtu_val = cur.live_mtu
+                elif cur.mtu:
+                    display_mtu_val = cur.mtu
                 if cur.live_mtu == target_mtu:
                     suffix = "Live-Sync (.dpapi)" if cur.is_dpapi else "Live-Sync (optimal)"
                     self.lbl_wg_mtu.configure(text=f"{target_mtu} B {suffix}", text_color=C_SUCCESS)
@@ -12634,9 +13907,48 @@ class NetMaxDashboardApp(ctk.CTk):
         else:
             self.opt_tunnel.configure(values=["Kein Tunnel gefunden"])
             self.var_tunnel.set("Kein Tunnel gefunden")
+            selected_for_truth = ""
             self.lbl_wg_mtu.configure(text="Kein Profil", text_color=C_MUTED)
             self.lbl_wg_dns.configure(text="—")
             self.lbl_wg_home_shield.configure(text="")
+
+        # FIX 3 (v2.4.2): Single-Truth-Statuskarte, Hygiene-Zeile & Pin-Status synchronisieren
+        is_online_now = st.wg_status == "OK"
+        eh_active_now = bool(self.engine.event_horizon.is_running)
+        self.lbl_single_truth_status.configure(
+            text=format_single_truth_status_line(
+                selected_for_truth,
+                display_mtu_val,
+                eh_active_now,
+                is_online_now,
+            ),
+            text_color=C_SUCCESS if is_online_now else C_WARN,
+        )
+        cleaned_total = max(
+            int(st.hygiene_cleaned_count or 0),
+            int(self.config.get("hygiene_cleaned_total", 0) or 0),
+        )
+        protected_total = max(
+            int(st.hygiene_protected_count or 0),
+            len(self.engine.get_pinned_remote_profiles()),
+        )
+        self.lbl_hygiene_summary.configure(
+            text=format_hygiene_summary_line(cleaned_total, protected_total)
+        )
+        if selected_for_truth and self.engine.is_tunnel_pinned(selected_for_truth):
+            self.btn_pin_remote_profile.configure(
+                text="Geschützt (Pin aktiv)",
+                fg_color=C_SUCCESS,
+                hover_color=C_SUCCESS_HOVER,
+                text_color="#FFFFFF",
+            )
+        else:
+            self.btn_pin_remote_profile.configure(
+                text="Unterwegs-Profil schützen (Pin)",
+                fg_color=C_NEUTRAL_BTN,
+                hover_color=C_NEUTRAL_BTN_HOVER,
+                text_color=C_TEXT,
+            )
 
         ping_txt = f"{st.ping_ms} ms" if st.ping_ms is not None else "—"
         self.lbl_hero_metrics.configure(
@@ -14000,6 +15312,7 @@ class NetMaxDashboardApp(ctk.CTk):
                 "mtu_optimize_1360": bool(self.var_mtu.get()),
                 "watchdog_enabled": bool(self.var_watchdog.get()),
                 "scientific_ipv6_reserve": bool(self.var_sci_ipv6_reserve.get()),
+                "auto_cleanup_profiles_enabled": bool(self.var_auto_cleanup_profiles.get()),
             }
         )
         self.logger.info("Einstellungen lokal in user_config.json gespeichert.")
@@ -14176,6 +15489,44 @@ class NetMaxDashboardApp(ctk.CTk):
                 self.logger.error(msg)
 
         self._run_async(job, op_name="import_profile", drop_if_busy=True)
+
+    def _on_toggle_pin_remote_profile(self) -> None:
+        if self._is_debounced("toggle_pin_profile", 0.25):
+            return
+        tunnel = (self.var_tunnel.get() or "").strip()
+        if not tunnel or tunnel in ("Suche...", "Kein Tunnel gefunden"):
+            self.logger.warn("[Hygiene] Bitte zuerst ein gültiges Tunnel-Profil auswählen.")
+            return
+        currently_pinned = self.engine.is_tunnel_pinned(tunnel)
+        new_pinned = not currently_pinned
+        self.engine.set_tunnel_pinned(tunnel, new_pinned)
+        if new_pinned:
+            self.logger.ok(f"[Hygiene] Profil '{tunnel}' als geschütztes Unterwegs-Profil gepinnt.")
+        else:
+            self.logger.info(f"[Hygiene] Pin-Schutz für Profil '{tunnel}' aufgehoben.")
+        self._apply_state_to_ui()
+
+    def _on_hygiene_cleanup(self) -> None:
+        if self._is_debounced("hygiene_cleanup", 0.35):
+            return
+        if self.engine.op_queue.is_busy():
+            self.logger.warn(f"[Hygiene] {self.engine.op_queue.format_busy_message('Bereinigung')}")
+            return
+        if not self._require_admin_guard("Profil-Hygiene (Altlasten sicher entfernen)"):
+            return
+
+        def job() -> None:
+            res = self.engine.auto_cleanup_profiles()
+            if res.get("aborted_offline"):
+                self.logger.warn("[Hygiene] Offline-Schutz: 0 Profile gelöscht.")
+            else:
+                n_rem = len(res.get("removed") or []) + len(res.get("removed_artifacts") or [])
+                best = res.get("kept_best") or "—"
+                self.logger.ok(
+                    f"[Hygiene] Bereinigung abgeschlossen: {n_rem} Altlast(en) entfernt | Best-Profil: {best}."
+                )
+
+        self._run_async(job, op_name="hygiene_cleanup", drop_if_busy=True)
 
     def _on_apply_mtu_now(self) -> None:
         if self._is_debounced("apply_mtu_now", 0.35):

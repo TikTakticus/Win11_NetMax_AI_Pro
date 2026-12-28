@@ -119,7 +119,7 @@ except Exception:
 # KONSTANTEN, ENUMS & STANDARD-LISTEN (ZERO-BREAKAGE)
 # ==============================================================================
 
-EVENT_HORIZON_VERSION = "2.4.1-ml"
+EVENT_HORIZON_VERSION = "2.4.2-ml"
 DNS_PORT_DEFAULT = 53
 DNS_BIND_HOST = "127.0.0.1"
 DOH_TIMEOUT_SEC = 2.5
@@ -1851,6 +1851,20 @@ def build_nxdomain_response(query_packet: bytes) -> bytes:
         return b""
     tx_id, req_flags, _qname, _qtype, _qclass, q_end = parsed
     resp_flags = 0x8083 | (req_flags & 0x0100)
+    header = struct.pack("!HHHHHH", tx_id, resp_flags, 1, 0, 0, 0)
+    return header + query_packet[12:q_end]
+
+
+def build_nodata_response(query_packet: bytes) -> bytes:
+    """
+    Erzeugt eine RFC-1035-konforme NOERROR-Antwort (RCODE=0) mit 0 Answer-Records (NODATA).
+    Wird fuer AAAA-Anfragen bei IPv4-only-VPN-Tunneln verwendet (kein NXDOMAIN, kein SERVFAIL).
+    """
+    parsed = parse_dns_query(query_packet)
+    if not parsed:
+        return b""
+    tx_id, req_flags, _qname, _qtype, _qclass, q_end = parsed
+    resp_flags = 0x8080 | (req_flags & 0x0100)
     header = struct.pack("!HHHHHH", tx_id, resp_flags, 1, 0, 0, 0)
     return header + query_packet[12:q_end]
 
@@ -4285,6 +4299,7 @@ class EventHorizonDnsService:
         self._active_wg_tunnel_name = ""
         self._active_wg_tunnel_dns = ""
         self._active_wg_tunnel_running = False
+        self.strip_aaaa_when_ipv4_only: bool = False
 
         self.on_domain_swallowed: List[Callable[[DnsEventRecord], None]] = []
         self.on_domain_allowed: List[Callable[[DnsEventRecord], None]] = []
@@ -4393,6 +4408,29 @@ class EventHorizonDnsService:
         with self._lock:
             if hasattr(self.upstream, "set_force_ipv4"):
                 self.upstream.set_force_ipv4(bool(enabled))
+
+    def set_strip_aaaa_when_ipv4_only(self, enabled: bool) -> None:
+        """
+        FIX 4 (v2.4.2): Aktiviert/deaktiviert den deterministischen AAAA-NODATA-Filter
+        bei IPv4-only-WireGuard-Tunneln und loggt Moduswechsel genau einmalig.
+        """
+        new_val = bool(enabled)
+        changed = False
+        with self._lock:
+            if self.strip_aaaa_when_ipv4_only != new_val:
+                self.strip_aaaa_when_ipv4_only = new_val
+                changed = True
+        if changed:
+            if new_val:
+                self._log(
+                    "info",
+                    "IPv4-only-VPN erkannt -> AAAA-Filter aktiv (verhindert IPv6-Timeouts in Spielen/Apps).",
+                )
+            else:
+                self._log(
+                    "info",
+                    "IPv6-Routing aktiv oder VPN gestoppt -> AAAA-Filter deaktiviert.",
+                )
 
     def set_wireguard_dns_ip(self, wireguard_dns_ip: str) -> None:
         clean = (wireguard_dns_ip or "").strip()
@@ -4692,6 +4730,8 @@ class EventHorizonDnsService:
                 self.vpn_killswitch_armed = False
                 if not tunnel_active:
                     self._wg_was_active = False
+                if not tunnel_active or lan_only or user_stopped:
+                    self.strip_aaaa_when_ipv4_only = False
                 if self.mode == BlackholeMode.KILL_SWITCH and (self._kill_switch_auto_triggered or lan_only):
                     fallback_mode = (
                         self._mode_before_pause
@@ -4917,7 +4957,11 @@ class EventHorizonDnsService:
                     heuristic_score=0.98,
                 )
         else:
-            if source == "local":
+            if qtype == 28 and source != "local" and self.strip_aaaa_when_ipv4_only:
+                # FIX 4 (v2.4.2): IPv4-only-VPN -> sofortige leere NOERROR-Antwort (0 Answer-Records)
+                response = build_nodata_response(query_packet)
+                reason = "IPv4-only-VPN: AAAA-Filter -> NOERROR (0 Records)"
+            elif source == "local":
                 response = self.upstream.resolve_lan(query_packet)
             else:
                 upstream_resp = self._resolve_cached_and_coalesced(qname, qtype, _qclass, query_packet)

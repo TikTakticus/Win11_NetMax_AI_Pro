@@ -1,65 +1,149 @@
-# WIN11 NETMAX AI EDITION // WIREGUARD & EVENT HORIZON (`Win11_NetMax_WireGuard_Pro`)
+# Win11 NetMax AI Edition (Version 2.4.2)
 
 ![Windows 11](https://img.shields.io/badge/Platform-Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![WireGuard](https://img.shields.io/badge/VPN-WireGuard-88171A?style=flat-square&logo=wireguard&logoColor=white)
-![Local DNS Filter](https://img.shields.io/badge/DNS-Event%20Horizon%20Local%20Filter-10B981?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/Open%20Source-MIT%20License-F59E0B?style=flat-square)
 
-Lokale Windows-11-Suite zur messbasierten Optimierung von **WireGuard-VPN-Tunneln**, **Underlay-PMTUD**, **Event Horizon DNS (`127.0.0.1:53`)** und transaktionalem **Safe Rollback** (Projektverzeichnis: `win11-netmax-ai-edition/`).
-
-## Status
-**Fertige EXE. Fehlerbehebungen laufen weiter. Da je nach Windows-11-Konfiguration, Netzwerkkarte oder Router-Setup noch Feinschliff nötig sein kann, werden die neuesten Fixes (`*.exe` & Quellcode) fortlaufend nachgereicht — Benutzung auf eigene Gefahr.**
+> **Ehrlicher Hinweis vorab:** Das Programm wird laufend weiter gepflegt (fertige `.exe` und Quellcode). Da jeder Windows-11-PC, jede Netzwerkkarte und jeder Router etwas anders eingestellt ist, werden regelmäßig Fehler behoben. Die Nutzung erfolgt auf eigene Gefahr – das Programm legt aber vor jeder Änderung automatisch eine Sicherung an, mit der du alles wieder zurücksetzen kannst.
 
 ---
 
-## Zweck & Kernfunktionen
+## Was macht das Ding eigentlich?
 
-An Kabel-, DS-Lite-, PPPoE- oder CGNAT-Anschlüssen führt eine zu hoch eingestellte WireGuard-MTU (z. B. `1420 B` statt `1380 B`) häufig zu Paketfragmentierung, Verbindungsabbrüchen oder Einbrüchen beim Durchsatz. **Win11 NetMax AI Edition** löst dies wissenschaftlich ohne riskante Registry-Placebos:
-
-1. **Transaktionale 8-Schritte-Symbiont-Pipeline (`OperationLock`):**
-   Deterministische Ablaufsteuerung (`Isolation & Read-Only-Scan` → `Hardware-/Adapter-Prüfung` → `Heimnetz- & Config-Schutz` → `SHA-256 Pre-Flight-Snapshot` → `Underlay-PMTUD` → `Official WireGuard Sync & Live-MTU` → `Datenebenen-Verifikation` → `Event Horizon DNS & 3-Stufen-Gesundheitstest`) mit ehrlicher 4-Zeilen-Zusammenfassung (`[ERGEBNIS]`).
-2. **Wissenschaftliche Underlay-PMTUD & Live-MTU Hot-Apply:**
-   Binäre Don't-Fragment-Suche (`ping -f -l`) vor dem Tunnelstart mit harter RFC-8200-Untergrenze (`>= 1280 B`), Anti-Abwärtsspirale, Anti-Oszillationsschutz bei blockiertem ICMP-DF und Live-MTU-Synchronisation am Wintun-Interface — auch bei DPAPI-verschlüsselten `.conf.dpapi`-Profilen.
-3. **Intelligenter Heimnetz-Schutz (FRITZ!Box-Loopback) & Quarantäne:**
-   Erkennt Full-Tunnel zur eigenen FRITZ!Box im eigenen Heimnetz anhand von WAN-IPv4/Gateway, IPv6-`/56`-Präfix oder IPv6-ULA-DNS (ohne Split-Tunnel oder fremde FRITZ!Boxen fälschlich zu blockieren). Pausiert solche Profile zu Hause sauber (`PAUSIERT (HEIMNETZ-SCHUTZ)`), schützt das LAN-Internet und aktiviert den Tunnel erst in fremden Netzen (z. B. Handy-Hotspot). Tote Tunnel (`TUNNEL_KEIN_INTERNET`) landen automatisch in einer netzwerkspezifischen Quarantäne (`quarantined_tunnels`).
-4. **Event Horizon DNS (`127.0.0.1:53`) & smarter Kill-Switch:**
-   100 % lokaler UDP/TCP-DNS-Filter (Zero-MITM, Zero-Phone-Home) mit verschlüsseltem DoH/DoT-Upstream, Port-53-Fail-Safe, **LAN-Only-Modus** (bei Heimnetz-Schutz oder nach Auto-Rollback) sowie explizitem **Kill-Switch-Gating (`vpn_killswitch_armed` — nur scharf, wenn ein VPN-Tunnel wirklich `VERIFIED_ONLINE` ist)** und lokaler Online-KI/QiML.
-5. **Transaktionales Safe Rollback & eigenständiges Notfall-Skript:**
-   Atomare **SHA-256 Pre-Flight-Snapshots** (DNS inkl. echtem DHCP/Static-Status via TCPIP-Registry, IPv4/IPv6-MTU, Metriken, Energieplan, Registry, Firewall `Win11NetMaxAI_*`, binär-identische `.conf`-Sicherung), Post-Rollback-Verifizierung (`RESTORED_VERIFIED` / `SKIPPED_INACTIVE`), 25s-Totmannschalter sowie automatisches `EMERGENCY_ROLLBACK.ps1`/`.bat` (läuft komplett ohne Python).
+Mit diesem Programm läuft dein **WireGuard-VPN** (sozusagen ein geschützter Datentunnel für deine Internetverbindung) unter Windows 11 deutlich stabiler, weil es automatisch die passende Paketgröße für deine Leitung ausmisst und kaputte oder doppelte Profile für dich aufräumt. Außerdem bringt es einen eigenen **DNS-Filter** (das „Telefonbuch“ des Internets, das Namen wie `google.de` in Zahlenadressen übersetzt) mit, der Werbung und Schnüffel-Dienste direkt auf deinem PC blockiert und Verbindungsabbrüche in Spielen verhindert. Wenn irgendetwas nicht klappt, macht ein einziger Klick alle Änderungen sofort wieder rückgängig.
 
 ---
 
-## Wichtigste umgesetzte Fixes (Übersicht)
+## Was du vorher brauchst
 
-* **Kein fälschlicher Kill-Switch im Heimnetz / nach Auto-Rollback:** `vpn_killswitch_armed` bleibt im LAN-Only-Modus sowie bei unverifizierten oder per Auto-Rollback gestoppten Tunneln strikt aus; Event Horizon DNS startet sauber im LAN-Only-Modus statt das LAN abzuschneiden.
-* **Ehrliche Status- & Watchdog-Logik:** `AUTO_ROLLBACK_NO_INTERNET` und `HOME_SHIELD` werden nicht mehr als `INAKTIV (MANUELL GESTOPPT)` überschrieben; der Watchdog prüft Quarantäne und Heimnetz *vor* manuellem Stopp, ist standardmäßig passiv (`watchdog_auto_reconnect=False`) und hat einen Circuit-Breaker (max. 2 Versuche) gegen Log-/Fehler-Fluten.
-* **Synchrones WireGuard-Stoppen & `.conf.dpapi`-Metadaten-Cache:** Tunnel-Stopps laufen konsistent über `wireguard.exe /uninstalltunnelservice` mit **3-Wege-Verifizierung (`sc` + `wg` + `netsh`)**; Endpunkte, IPv6-ULA-DNS und Ziel-MTUs für `.conf.dpapi`-Profile werden lokal gecacht und beim App-Start ehrlich gegen laufende Hintergrund-Tunnel abgeglichen.
-* **Windows-11-PowerShell- & Rollback-Fixes:** Rekursive Nullbyte-Bereinigung (`-replace '\x00'` statt `[char]0`) verhindert DNS-/Adapter-Restore-Fehler (`RESTORE_FAILED`); gestoppte Tunnel-Adapter werden bei der Rollback-Prüfung als `SKIPPED_INACTIVE` statt als Fehler markiert; veraltete `127.0.0.1`/`::1`-Loopback-Reste in Snapshots werden bereinigt; Check-Stufe 2 prüft DNS uncached mit korrekter Deadline-Auswertung.
-* **Echte Datenebenen-Verifikation statt Blind-Check:** Handshake + Route reichen nicht mehr ohne TCP/443- und DNS-Durchsatz (`TUNNEL_KEIN_INTERNET` löst sofort Auto-Rollback aus); umgekehrt wird ein funktionierender Tunnel bei reiner ICMP-Blockade nicht fälschlich abgeworfen.
-* **PMTUD- & Windows-Diagnose-Härtung:** Layer-2-Erkennung verwechselt Ethernet nicht mehr mit „Mobilfunk“; RFC-8899-Reprobe bei stillem Timeout; Schutz gegen `1380 ↔ 1360`-MTU-Oszillation; `RSS=null` wird sauber als nicht unterstützt gewertet; ohne Adminrechte wird `Program Files\WireGuard\Data\Configurations` nicht ohne Berechtigung gescannt (`WinError 5`-Fix).
-* **Event Horizon Stability:** DoH-Bootstrap ohne Endlosschleife, 1.5s Internet-Gate, max. 2.5s Request-Timeout, RFC-8767 Serve-Stale-Fallback und Zero-Zombie-Logging nach `stop()`.
-* **Datenschutz & Release-Schutz:** Automatische Key-/Pfad-Maskierung (`[REDACTED]`, `C:\Users\[USER]\`), vollständige `.gitignore`, RFC-5737-Dummy-Vorlage `examples/example.conf.template` und Pre-Upload-Prüfskript `scripts/check_before_github_upload.ps1`.
+Du brauchst kein Programmierwissen. Auf deinem PC muss nur das hier vorhanden sein:
+
+1. **Windows 11** (64-Bit) mit **Administratorrechten** (also das Benutzerkonto, mit dem du auch Programme installieren darfst).
+2. **Das offizielle Programm [WireGuard für Windows](https://www.wireguard.com/install/):** Einfach herunterladen und normal installieren.
+3. **Eine VPN-Zugangsdatei (`.conf`-Datei):** Das ist sozusagen die Eintrittskarte von deinem VPN-Anbieter (z. B. kostenlos von **Proton VPN Free**, oder von Mullvad, Windscribe oder deiner eigenen FRITZ!Box).
+4. **Python 3.10 oder neuer** (nur nötig, wenn du das Programm nicht als fertige `.exe`-Datei startest): Kostenlos unter [python.org](https://www.python.org/downloads/) herunterladen. **Wichtig bei der Installation:** Unten das Häkchen bei **„Add python.exe to PATH“** setzen.
 
 ---
 
-## Bedienungsanleitung & Dokumentation
+## Schritt-für-Schritt-Start
 
-Alle ausführlichen Anleitungen und Skripte befinden sich direkt im Projektordner [`win11-netmax-ai-edition/`](win11-netmax-ai-edition/):
+### Schritt 1: Das Programm herunterladen
 
-* **[Haupt-README (Installation, Schnellstart mit Proton VPN Free, FRITZ!Box-Hinweis & FAQ)](win11-netmax-ai-edition/README.md)**
-* **[Ausführliches Handbuch (Deutsch)](win11-netmax-ai-edition/docs/MANUAL_DE.md)** | **[English Manual](win11-netmax-ai-edition/docs/MANUAL_EN.md)**
-* **[Vollständiges Changelog (alle Fixes im Detail)](win11-netmax-ai-edition/CHANGELOG.md)**
-* **[Sicherheitspolitik & Datenschutz (`SECURITY.md`)](win11-netmax-ai-edition/SECURITY.md)** | **[Wissenschaftlicher Audit-Bericht (`SCIENTIFIC_AUDIT.md`)](win11-netmax-ai-edition/SCIENTIFIC_AUDIT.md)**
+* **Wenn du eine fertige `.exe` unter „Releases“ (rechts auf dieser GitHub-Seite) siehst:** Lade die `.exe`-Datei herunter und speichere sie in einem eigenen Ordner (z. B. `C:\Tools\NetMax`).
+* **Wenn du den Projekt-Ordner herunterladen willst:**
+  1. Klicke oben rechts auf dieser GitHub-Seite auf den grünen Button **`Code`**.
+  2. Klicke auf **`Download ZIP`**.
+  3. Öffne deinen `Downloads`-Ordner, mache einen **Rechtsklick** auf die heruntergeladene ZIP-Datei und wähle **„Alle extrahieren...“** (entpacken).
+
+### Schritt 2: Das Programm als Administrator starten
+
+* **Bei der fertigen `.exe`:** Rechtsklick auf die `.exe`-Datei → **„Als Administrator ausführen“** → bei der Windows-Nachfrage auf **„Ja“** klicken.
+* **Beim entpackten Projekt-Ordner (ohne Befehle zu tippen):**
+  1. Öffne den entpackten Ordner `win11-netmax-ai-edition` → dann den Unterordner `win11_suite`.
+  2. Mache einen **Doppelklick** auf **`Start_Direct_Admin.bat`**.
+  3. Bestätige die Windows-Nachfrage („Möchten Sie zulassen, dass diese App Änderungen vornimmt?“) mit **„Ja“**.
+  4. Beim allerersten Start lädt das Skript kurz die nötigen Bausteine automatisch herunter und öffnet danach direkt das Programmfenster.
+
+### Schritt 3: Eine kostenlose VPN-Zugangsdatei holen (falls du noch keine hast)
+
+Wenn du zu Hause am normalen WLAN oder LAN-Kabel über ein VPN surfen möchtest, kannst du zum Beispiel **Proton VPN Free** nutzen:
+
+1. Melde dich kostenlos auf **[account.protonvpn.com](https://account.protonvpn.com)** an.
+2. Klicke links im Menü auf **„Downloads“** und scrolle zu **„WireGuard-Konfiguration“**.
+3. Wähle **„Windows“** und einen kostenlosen Server (z. B. Niederlande) und lade die `.conf`-Datei herunter.
+4. **Wichtig:** Gib diese `.conf`-Datei niemals weiter – darin steckt dein persönlicher Schlüssel.
+
+### Schritt 4: Profil laden und loslegen
+
+1. Klicke im Programm im Tab **`Dashboard`** auf **`.conf Import`**.
+2. Wähle deine heruntergeladene `.conf`-Datei aus.
+   * Das Programm prüft die Datei, übernimmt sie sicher verschlüsselt direkt in WireGuard und löscht die temporäre unverschlüsselte Kopie sofort wieder. Deine geheimen Zugangsdaten bleiben dabei komplett unverändert.
+3. Klicke oben auf den großen Button **`Alles starten (Power + VPN)`**.
+4. Fertig! Oben in der Statuszeile siehst du jetzt eindeutig, welches Profil aktiv ist und ob alles **`ONLINE`** ist.
 
 ---
 
-## Schnellstart (Kurzfassung)
+## So benutzt du es (Die wichtigsten Funktionen)
 
-1. Offiziellen **[WireGuard for Windows](https://www.wireguard.com/install/)**-Client installieren.
-2. Für VPN **zu Hause am eigenen LAN/WLAN** ein externes WireGuard-Profil nutzen (z. B. **Proton VPN Free**: auf `account.protonvpn.com` anmelden → *Downloads* → *WireGuard-Konfiguration* → *Windows* → `.conf` herunterladen → in NetMax über **`.conf Import`** laden). *(Ein FRITZ!Box-Heimnetz-VPN wird zu Hause automatisch durch den Heimnetz-Schutz pausiert und aktiviert sich erst unterwegs im Handy-Hotspot/fremden WLAN.)*
-3. App bzw. `win11-netmax-ai-edition\win11_suite\netmax_wireguard_app.py` **als Administrator** starten und auf **`Alles starten`** klicken.
-4. Zum vollständigen Zurücksetzen jederzeit **`Safe Rollback`** in der App oder das lokal unter `%LOCALAPPDATA%\Win11NetMaxAI\snapshots\` erzeugte **`EMERGENCY_ROLLBACK.bat` / `.ps1`** ausführen.
+### Die eine klare Status-Zeile ganz oben
+Ganz oben im Fenster zeigt dir eine einzige Zeile ohne Rätselraten, was wirklich Sache ist:
 
-## Lizenz & Hinweis
-MIT License (siehe [`win11-netmax-ai-edition/LICENSE`](win11-netmax-ai-edition/LICENSE)). Nutzung ausschließlich auf eigenen oder ausdrücklich autorisierten Systemen auf eigene Gefahr.
+`Aktives Best-Profil (in WireGuard gespeichert): <Name> | MTU: <z. B. 1380 B> | DNS: <Event Horizon / System> | Status: <ONLINE / PAUSIERT>`
+
+Direkt darunter steht, wie viele alte oder kaputte Profile bereits aufgeräumt wurden und wie viele Profile du für unterwegs geschützt hast.
+
+### Die wichtigsten Knöpfe oben im Fenster
+* **`Alles starten (Power + VPN)`:** Der Hauptknopf. Das Programm macht zuerst eine Sicherheitskopie deiner aktuellen Einstellungen, misst die beste Paketgröße für deine Internetleitung, startet dein VPN, prüft ob wirklich echtes Internet durchkommt und schaltet danach den lokalen DNS-Filter ein.
+* **`Safe Rollback`:** Die Rückgängig-Taste. Ein Klick darauf stellt dein Internet, deinen DNS und deine Windows-Einstellungen wieder exakt so her, wie sie vor dem Start waren.
+* **`System-Scan`:** Schaut sich deinen PC nur an (ändert nichts) und zeigt dir deine Netzwerkkarte, deine WireGuard-Profile und ob der DNS-Anschluss frei ist.
+* **`Anleitung`:** Öffnet die eingebaute Schritt-für-Schritt-Hilfe direkt im Programm.
+
+### Die 4 Reiter (Tabs) im Überblick
+
+1. **`Dashboard` (Deine Steuerzentrale):**
+   * **Tunnel-Auswahl:** Hier wählst du dein VPN-Profil aus. Kaputte oder veraltete Dateien werden nach dem Aufräumen ausgeblendet, damit nur echte Profile in der Liste stehen.
+   * **`Start` / `Stop` / `Neustart`:** Schaltet dein gewähltes VPN direkt ein, aus oder startet es neu (genau synchron mit der normalen WireGuard-App).
+   * **`.conf Import`:** Lädt eine neue VPN-Datei, prüft sie auf Fehler, passt Paketgröße (**MTU** – sozusagen die maximale Kartongröße für deine Datenpakete) und Adress-Einstellungen an und speichert sie direkt verschlüsselt in WireGuard.
+   * **`Unterwegs-Profil schützen (Pin)`:** Klicke hier drauf, wenn du ein Profil behalten willst, das du nur unterwegs brauchst (zum Beispiel das VPN zu deiner eigenen FRITZ!Box). Gepinnte Profile werden beim Aufräumen niemals gelöscht.
+   * **Häkchen `Alte/fehlerhafte Profile nach Verifikation automatisch sicher löschen`:** Standardmäßig an. Sobald dein neues VPN nachweislich funktioniert, räumt das Programm kaputte Profile, Beispiel-Dateien und alte Sicherungsreste selbstständig auf und überschreibt sie vor dem Löschen. **Sicherheitsschutz:** Wenn du gerade kein Internet hast, löscht das Programm **gar nichts**.
+   * **`Jetzt aufräumen (nur bestes Profil behalten)`:** Startet das Aufräumen sofort auf Knopfdruck.
+
+2. **`VPN-Optimizer` (Paketgröße messen):**
+   * Misst aus, wie groß Datenpakete auf deiner Leitung sein dürfen, ohne unterwegs zerstückelt zu werden (besonders hilfreich bei Kabel- oder Glasfaser-Anschlüssen). Die gemessene Größe wird direkt auf dein laufendes VPN angewendet, ohne die Verbindung zu trennen.
+
+3. **`Event Horizon DNS` (Lokaler Werbe- & Schnüffel-Blocker):**
+   * Läuft zu 100 % auf deinem eigenen PC (Adresse `127.0.0.1`). Er filtert bekannte Werbe- und Schnüffel-Adressen heraus und schickt alle normalen Anfragen verschlüsselt weiter.
+   * **Schutz für Spiele (IPv6-Sackgassen-Filter):** Im Internet gibt es ältere Adressen (**IPv4**) und neuere Adressen (**IPv6**) – wie alte vierstellige und neue fünfstellige Postleitzahlen. Manche VPNs unterstützen nur IPv4. Spiele versuchen es oft trotzdem über IPv6 und brechen dann mit „Instabile Verbindung“ ab. Das Programm merkt das automatisch und beantwortet solche IPv6-Anfragen sofort leer, damit deine Spiele direkt und stabil über die funktionierende Verbindung laufen.
+   * **Not-Aus-Schalter (Kill-Switch):** Wenn du ihn aktivierst, sperrt er den Datenverkehr nur dann, wenn dein laufendes VPN plötzlich abreißt. Im normalen Heimnetz ohne VPN sperrt er dein Internet nicht aus.
+
+4. **`System & LAN` (Optionale Windows-Schalter):**
+   * Hier kannst du freiwillig einstellen, ob Windows Energiespar-Funktionen an der Netzwerkkarte abschalten soll, ob die **Firewall** (die Windows-Sicherheitswand für Netzwerkverbindungen) eine saubere Ausnahme für WireGuard bekommt und ob das Programm automatisch mit Windows starten darf.
+
+---
+
+## Wenn mal was klemmt (Häufige Probleme)
+
+### 1. „Mein FRITZ!Box-VPN zeigt zu Hause `PAUSIERT (HEIMNETZ-SCHUTZ)` an“
+Das ist kein Fehler, sondern Absicht. Ein VPN zu deiner eigenen FRITZ!Box funktioniert nur **unterwegs** (z. B. im Hotel-WLAN oder über Handy-Hotspot). Wenn du es zu Hause im eigenen WLAN einschaltest, rufst du dich sozusagen selbst von innen an und sperrst dein Internet aus.
+* **Lösung:** Lass das FRITZ!Box-Profil einfach mit **`Unterwegs-Profil schützen (Pin)`** geschützt. Für ein VPN **zu Hause** nutze stattdessen ein externes Profil (wie oben bei Proton VPN Free beschrieben). Wenn du unterwegs bist, startet dein FRITZ!Box-VPN wieder normal.
+
+### 2. „Das VPN startet, wird aber nach ein paar Sekunden sofort wieder gestoppt“
+Das Programm hat gemerkt, dass der Tunnel zwar verbunden ist, aber **keine echte Webseite durchkommt** – und hat ihn sofort gestoppt, damit dein normales Internet weiterläuft.
+* **Lösung in 10 Sekunden:** Lade bei deinem VPN-Anbieter eine frische `.conf`-Datei herunter (manche kostenlose Server werden nach einer Weile abgeschaltet) und lade sie neu über **`.conf Import`**.
+
+### 3. „Spiele melden trotz VPN ,Instabile Verbindung‘ oder brauchen ewig zum Laden“
+Das passiert, wenn ein Spiel vergeblich versucht, über IPv6 (die neuere Adressart) durch ein reines IPv4-VPN zu funken.
+* **Lösung in 10 Sekunden:** Schalte im Tab **`Event Horizon DNS`** den DNS-Filter ein (oder nutze **`Alles starten (Power + VPN)`**). Das Programm erkennt das Problem von selbst und schaltet den IPv6-Sackgassen-Filter automatisch ein.
+
+### 4. „Oben steht ,Lesemodus‘ und die Buttons machen nichts“
+Ohne Administratorrechte erlaubt Windows dem Programm nicht, VPN-Dienste oder Netzwerkeinstellungen zu ändern.
+* **Lösung in 10 Sekunden:** Schließe das Programm, mache einen Rechtsklick auf die `.exe` oder `Start_Direct_Admin.bat` und wähle **„Als Administrator ausführen“**.
+
+### 5. „Event Horizon sagt: Port 53 ist bereits belegt“
+Auf deinem PC läuft schon ein anderes Programm, das denselben DNS-Eingang (**Port 53** – sozusagen die Klingelnummer für Internet-Adressabfragen) benutzt, z. B. AdGuard Home, Pi-hole oder ein zweites Fenster dieser App. Der DNS-Filter pausiert dann sicher, damit nichts kaputtgeht.
+* **Lösung:** Schließe das andere DNS-Programm und klicke danach wieder auf Start.
+
+### 6. „Mein Internet geht gar nicht mehr und ich will einfach alles zurücksetzen!“
+* **In der App:** Klicke oben auf **`Safe Rollback`**.
+* **Wenn die App selbst nicht mehr aufgeht (Notfall-Knopf ohne App):**
+  1. Drücke auf deiner Tastatur **`Windows-Taste + R`**.
+  2. Kopiere genau diese Zeile hinein und drücke **`Enter`**:
+     ```text
+     %LOCALAPPDATA%\Win11NetMaxAI\snapshots
+     ```
+  3. Mache einen **Rechtsklick** auf **`EMERGENCY_ROLLBACK.bat`** → **„Als Administrator ausführen“**.
+  4. Nach wenigen Sekunden sind DNS, Paketgröße und Firewall wieder genau wie vorher.
+
+---
+
+## Datenschutz & Weiteres
+
+* **Alles bleibt auf deinem PC:** Das Programm schickt keine Daten, keine besuchten Webseiten und keine VPN-Schlüssel an fremde Server.
+* **Deine Schlüssel bleiben heil:** Beim Importieren oder Optimieren werden deine geheimen Zugangsdaten (`PrivateKey`, `PublicKey`, `PresharedKey`) niemals neu erzeugt oder verändert. Wenn du Text-Protokolle (Logs) kopierst, schwärzt das Programm Schlüssel und deinen Windows-Benutzernamen automatisch.
+* **Alle Daten an einem Ort:** Einstellungen, Sicherungen und Protokolle liegen nur lokal auf deinem PC unter `%LOCALAPPDATA%\Win11NetMaxAI\`.
+* **Weitere Infos im Ordner `win11-netmax-ai-edition/`:** [Ausführliches Handbuch (Deutsch)](win11-netmax-ai-edition/docs/MANUAL_DE.md) · [English Manual](win11-netmax-ai-edition/docs/MANUAL_EN.md) · [Änderungsliste (`CHANGELOG.md`)](win11-netmax-ai-edition/CHANGELOG.md) · [Datenschutz (`SECURITY.md`)](win11-netmax-ai-edition/SECURITY.md)
+
+## Lizenz
+
+Quelloffen (**Open Source** – jeder kann den Code einsehen) unter der **MIT-Lizenz** (siehe [`LICENSE`](LICENSE)). Kein offizielles Produkt von Microsoft, WireGuard oder Proton. Nutzung auf eigenen Geräten auf eigene Verantwortung.
