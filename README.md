@@ -93,8 +93,10 @@ Online-Spiele melden oft *„Verbindung zum Server nicht möglich“*, wenn noch
 
 ---
 
-## 5. Datenschutz, Lizenz & Hinweis
+## 5. Datenschutz, Lizenz, Copyright & rechtlicher Hinweis
 
 * **Alles bleibt lokal:** Das Programm sendet keine Surfdaten, keine Protokolle und keine VPN-Schlüssel an fremde Server. Einstellungen, Sicherungen und Logs (`netmax_wg.log`) liegen lokal unter `%LOCALAPPDATA%\Win11NetMaxAI\`. Beim Kopieren des Logs werden Schlüssel und dein Windows-Benutzername automatisch geschwärzt.
 * **Weitere Unterlagen:** [Ausführliches Handbuch (DE)](win11-netmax-ai-edition/docs/MANUAL_DE.md) · [Manual (EN)](win11-netmax-ai-edition/docs/MANUAL_EN.md) · [Änderungsliste](win11-netmax-ai-edition/CHANGELOG.md) · [Sicherheitshinweise](win11-netmax-ai-edition/SECURITY.md)
-* **Lizenz & Haftung:** Quelloffen unter der **MIT-Lizenz** (siehe [`LICENSE`](LICENSE)). **Kein offizielles Produkt von Microsoft, WireGuard® oder Proton.** Nutzung auf eigenen Geräten auf eigene Gefahr.
+* **Copyright:** `Copyright © 2026 Tiktakticus`
+* **Lizenz:** **Veröffentlicht unter der MIT-Lizenz** (vollständiger Lizenztext in [`LICENSE`](./LICENSE)). Du darfst dieses Programm kostenlos nutzen, kopieren und anpassen – solange der Copyright-Hinweis (`Tiktakticus`) erhalten bleibt.
+* **Rechtlicher Hinweis & Haftung:** Nutzung auf eigenen Geräten auf eigene Gefahr, ohne Gewährleistung. Falls externe Dienste, Datenquellen, Bibliotheken oder Marken Dritter (z. B. Microsoft, WireGuard®, Proton oder The Tor Project) genutzt oder genannt werden, liegen deren Rechte bei den jeweiligen Eigentümern; es besteht keine offizielle Verbindung zu diesen Anbietern.
