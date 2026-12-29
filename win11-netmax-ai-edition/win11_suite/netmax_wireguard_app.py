@@ -12144,6 +12144,7 @@ class NetMaxDashboardApp(ctk.CTk):
         logger: AppLogger,
         autostart_mode: bool = False,
         start_minimized: bool = False,
+        classic_ui: bool = False,
     ) -> None:
         super().__init__()
         self.engine = engine
@@ -12151,6 +12152,7 @@ class NetMaxDashboardApp(ctk.CTk):
         self.logger = logger
         self.autostart_mode = autostart_mode
         self.start_minimized = start_minimized
+        self.classic_ui = bool(classic_ui)
 
         self._stop_event = threading.Event()
         self._tray_icon: Optional[pystray.Icon] = None
@@ -12280,6 +12282,18 @@ class NetMaxDashboardApp(ctk.CTk):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
+        # Optionales isoliertes UI-Modul: Randloses All-in-One Cockpit (Fallback: Klassik-UI via --classic-ui oder ui_mode='classic')
+        try:
+            from modules.modern_ui.plugin_entry import build_modern_cockpit_ui, should_use_modern_ui
+            if should_use_modern_ui(self.config, force_classic=self.classic_ui):
+                if build_modern_cockpit_ui(self):
+                    return
+        except Exception as _ui_exc:
+            try:
+                self.logger.warn(f"[UI] Modern-Cockpit-Fallback auf Klassik-UI: {_ui_exc}")
+            except Exception:
+                pass
+
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=0)
         self.grid_rowconfigure(1, weight=1)
@@ -12440,6 +12454,32 @@ class NetMaxDashboardApp(ctk.CTk):
         )
         self.lbl_hygiene_summary.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 8))
 
+        # Optionales isoliertes Plugin: Konflikt-Wächter & Gaming-Modus (Fallback auf Gaming-Leiste) — strikt try/except-gekapselt
+        self._conflict_guard_bar = None
+        self._gaming_mode_bar = None
+        try:
+            from modules.conflict_guard.plugin_entry import attach_conflict_guard_bar
+            self._conflict_guard_bar = attach_conflict_guard_bar(
+                header,
+                engine=self.engine,
+                config=self.config,
+                app_logger=self.logger,
+                schedule_ui=self._schedule_ui,
+                grid_row=2,
+            )
+        except Exception:
+            self._conflict_guard_bar = None
+            try:
+                from modules.gaming_mode.plugin_entry import attach_gaming_mode_bar
+                self._gaming_mode_bar = attach_gaming_mode_bar(
+                    header,
+                    app_logger=self.logger,
+                    schedule_ui=self._schedule_ui,
+                    grid_row=2,
+                )
+            except Exception:
+                self._gaming_mode_bar = None
+
         # 2. HAUPTBEREICH: LINKS TABS (~58 %) | RECHTS GROSSE LIVE-KONSOLE (~42 %)
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 8))
@@ -12472,6 +12512,17 @@ class NetMaxDashboardApp(ctk.CTk):
         self._build_tab_scientific_optimizer(tab_sci)
         self._build_tab_event_horizon(tab_eh)
         self._build_tab_system_network(tab_sys)
+
+        # Optionales isoliertes Plugin: Onion-Routing (Tor) — Standard AUS, strikt try/except-gekapselt
+        try:
+            from modules.onion_routing.plugin_entry import attach_onion_routing_tab
+            self._onion_routing_ui = attach_onion_routing_tab(
+                self.main_tabs,
+                app_logger=self.logger,
+                schedule_ui=self._schedule_ui,
+            )
+        except Exception:
+            self._onion_routing_ui = None
 
         # RECHTE SPALTE: GROSSES, FARBCODIERTES AUSGABE- / LOG-FENSTER
         self._build_right_console_panel(workspace)
@@ -14873,6 +14924,11 @@ class NetMaxDashboardApp(ctk.CTk):
                         )
                     )
 
+                try:
+                    from modules.conflict_guard.plugin_entry import notify_conflict_guard_action
+                    notify_conflict_guard_action("eh_start")
+                except Exception:
+                    pass
                 self.engine.start_event_horizon_transaction(
                     on_deadman_armed=_show_deadman,
                     on_ui_refresh=lambda: self._schedule_ui(self._update_event_horizon_ui),
@@ -14910,6 +14966,11 @@ class NetMaxDashboardApp(ctk.CTk):
             try:
                 self.config.set("event_horizon_desired", False)
                 self.engine.event_horizon.stop(restore_dns=True)
+                try:
+                    from modules.conflict_guard.plugin_entry import notify_conflict_guard_action
+                    notify_conflict_guard_action("eh_stop")
+                except Exception:
+                    pass
                 self._schedule_ui(self._update_event_horizon_ui)
             finally:
                 self._schedule_ui(lambda: self._set_eh_buttons_busy(False))
@@ -15136,6 +15197,21 @@ class NetMaxDashboardApp(ctk.CTk):
                 self.engine.op_queue.stop(timeout_sec=0.8)
             except Exception:
                 pass
+            try:
+                from modules.onion_routing.plugin_entry import shutdown_onion_routing_safe
+                shutdown_onion_routing_safe()
+            except Exception:
+                pass
+            try:
+                from modules.conflict_guard.plugin_entry import shutdown_conflict_guard_safe
+                shutdown_conflict_guard_safe()
+            except Exception:
+                pass
+            try:
+                from modules.gaming_mode.plugin_entry import shutdown_gaming_mode_safe
+                shutdown_gaming_mode_safe()
+            except Exception:
+                pass
             cleanup_done.set()
 
         t_clean = threading.Thread(target=_bg_cleanup, daemon=True, name="ShutdownCleanupWorker")
@@ -15340,6 +15416,11 @@ class NetMaxDashboardApp(ctk.CTk):
                         )
                     )
 
+                try:
+                    from modules.conflict_guard.plugin_entry import notify_conflict_guard_action
+                    notify_conflict_guard_action("master_start")
+                except Exception:
+                    pass
                 self.engine.run_one_click_pipeline(
                     trigger_source="ui",
                     force_restart_vpn=False,
@@ -15434,8 +15515,18 @@ class NetMaxDashboardApp(ctk.CTk):
         def job() -> None:
             try:
                 if action == "stop":
+                    try:
+                        from modules.conflict_guard.plugin_entry import notify_conflict_guard_action
+                        notify_conflict_guard_action("wg_stop")
+                    except Exception:
+                        pass
                     self.engine.stop_tunnel(tunnel)
                 elif action == "start":
+                    try:
+                        from modules.conflict_guard.plugin_entry import notify_conflict_guard_action
+                        notify_conflict_guard_action("wg_start")
+                    except Exception:
+                        pass
                     gw_ok, _ = self.engine.run_stage4_gateway_test()
                     if gw_ok:
                         self.engine.start_or_restart_tunnel(tunnel, force_restart=False)
@@ -15662,6 +15753,21 @@ class NetMaxDashboardApp(ctk.CTk):
                         self.engine.event_horizon.stop(restore_dns=True)
                 except Exception:
                     pass
+                try:
+                    from modules.onion_routing.plugin_entry import shutdown_onion_routing_safe
+                    shutdown_onion_routing_safe()
+                except Exception:
+                    pass
+                try:
+                    from modules.conflict_guard.plugin_entry import shutdown_conflict_guard_safe
+                    shutdown_conflict_guard_safe()
+                except Exception:
+                    pass
+                try:
+                    from modules.gaming_mode.plugin_entry import shutdown_gaming_mode_safe
+                    shutdown_gaming_mode_safe()
+                except Exception:
+                    pass
 
             def _wnd_proc(h: int, msg: int, wparam: int, lparam: int) -> int:
                 if msg in (WM_QUERYENDSESSION, WM_ENDSESSION):
@@ -15709,6 +15815,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         "--check-startup",
         action="store_true",
         help="Prueft beim EXE-Build ohne GUI, ob alle gebuendelten Module sauber geladen werden koennen.",
+    )
+    parser.add_argument(
+        "--classic-ui",
+        action="store_true",
+        help="Startet die klassische Fenster-Oberfläche als Fallback statt des randlosen Vollbild-Cockpits.",
     )
     known_args, _unknown = parser.parse_known_args(argv)
     return known_args
@@ -15787,6 +15898,21 @@ def main() -> int:
                     engine.event_horizon.stop(restore_dns=True)
             except Exception:
                 pass
+            try:
+                from modules.onion_routing.plugin_entry import shutdown_onion_routing_safe
+                shutdown_onion_routing_safe()
+            except Exception:
+                pass
+            try:
+                from modules.conflict_guard.plugin_entry import shutdown_conflict_guard_safe
+                shutdown_conflict_guard_safe()
+            except Exception:
+                pass
+            try:
+                from modules.gaming_mode.plugin_entry import shutdown_gaming_mode_safe
+                shutdown_gaming_mode_safe()
+            except Exception:
+                pass
 
         atexit.register(_emergency_dns_cleanup)
         for _sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
@@ -15817,6 +15943,7 @@ def main() -> int:
             logger=logger,
             autostart_mode=args.autostart,
             start_minimized=args.minimized,
+            classic_ui=bool(getattr(args, "classic_ui", False)),
         )
         app.mainloop()
         return 0
