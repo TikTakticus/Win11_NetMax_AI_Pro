@@ -12236,6 +12236,18 @@ class NetMaxDashboardApp(ctk.CTk):
         self.after(150, self._poll_log_queue)
         self.after(400, self._initial_load)
 
+        # Optionales isoliertes Plugin: Freiwilliger Support-Hinweis beim Start (strikt try/except-gekapselt)
+        try:
+            from modules.support_tip.plugin_entry import schedule_startup_support_dialog
+            schedule_startup_support_dialog(
+                self,
+                app_name=APP_TITLE,
+                start_minimized=self.start_minimized,
+                autostart_mode=self.autostart_mode,
+            )
+        except Exception:
+            pass
+
         if self.start_minimized:
             self.withdraw()
             self.logger.info("Im minimierten System-Tray-Modus gestartet (--minimized).")
@@ -12561,6 +12573,22 @@ class NetMaxDashboardApp(ctk.CTk):
             width=125,
             command=lambda: self._open_tutorial(0),
         ).pack(side="right")
+
+        # Optionales isoliertes Plugin: Unaufdringlicher Support-Button in der Fußzeile
+        try:
+            from modules.support_tip.plugin_entry import attach_support_footer_button
+            attach_support_footer_button(
+                footer,
+                self,
+                app_name=APP_TITLE,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                text_color="#F59E0B",
+                hover_color=C_SURFACE,
+                height=24,
+                padx=(0, 6),
+            )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # TAB 1: DASHBOARD & WIREGUARD-STEUERUNG
