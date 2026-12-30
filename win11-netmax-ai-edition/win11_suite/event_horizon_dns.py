@@ -5531,9 +5531,9 @@ class EventHorizonDnsService:
             return True
         if bind_adapters and len(list(bind_adapters)) > 1:
             return True
-        if os.name == "nt" and self._run_ps is not None:
+        if os.name == "nt" and self._run_ps_fn is not None:
             try:
-                rc, out, _ = self._run_ps(
+                rc, out, _ = self._run_ps_fn(
                     "@(Get-Service -Name 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }).Count",
                     6,
                 )

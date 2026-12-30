@@ -7921,13 +7921,15 @@ if ($if -and $if.NlMtu) {{ Write-Output ([int]$if.NlMtu) }}
                 return False
         for t in (self.state.tunnels or []):
             if t.name.casefold() == clean.casefold():
-                has_v4 = any("0.0.0.0/0" in str(a) or "." in str(a) for a in (t.allowed_ips or []))
-                has_v6 = any("::/0" in str(a) for a in (t.allowed_ips or []))
+                t_allowed = getattr(t, "allowed_ips", None) or []
+                has_v4 = any("0.0.0.0/0" in str(a) or "." in str(a) for a in t_allowed)
+                has_v6 = any("::/0" in str(a) for a in t_allowed)
                 if has_v4 and not has_v6:
                     return True
                 if has_v6:
                     return False
-                if t.address and ":" not in t.address:
+                t_addr = str(getattr(t, "address", "") or "")
+                if t_addr and ":" not in t_addr:
                     return True
                 break
         return False
@@ -10561,7 +10563,7 @@ Write-Output 'SERVICE_STARTED'
                     )
                 if active_wg_tunnel.is_dpapi and is_windows() and live_dns_all:
                     has_lb = any(s in ("127.0.0.1", "::1") for s in live_dns_all)
-                    allowed_list = list(active_wg_tunnel.allowed_ips or [])
+                    allowed_list = list(getattr(active_wg_tunnel, "allowed_ips", None) or [])
                     if not allowed_list:
                         cached_meta = self.get_tunnel_routing_metadata(active_wg_tunnel.name)
                         if isinstance(cached_meta.get("allowed_ips"), list):
